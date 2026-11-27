@@ -16,6 +16,9 @@ define agent_loop_inner_provider with database as Int and run as Str and profile
 # manufacturing a user cancellation. Authority is still checked first, and
 # all active inference/tool cancellation behavior remains unchanged.
 define agent_loop_inner_provider_managed with database as Int and run as Str and profile as Str and output_reserve as Int and cancellation_reader as Int and read_size as Int and library as Int and service_stop as Str returning Str:
+    return agent_loop_inner_provider_gated(database and run and profile and output_reserve and cancellation_reader and read_size and library and service_stop and create_list())
+
+define agent_loop_inner_provider_gated with database as Int and run as Str and profile as Str and output_reserve as Int and cancellation_reader as Int and read_size as Int and library as Int and service_stop as Str and memory_gate as List returning Str:
     set provider_config to provider_json_tokens(profile)
     set model to provider_value(provider_config and provider_member(provider_config and 0 and "model"))
     set recall_access to create_list()
@@ -66,6 +69,7 @@ define agent_loop_inner_provider_managed with database as Int and run as Str and
             if string_contains(question and "question-read-error"):
                 return "question-read-error"
             if not (question equals "null"):
+                set released to agent_memory_release(memory_gate)
                 set waited to select(waits and 250)
                 continue
             set delegated to delegation_collect(database and run)
@@ -83,18 +87,27 @@ define agent_loop_inner_provider_managed with database as Int and run as Str and
                 return rebuilt
             if not (rebuild equals "none"):
                 return rebuild
+            set assembly_started to ep_time_now_ms()
             set selected to agent_media_profile(database and run and profile and cancellation_reader and read_size)
             if string_length(selected) equals 0:
                 return "media-provider-unavailable"
             set profile to selected
             set provider_config to provider_json_tokens(profile)
             set model to provider_value(provider_config and provider_member(provider_config and 0 and "model"))
+            set media_finished to ep_time_now_ms()
             set recall_access to discord_access_continuation_snapshot(recall_access)
             set messages to session_messages_access_snapshot(database and archive_list_text(row and 0) and run and recall_access)
             if string_length(messages) equals 0:
                 return "context-recovery-required"
+            set context_finished to ep_time_now_ms()
             set body to session_request_body_owned(database and run and model and messages)
+            set body_finished to ep_time_now_ms()
             set request to agent_identity()
+            set assembly_timing to concat("{\"run_id\":" and provider_quote(run))
+            set assembly_timing to concat(assembly_timing and concat(",\"media_ms\":" and int_to_string(media_finished - assembly_started)))
+            set assembly_timing to concat(assembly_timing and concat(",\"context_ms\":" and int_to_string(context_finished - media_finished)))
+            set assembly_timing to concat(assembly_timing and concat(",\"body_ms\":" and concat(int_to_string(body_finished - context_finished) and "}")))
+            set assembly_recorded to archive_append(database and archive_list_text(row and 0) and concat(request and ":assembly") and "harness_timing" and assembly_timing and concat("unix-ms:" and int_to_string(ep_time_now_ms())))
             set decision to agent_generate_provider_at(database and run and archive_list_text(row and 3) and request and body and profile and output_reserve and cancellation_reader and read_size and "0")
             set status to archive_list_text(decision and 0)
             if status equals "compaction-required":
@@ -146,11 +159,14 @@ define agent_loop_provider_managed with database as Int and run as Str and profi
     set memory_run to concat(run and "")
     set memory_profile to concat(effective and "")
     set memory_parallel to string_length(memory_path) > 0
+    set memory_gate to create_list()
     if memory_parallel:
-        spawn agent_memory_prepare_parallel(memory_path and memory_run and memory_profile and output_reserve and cancellation_reader and read_size and memory_done)
+        set memory_start to channel
+        set memory_gate to [memory_start,0]
+        spawn agent_memory_prepare_gated(memory_path and memory_run and memory_profile and output_reserve and cancellation_reader and read_size and memory_start and memory_done)
     else:
         set remembered to memory_prepare(database and run and effective and output_reserve and cancellation_reader and read_size)
-    set result to agent_loop_inner_provider_managed(database and run and effective and output_reserve and cancellation_reader and read_size and library and service_stop)
+    set result to agent_loop_inner_provider_gated(database and run and effective and output_reserve and cancellation_reader and read_size and library and service_stop and memory_gate)
     # The inner loop has actually exited, including any autonomous continuation.
     # Publish its terminal head before joining extraction: the Discord supervisor
     # can deliver and release this conversation while retaining the memory worker.
@@ -160,6 +176,11 @@ define agent_loop_provider_managed with database as Int and run as Str and profi
     set failure_head to agent_run_read(database and run)
     # A final response is already persisted and visible before this join. Keep
     # the worker alive until extraction has a durable success/failure receipt.
+    # Deferrable extraction cannot compete with foreground preparation or GPU
+    # work. The input is already durably available through normal memory reads.
+    # Release on every exit (or an explicit question wait), then retain the
+    # existing extraction/index completion and recovery handling.
+    set released to agent_memory_release(memory_gate)
     if memory_parallel:
         set memory_result to receive from memory_done
         # Retry a pre-generation failure after the parallel writer has stopped.
@@ -231,3 +252,18 @@ define agent_foreground_complete with database as Int and run as Str returning I
     set final to archive_list_text(owner and 3)
     set payload to concat("{\"run_id\":" and concat(provider_quote(run) and concat(",\"final_event\":" and concat(provider_quote(final) and "}"))))
     return archive_append(database and archive_list_text(owner and 0) and concat(final and ":foreground-complete") and "foreground_complete" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms())))
+
+# Prepare the foreground context before starting the concurrent extraction writer.
+# Selection and authorization are unchanged. Once the first request is assembled,
+# extraction runs concurrently as before; errors/cancellation also release the gate
+# so the existing durable join and retry cannot strand a waiting worker.
+define agent_memory_release with gate as List returning Int:
+    if length_list(gate) equals 2 and get_list(gate and 1) equals 0:
+        set marked to set_list(gate and 1 and 1)
+        set start to get_list(gate and 0)
+        send 0 to start
+    return 0
+
+define agent_memory_prepare_gated with path as Str and run as Str and profile as Str and reserve as Int and cancellation as Int and read_size as Int and start as Int and completed as Int returning Int:
+    set released to receive from start
+    return agent_memory_prepare_parallel(path and run and profile and reserve and cancellation and read_size and completed)

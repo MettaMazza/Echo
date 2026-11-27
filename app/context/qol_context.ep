@@ -13,11 +13,11 @@ define qol_recall_manifest with database as Int and run as Str and eligible as S
     set owner to agent_run_read(database and run)
     set objective to archive_read_event(database and archive_list_text(owner and 1))
     set config to memory_semantic_config()
-    set query to concat(provider_value(config and provider_member(config and 0 and "query_prefix")) and archive_list_text(objective and 3))
+    set query to concat(provider_value(config and provider_member(config and 0 and "query_prefix")) and memory_semantic_query_text(database and run))
     set stats to history_collect_one(checkpoint_prepare(database and "SELECT json_array(json_array_length(?1),json_array_length(?2),MIN(json_extract(value,'$.source_recorded_utc')),MAX(json_extract(value,'$.source_recorded_utc'))) FROM json_each(?1);" and [eligible,selected]))
     set query_display to query
     if string_length(query_display) > 480:
-        set query_display to concat(substring(query_display and 0 and 480) and " [display truncated; exact query is query_prefix + the referenced objective payload]")
+        set query_display to concat(substring(query_display and 0 and 480) and " [display truncated; exact query is query_prefix + the objective text with its leading bound Discord bot address removed, when present]")
     set mode to "standing-record fallback; semantic query unavailable"
     set installed to history_collect_one(archive_prepare(database and "SELECT name FROM sqlite_master WHERE name='echo_recall_vectors';"))
     if config is not equal to 0 and archive_list_text(installed and 0) equals "found":
@@ -64,9 +64,12 @@ define qol_working_state with database as Int and scope as Str returning Str:
 # Existing session discovery enforces the same private/community scope as a
 # manual tool call. The compact pre-render is explicitly bounded and pageable.
 define qol_session_index with database as Int and run as Str returning Str:
+    return qol_session_index_snapshot(database and run and create_list())
+
+define qol_session_index_snapshot with database as Int and run as Str and access_snapshot as List returning Str:
     if not qol_enabled("recall_awareness"):
         return ""
-    set result to continuity_batch(database and run and "memory_sessions" and "{\"after\":0,\"limit\":12}")
+    set result to continuity_batch_snapshot(database and run and "memory_sessions" and "{\"after\":0,\"limit\":12}" and access_snapshot)
     set compact to history_collect_one(checkpoint_prepare(database and "SELECT COALESCE(group_concat(line,char(10)),'No sessions returned in this scope.') FROM (SELECT json_array(s.session,substr(s.title,1,80),(SELECT MIN(CASE WHEN e.occurred LIKE 'unix-ms:%' THEN strftime('%Y-%m-%dT%H:%M:%SZ',CAST(substr(e.occurred,9) AS REAL)/1000,'unixepoch') ELSE e.occurred END) FROM echo_events e WHERE e.session=s.session AND e.kind IN ('user','assistant_final')),(SELECT MAX(CASE WHEN e.occurred LIKE 'unix-ms:%' THEN strftime('%Y-%m-%dT%H:%M:%SZ',CAST(substr(e.occurred,9) AS REAL)/1000,'unixepoch') ELSE e.occurred END) FROM echo_events e WHERE e.session=s.session AND e.kind IN ('user','assistant_final')),json((SELECT json_group_array(DISTINCT a.principal) FROM echo_runs r JOIN echo_run_authority a ON a.run=r.run WHERE r.session=s.session)),json_extract(j.value,'$.message_count'),'Echo') AS line FROM json_each(?1,'$.sessions') j JOIN echo_sessions s ON s.session=json_extract(j.value,'$.session'));" and [result]))
     set fields to provider_json_tokens(result)
     set next_row to history_collect_one(checkpoint_prepare(database and "SELECT COALESCE(json_extract(?1,'$.next'),'null');" and [result]))
@@ -108,6 +111,9 @@ define qol_wake_notices with database as Int and session as Str and scope as Str
 # bounded block by run + note/config/notice/recall identity, so tool rounds do
 # not repeat tokenization, session enumeration or any inference.
 define qol_prepare with database as Int and session as Str and run as Str and tools_digest as Str returning Int:
+    return qol_prepare_snapshot(database and session and run and tools_digest and create_list())
+
+define qol_prepare_snapshot with database as Int and session as Str and run as Str and tools_digest as Str and access_snapshot as List returning Int:
     if not (qol_enabled("me_file") or else qol_enabled("recall_awareness") or else qol_enabled("change_notices")):
         return 0
     set scope to scratchpad_scope(database and run)
@@ -156,7 +162,7 @@ define qol_prepare with database as Int and session as Str and run as Str and to
     set index to ""
     if qol_enabled("recall_awareness"):
         set manifest to archive_list_text(recalled and 2)
-        set index to qol_session_index(database and run)
+        set index to qol_session_index_snapshot(database and run and access_snapshot)
     set notices to qol_wake_notices(database and session and scope and raw_notices)
     set essential to concat(working and concat("\n" and concat(manifest and concat("\n" and concat(notices and concat("\n" and observed))))))
     set text to concat(essential and concat("\n" and index))
@@ -193,3 +199,26 @@ define qol_context with database as Int and run as Str returning Str:
     if archive_list_text(row and 0) equals "found" and archive_list_text(row and 2) equals memory_context_revision(database and run):
         return archive_list_text(row and 1)
     return "QoL context unavailable; notes and earlier history have not been deleted."
+
+# Replay existing frozen working context at its original run boundary. Current
+# scope/revision must authorize it now; a branch cannot see beyond its boundary.
+# No duplicate archive or persisted permission grant is created.
+define qol_context_replay with database as Int and current_run as Str and source_run as Str and revision as Str returning Str:
+    if source_run equals current_run:
+        return qol_context(database and current_run)
+    if not (qol_enabled("me_file") or else qol_enabled("recall_awareness") or else qol_enabled("change_notices")):
+        return ""
+    set scope to scratchpad_scope(database and current_run)
+    if string_length(scope) equals 0 or else string_length(revision) equals 0:
+        return ""
+    set owner to agent_run_read(database and current_run)
+    set parameters to create_list()
+    set added to append_list(parameters and archive_list_text(owner and 0))
+    set added to append_list(parameters and source_run)
+    set added to append_list(parameters and scope)
+    set added to append_list(parameters and revision)
+    set query to concat(session_scope_sql() and "SELECT json_extract(e.payload,'$.content') FROM scopes s JOIN echo_events e ON e.session=s.session AND e.sequence<=s.boundary JOIN echo_runs r ON r.run=?2 AND r.session=e.session JOIN echo_events objective ON objective.event=r.objective_event WHERE e.kind='qol_context_snapshot' AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?2 AND json_extract(e.payload,'$.scope')=?3 AND json_extract(e.payload,'$.access_revision')=?4 AND objective.event<>s.omit_user AND objective.sequence<=s.boundary ORDER BY e.sequence DESC LIMIT 1;")
+    set row to history_collect_one(checkpoint_prepare(database and query and parameters))
+    if archive_list_text(row and 0) equals "found":
+        return archive_list_text(row and 1)
+    return ""

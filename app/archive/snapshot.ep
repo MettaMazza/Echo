@@ -44,6 +44,13 @@ define archive_verify_all with database as Int returning Int:
 # A FULL-synchronous receipt transaction flushes the output before success.
 # A failed or interrupted candidate must not be advertised as a usable backup.
 define archive_snapshot with database as Int and destination as Str returning Int:
+    return archive_snapshot_mode(database and destination and 0)
+
+# Background is the owner journal handle, or zero for an explicit copy.
+# Background copies yield between bounded SQLite backup steps. A newly active
+# foreground run cancels only this unverified candidate; the durable source and
+# last verified backups remain untouched. Explicit restores do not use this gate.
+define archive_snapshot_mode with database as Int and destination as Str and background as Int returning Int:
     if string_length(destination) equals 0 or else file_exists(destination):
         display "Snapshot needs a new destination."
         return 1
@@ -54,17 +61,13 @@ define archive_snapshot with database as Int and destination as Str returning In
     set closed to ep_dlclose(library)
     if string_length(anchor) equals 0 or else closed is not equal to 0:
         return 1
-    set statement to archive_prepare(database and "VACUUM INTO ?;")
-    if statement equals 0:
-        return 1
-    if archive_bind(statement and 1 and destination) is not equal to 0:
-        set finished to ep_sqlite3_finalize(statement)
-        return 1
-    if archive_finish(statement and 101) is not equal to 0:
-        return 1
     set snapshot to sql_open(destination)
     if snapshot equals 0:
         return 1
+    set copied to archive_snapshot_copy(database and snapshot and background)
+    if copied is not equal to 0:
+        set closed to sql_close(snapshot)
+        return copied
     if archive_verify_all(snapshot) is not equal to 0:
         set closed to sql_close(snapshot)
         return 1
@@ -97,5 +100,84 @@ define archive_restore with source as Str and destination as Str returning Int:
     set result to archive_snapshot(snapshot and destination)
     set closed to sql_close(snapshot)
     if closed is not equal to 0:
+        return 1
+    return result
+
+# sqlite3_backup_step releases the source read lock between calls. Bound the
+# write batch to 64 pages, preserving SQLite's consistent-snapshot semantics
+# when concurrent commits restart a copy. No live inference waits for a backup.
+define archive_snapshot_copy with source as Int and destination as Int and background as Int returning Int:
+    set library to ep_dlopen("/usr/lib/libsqlite3.dylib")
+    if library equals 0:
+        return 1
+    set initialize to ep_dlsym(library and "sqlite3_backup_init")
+    set step to ep_dlsym(library and "sqlite3_backup_step")
+    set finish to ep_dlsym(library and "sqlite3_backup_finish")
+    if initialize equals 0 or else step equals 0 or else finish equals 0:
+        set closed to ep_dlclose(library)
+        return 1
+    # A dedicated read transaction fixes the backup snapshot. Incidental source
+    # commits must not restart a multi-gigabyte copy indefinitely. The original
+    # source connection remains live for foreground/preemption checks.
+    set copy_source to sql_open(archive_main_path(source))
+    if copy_source equals 0:
+        set closed to ep_dlclose(library)
+        return 1
+    if sql_execute(copy_source and "BEGIN;") is not equal to 0:
+        set closed to sql_close(copy_source)
+        set closed to ep_dlclose(library)
+        return 1
+    set pinned to history_collect_one(archive_prepare(copy_source and "SELECT COUNT(*) FROM sqlite_master;"))
+    if not (archive_list_text(pinned and 0) equals "found"):
+        set rolled to sql_execute(copy_source and "ROLLBACK;")
+        set closed to sql_close(copy_source)
+        set closed to ep_dlclose(library)
+        return 1
+    set backup to ep_dlcall4(initialize and destination and str_to_ptr("main") and copy_source and str_to_ptr("main"))
+    if backup equals 0:
+        set rolled to sql_execute(copy_source and "ROLLBACK;")
+        set closed to sql_close(copy_source)
+        set closed to ep_dlclose(library)
+        return 1
+    set result to 1
+    set retries to 0
+    set idle to channel
+    set waits to [idle]
+    repeat while 1 equals 1:
+        if background:
+            if get_argument_count() equals 15 and also get_argument(13) equals "--turn" and also file_exists(get_argument(6)):
+                set result to 2
+                break
+            set active to history_collect_one(archive_prepare(source and "SELECT EXISTS(SELECT 1 FROM echo_runs WHERE state IN ('generating','tools')) OR EXISTS(SELECT 1 FROM echo_tool_calls WHERE state IN ('running','uncertain'));"))
+            if not (archive_list_text(active and 0) equals "found"):
+                break
+            if archive_list_text(active and 1) equals "1":
+                set result to 2
+                break
+            set claimed to history_collect_one(archive_prepare(background and "SELECT EXISTS(SELECT 1 FROM discord_agent_jobs WHERE state='claimed');"))
+            if not (archive_list_text(claimed and 0) equals "found"):
+                break
+            if archive_list_text(claimed and 1) equals "1":
+                set result to 2
+                break
+        set status to ep_dlcall2(step and backup and 64)
+        if status equals 101:
+            set result to 0
+            break
+        if status equals 5 or else status equals 6:
+            set retries to retries + 1
+            if retries > 100:
+                break
+            set waited to select(waits and 10)
+        else if status is not equal to 0:
+            break
+        else:
+            set retries to 0
+            set waited to select(waits and 1)
+    set finished to ep_dlcall1(finish and backup)
+    set rolled to sql_execute(copy_source and "ROLLBACK;")
+    set source_closed to sql_close(copy_source)
+    set closed to ep_dlclose(library)
+    if finished is not equal to 0 or else rolled is not equal to 0 or else source_closed is not equal to 0:
         return 1
     return result

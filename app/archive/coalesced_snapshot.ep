@@ -5,7 +5,7 @@ import "history"
 # writers. Use the existing archive anchor for one process-wide backup lane.
 # A waiter may reuse a verified snapshot that covers its committed event head.
 # Full verification, durable snapshot receipts and external destinations remain.
-define archive_snapshot_coalesced with database as Int and directory as Str returning Int:
+define archive_snapshot_coalesced with database as Int and directory as Str and journal as Int returning Int:
     # Tickets cover all committed database state, including non-event tables.
     if sql_execute(database and "CREATE TABLE IF NOT EXISTS echo_snapshot_requests(singleton INTEGER PRIMARY KEY CHECK(singleton=1),generation INTEGER NOT NULL); BEGIN IMMEDIATE; INSERT INTO echo_snapshot_requests(singleton,generation) VALUES(1,1) ON CONFLICT(singleton) DO UPDATE SET generation=generation+1;") is not equal to 0:
         set rolled_back to sql_execute(database and "ROLLBACK;")
@@ -29,8 +29,15 @@ define archive_snapshot_coalesced with database as Int and directory as Str retu
         return 1
     set lock_function to ep_dlsym(library and "flock")
     set result to 1
-    if lock_function is not equal to 0 and socket_signed_result(ep_dlcall2(lock_function and descriptor and 2)) equals 0:
-        set result to archive_snapshot_coalesced_locked(database and directory and archive_list_text(requested and 1) and library)
+    # A busy backup lane is not unfinished foreground work. Keep the durable
+    # generation ticket pending and return immediately; the next snapshot pass
+    # retries it. Never start a second writer or claim coverage on deferral.
+    if lock_function is not equal to 0:
+        set locked to socket_signed_result(ep_dlcall2(lock_function and descriptor and 6))
+        if locked equals 0:
+            set result to archive_snapshot_coalesced_locked(database and directory and archive_list_text(requested and 1) and library and journal)
+        else if socket_errno(library) equals 35:
+            set result to sql_execute(database and "CREATE TABLE IF NOT EXISTS echo_snapshot_deferrals(singleton INTEGER PRIMARY KEY CHECK(singleton=1),reason TEXT NOT NULL,available_bytes INTEGER NOT NULL,required_bytes INTEGER NOT NULL,observed_ms INTEGER NOT NULL); INSERT OR REPLACE INTO echo_snapshot_deferrals VALUES(1,'writer-busy',-1,-1,CAST(strftime('%s','now') AS INTEGER)*1000);")
     set closed to net_close(descriptor)
     set unloaded to ep_dlclose(library)
     return result
@@ -113,7 +120,7 @@ define archive_snapshot_retention with database as Int and directory as Str and 
             return 1
     return 0
 
-define archive_snapshot_coalesced_locked with database as Int and directory as Str and requested as Str and library as Int returning Int:
+define archive_snapshot_coalesced_locked with database as Int and directory as Str and requested as Str and library as Int and journal as Int returning Int:
     if sql_execute(database and "CREATE TABLE IF NOT EXISTS echo_snapshot_progress(singleton INTEGER PRIMARY KEY CHECK(singleton=1),covered_request INTEGER NOT NULL,covered_sequence INTEGER NOT NULL,path TEXT NOT NULL);") is not equal to 0:
         return 1
     set statement to archive_prepare(database and "SELECT path FROM echo_snapshot_progress WHERE singleton=1 AND covered_request>=CAST(?1 AS INTEGER);")
@@ -156,7 +163,7 @@ define archive_snapshot_coalesced_locked with database as Int and directory as S
     if previous < 0 or else socket_signed_result(ep_dlcall3(set_policy and 0 and 0 and 2)) is not equal to 0:
         return 1
     set destination to concat(directory and concat("/agent-" and concat(ptr_to_str(ep_uuid_v4()) and ".sqlite")))
-    set result to archive_snapshot(database and destination)
+    set result to archive_snapshot_mode(database and destination and journal)
     set restored to socket_signed_result(ep_dlcall3(set_policy and 0 and 0 and previous))
     if result is not equal to 0 or else restored is not equal to 0:
         # This invocation exclusively owns the new UUID destination. A failed
@@ -171,6 +178,8 @@ define archive_snapshot_coalesced_locked with database as Int and directory as S
                 set sidecar to concat(directory and concat("/._" and basename))
                 if file_exists(sidecar):
                     set removed to ep_dlcall1(remove and str_to_ptr(sidecar))
+        if result equals 2 and restored equals 0:
+            return sql_execute(database and "INSERT OR REPLACE INTO echo_snapshot_deferrals VALUES(1,'foreground-active',-1,-1,CAST(strftime('%s','now') AS INTEGER)*1000);")
         return 1
     set statement to archive_prepare(database and "INSERT INTO echo_snapshot_progress(singleton,covered_request,covered_sequence,path) VALUES(1,CAST(?1 AS INTEGER),CAST(?2 AS INTEGER),?3) ON CONFLICT(singleton) DO UPDATE SET covered_request=excluded.covered_request,covered_sequence=excluded.covered_sequence,path=excluded.path;")
     if statement equals 0 or else archive_bind(statement and 1 and archive_list_text(batch and 1)) is not equal to 0 or else archive_bind(statement and 2 and archive_list_text(head and 1)) is not equal to 0 or else archive_bind(statement and 3 and destination) is not equal to 0:

@@ -44,6 +44,9 @@ define discord_rest_observe_memory with library_path as Str and token as Str and
 
 # Deadline-sensitive callbacks retain the response in the journal before execution.
 define discord_rest_transfer_memory with library_path as Str and token as Str and method as Str and route as Str and request_body as Str and connect_ms as Int and total_ms as Int returning List:
+    return discord_rest_transfer_memory_connection(library_path and token and method and route and request_body and connect_ms and total_ms and 0)
+
+define discord_rest_transfer_memory_connection with library_path as Str and token as Str and method as Str and route as Str and request_body as Str and connect_ms as Int and total_ms as Int and connection as Int returning List:
     set system to ep_dlopen("/usr/lib/libSystem.B.dylib")
     if system equals 0:
         return ["platform-unavailable","0","-1"]
@@ -53,7 +56,7 @@ define discord_rest_transfer_memory with library_path as Str and token as Str an
     set headers_size to [0]
     set output to ep_dlcall2(ep_dlsym(system and "open_memstream") and get_list_data_ptr(output_pointer) and get_list_data_ptr(output_size))
     set header_output to ep_dlcall2(ep_dlsym(system and "open_memstream") and get_list_data_ptr(headers_pointer) and get_list_data_ptr(headers_size))
-    set result to discord_rest_transfer_streams_audit(library_path and token and method and route and str_to_ptr(request_body) and string_length(request_body) and "application/json" and system and output and header_output and 0 and connect_ms and total_ms and "")
+    set result to discord_rest_transfer_streams_connection(library_path and token and method and route and str_to_ptr(request_body) and string_length(request_body) and "application/json" and system and output and header_output and 0 and connect_ms and total_ms and "" and connection)
     set body to ""
     set headers to ""
     if get_list(output_pointer and 0) is not equal to 0:
@@ -70,8 +73,12 @@ define discord_rest_transfer_memory with library_path as Str and token as Str an
 # Both receipt forms share the exact transport, TLS, routing, redaction,
 # rate-observation inputs and cleanup. This function owns the supplied streams.
 define discord_rest_transfer_streams_audit with library_path as Str and token as Str and method as Str and route as Str and body_pointer as Int and body_size as Int and content_type as Str and system as Int and output as Int and header_output as Int and durable as Int and connect_ms as Int and total_ms as Int and audit_reason as Str returning List:
+    return discord_rest_transfer_streams_connection(library_path and token and method and route and body_pointer and body_size and content_type and system and output and header_output and durable and connect_ms and total_ms and audit_reason and 0)
+
+define discord_rest_transfer_streams_connection with library_path as Str and token as Str and method as Str and route as Str and body_pointer as Int and body_size as Int and content_type as Str and system as Int and output as Int and header_output as Int and durable as Int and connect_ms as Int and total_ms as Int and audit_reason as Str and connection as Int returning List:
     set entered_ms to ep_time_now_ms()
     set library to discord_library_open(library_path)
+    set open_ms to ep_time_now_ms() - entered_ms
     if system equals 0 or else library equals 0:
         if output is not equal to 0:
             set closed to ep_dlcall1(ep_dlsym(system and "fclose") and output)
@@ -119,7 +126,14 @@ define discord_rest_transfer_streams_audit with library_path as Str and token as
         set added to append_list(denied and "0")
         set added to append_list(denied and "-1")
         return denied
-    set easy to ep_dlcall0(ep_dlsym(library and "curl_easy_init"))
+    set redaction_done_ms to ep_time_now_ms() - entered_ms
+    set easy to connection
+    if easy equals 0:
+        set easy to ep_dlcall0(ep_dlsym(library and "curl_easy_init"))
+    else:
+        # Reset all request options, headers and credentials; retain only the
+        # thread-owned TCP/TLS connection cache for this synchronous pass.
+        set reset to ep_dlcall1(ep_dlsym(library and "curl_easy_reset") and easy)
     set valid to 1
     set setup_error to "unknown"
     if connect_ms < 1 or else total_ms < 1 or else body_size < 0 or else (body_size > 0 and body_pointer equals 0):
@@ -259,6 +273,8 @@ define discord_rest_transfer_streams_audit with library_path as Str and token as
             set setup_ms to ep_time_now_ms() - entered_ms
             set code to ep_dlcall1(ep_dlsym(library and "curl_easy_perform") and easy)
             set timing to discord_rest_timing(library and easy and setup_ms)
+            set timing to concat(substring(timing and 0 and string_length(timing) - 1) and concat(",\"library_open_ms\":" and int_to_string(open_ms)))
+            set timing to concat(timing and concat(",\"redaction_done_ms\":" and concat(int_to_string(redaction_done_ms) and "}")))
             set response to network_curl_info(library and easy and 2097154)
             set status to "transfer-failed"
             if code equals 0:
@@ -266,7 +282,10 @@ define discord_rest_transfer_streams_audit with library_path as Str and token as
     if status equals "setup-failed":
         set status to concat("setup-failed-" and setup_error)
     if easy is not equal to 0:
-        set cleaned to ep_dlcall1(ep_dlsym(library and "curl_easy_cleanup") and easy)
+        if connection equals 0:
+            set cleaned to ep_dlcall1(ep_dlsym(library and "curl_easy_cleanup") and easy)
+        else:
+            set reset to ep_dlcall1(ep_dlsym(library and "curl_easy_reset") and easy)
     if request_headers is not equal to 0:
         set cleaned to ep_dlcall1(ep_dlsym(library and "curl_slist_free_all") and request_headers)
     set rooted_literal_3 to create_list()
