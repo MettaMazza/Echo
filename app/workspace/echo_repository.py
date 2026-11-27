@@ -129,7 +129,7 @@ def command(operation, args, paths):
             raise ValueError('show requires an ancestor revision and a source-scoped path')
         return ['show', '--no-ext-diff', '--no-textconv', rev + ':' + path], [rev]
     if operation == 'ls-files':
-        if before: raise ValueError('Use ls-files with source paths after --')
+        if before: raise ValueError('Use operation ls-files and arguments ["--","app/memory"]. Omit the subcommand from arguments. This target accepts path filters only; read the returned listing to count files.')
         return ['ls-files', '--cached', '--'] + selected, revisions
     if operation == 'rev-parse':
         if before != ['HEAD']: raise ValueError('echo rev-parse supports HEAD')
