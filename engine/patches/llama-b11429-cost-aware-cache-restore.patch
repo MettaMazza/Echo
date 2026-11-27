@@ -1,0 +1,266 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1828,7 +1828,7 @@
+         if (ret) {
+             // A partial slot can match while the shared cache holds a longer prefix.
+             if (!ret->is_processing() && prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION && task.params.cache_prompt) {
+-                if (!prompt_cache->prepare_disk(task.tokens, ret->prompt.tokens.get_common_prefix(task.tokens))) {
++                if (!prompt_cache->prepare_disk(task.tokens, ret->prompt.tokens.get_common_prefix(task.tokens), task.id)) {
+                     return nullptr;
+                 }
+                 SRV_TRC("%s", "updating prompt cache\n");
+@@ -2280,6 +2280,10 @@
+     }
+ 
+     void send_final_response(server_slot & slot) {
++        if (prompt_cache && slot.stats.n_prompt_processed >= 1024 && slot.stats.t_prompt_ms() > 0) {
++            const double measured = 1000.0 * slot.stats.n_prompt_processed / slot.stats.t_prompt_ms();
++            prompt_cache->prefill_tokens_per_second = 0.75 * prompt_cache->prefill_tokens_per_second + 0.25 * measured;
++        }
+         auto res = std::make_unique<server_task_result_cmpl_final>();
+ 
+         res->id      = slot.task->id;
+--- a/tools/server/server-prompt-disk.h
++++ b/tools/server/server-prompt-disk.h
+@@ -314,25 +314,48 @@
+         while (pending.size() > 2) { pending.pop_front(); }
+         wake.notify_one();
+     }
++    // Read a whole on-disk state only when its incremental prefix saves more
++    // compute than the read costs. Rank against the best already-resident prefix.
++    struct restore_choice {
++        size_t index = 0;
++        size_t prefix = 0;
++        double saved_seconds = 0;
++    };
++    static constexpr double initial_read_bytes_per_second = 55.0 * 1024 * 1024;
++private:
++    double read_bytes_per_second = initial_read_bytes_per_second;
++    restore_choice choose(const server_tokens & tokens, size_t resident, uint64_t memory_budget,
++                          double prefill_tokens_per_second) const {
++        restore_choice choice;
++        for (size_t i = 0; i < entries.size(); ++i) {
++            const auto & e = entries[i];
++            if (memory_budget && e.bytes > memory_budget) { continue; }
++            const size_t prefix = e.tokens.get_common_prefix(tokens);
++            if (prefix <= resident || prefix < (e.tokens.size() + 3) / 4) { continue; }
++            const double compute_seconds = double(prefix - resident) / prefill_tokens_per_second;
++            const double gain = compute_seconds - e.bytes / read_bytes_per_second;
++            if (gain > choice.saved_seconds) { choice = {i, prefix, gain}; }
++        }
++        return choice;
++    }
++public:
++    restore_choice plan_restore(const server_tokens & tokens, size_t resident, uint64_t memory_budget,
++                                double prefill_tokens_per_second) {
++        std::unique_lock<std::mutex> guard(mutex, std::try_to_lock);
++        return guard.owns_lock() ? choose(tokens, resident, memory_budget, prefill_tokens_per_second) : restore_choice{};
++    }
+     bool has_better(const server_tokens & tokens, size_t best, uint64_t memory_budget) {
+-        std::unique_lock<std::mutex> guard(mutex, std::try_to_lock);
+-        if (!guard.owns_lock()) { return false; }
+-        for (const auto & e : entries) {
+-            size_t prefix = e.tokens.get_common_prefix(tokens);
+-            if (prefix > best && prefix >= (e.tokens.size()+3)/4 && (!memory_budget || e.bytes <= memory_budget)) { return true; }
+-        }
+-        return false;
+-    }
+-    std::shared_ptr<server_prompt_cache_state> load_best(const server_tokens & tokens, size_t best, const std::list<std::shared_ptr<server_prompt_cache_state>> & memory, uint64_t memory_budget) {
++        return plan_restore(tokens, best, memory_budget, server_prompt_cache::initial_prefill_tokens_per_second).prefix > best;
++    }
++    std::shared_ptr<server_prompt_cache_state> load_best(const server_tokens & tokens, size_t best, const std::list<std::shared_ptr<server_prompt_cache_state>> & memory,
++                                                        uint64_t memory_budget, double prefill_tokens_per_second = server_prompt_cache::initial_prefill_tokens_per_second) {
+         for (const auto & s : memory) { best = std::max(best, s->prompt.tokens.get_common_prefix(tokens)); }
+         std::unique_lock<std::mutex> guard(mutex);
+-        size_t selected=entries.size();
+-        for (size_t i=0; i<entries.size(); ++i) {
+-            size_t prefix = entries[i].tokens.get_common_prefix(tokens);
+-            if (prefix > best && prefix >= (entries[i].tokens.size()+3)/4 && (!memory_budget || entries[i].bytes <= memory_budget)) { best=prefix; selected=i; }
+-        }
+-        if (selected == entries.size()) { return nullptr; }
+-        const std::string selected_name = entries[selected].name;
++        const auto choice = choose(tokens, best, memory_budget, prefill_tokens_per_second);
++        if (!choice.prefix) { return nullptr; }
++        const auto & selected = entries[choice.index];
++        const std::string selected_name = selected.name;
++        const uint64_t selected_bytes = selected.bytes;
+         const auto load_started = std::chrono::steady_clock::now();
+         try {
+             auto result = std::make_shared<server_prompt_cache_state>();
+@@ -340,11 +363,19 @@
+             guard.unlock();
+             header(in); state_data(in, *result); in.finish();
+             guard.lock();
+-            if (result->prompt.tokens.get_common_prefix(tokens) != best) { throw std::runtime_error("cache index mismatch"); }
++            if (result->prompt.tokens.get_common_prefix(tokens) != choice.prefix) { throw std::runtime_error("cache index mismatch"); }
+             for (size_t i=0; i<entries.size(); ++i) {
+                 if (entries[i].name == selected_name) { auto e = std::move(entries[i]); entries.erase(entries.begin()+i); entries.push_back(std::move(e)); break; }
+             }
+-            fprintf(stderr, "persistent prompt cache restored: %d tokens, %zu checkpoints, %.3f seconds\n", result->prompt.n_tokens(), result->prompt.checkpoints.size(), std::chrono::duration<double>(std::chrono::steady_clock::now()-load_started).count());
++            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_started).count();
++            // Tiny files mostly measure open latency. Large files include read,
++            // allocation, copying and verification, exactly as the request sees them.
++            if (selected_bytes >= 1024 * 1024 && elapsed > 0) {
++                const double sample = selected_bytes / elapsed;
++                read_bytes_per_second = (read_bytes_per_second + std::clamp(sample, read_bytes_per_second / 4, read_bytes_per_second * 2)) / 2;
++            }
++            fprintf(stderr, "persistent prompt cache restored: %d tokens, %zu checkpoints, %llu bytes, %zu matched, %.3f seconds\n",
++                    result->prompt.n_tokens(), result->prompt.checkpoints.size(), (unsigned long long) selected_bytes, choice.prefix, elapsed);
+             return result;
+         } catch (const std::exception & e) {
+             fprintf(stderr, "persistent prompt cache restore skipped: %s\n", e.what());
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -102,7 +102,7 @@
+     return out.str();
+ }
+ 
+-server_prompt_cache::~server_prompt_cache() { if (disk_reader.joinable()) { disk_reader.join(); } if(disk_opener.joinable()) { disk_opener.join(); } }
++server_prompt_cache::~server_prompt_cache() { if (restore_alarm.joinable()) { restore_alarm.join(); } if (disk_reader.joinable()) { disk_reader.join(); } if(disk_opener.joinable()) { disk_opener.join(); } }
+ 
+ void server_prompt_cache::enable_disk(const std::string & path, const std::string & identity) {
+     disk_path = path;
+@@ -2050,14 +2050,22 @@
+ 
+ // Disk IO never blocks the inference loop. A completion notification wakes
+ // deferred requests after the immutable snapshot is ready for GPU restoration.
+-bool server_prompt_cache::prepare_disk(const server_tokens & tokens, size_t base_prefix) {
++bool server_prompt_cache::prepare_disk(const server_tokens & tokens, size_t base_prefix, int task_id) {
+     retry_disk();
+     if (!disk && !shared) { return true; }
+     if (disk_read.valid() && disk_read.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+         auto restored = disk_read.get();
++        if (restore_alarm.joinable()) { restore_alarm.join(); }
++        disk_read = {};
+         if (disk_reader.joinable()) { disk_reader.join(); }
+         if (restored) { states.push_back(std::move(restored)); update(); }
+     }
++    // An unrelated request never queues behind this optional restore. An I/O
++    // stall also cannot keep its initiating request from running on an idle slot.
++    if (disk_read.valid()) {
++        return task_id != restore_task || std::chrono::steady_clock::now() >= restore_deadline;
++    }
++    if (task_id == restore_task) { return true; }
+     for (const auto & state : states) {
+         const size_t common = state->prompt.tokens.get_common_prefix(tokens);
+         if (server_prompt_codec::useful_memory_prefix(common, state->prompt.tokens.size())) {
+@@ -2066,23 +2074,39 @@
+     }
+     const size_t shared_prefix = shared ? shared->best_prefix(tokens, base_prefix) : base_prefix;
+     const bool in_shared = shared_prefix > base_prefix;
+-    if (!in_shared && (!disk || !disk->has_better(tokens, base_prefix, limit_size))) { return true; }
+-    if (disk_read.valid()) { return false; }
++    size_t prefix = shared_prefix;
++    if (!in_shared) {
++        if (!disk) { return true; }
++        prefix = disk->plan_restore(tokens, base_prefix, limit_size, prefill_tokens_per_second).prefix;
++        if (prefix <= base_prefix) { return true; }
++    }
++    // Give beneficial restores a bounded head start. A delayed device can
++    // finish in the background, and the result remains reusable on later turns.
++    const double saving = double(prefix - base_prefix) / prefill_tokens_per_second;
++    const auto grace = std::chrono::duration<double>(std::min(5.0, saving));
++    restore_task = task_id;
++    restore_deadline = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(grace);
+     std::promise<std::shared_ptr<server_prompt_cache_state>> promise;
+-    disk_read = promise.get_future();
++    disk_read = promise.get_future().share();
+     auto store = disk;
+     auto ram = shared;
+     auto notify = disk_ready;
+     const size_t maximum = limit_size;
+-    disk_reader = std::thread([store, ram, in_shared, notify, maximum, base_prefix, wanted = tokens.clone(), p = std::move(promise)]() mutable {
++    const double prefill_rate = prefill_tokens_per_second;
++    disk_reader = std::thread([store, ram, in_shared, notify, maximum, base_prefix, prefill_rate, wanted = tokens.clone(), p = std::move(promise)]() mutable {
+         std::shared_ptr<server_prompt_cache_state> result;
+         try {
+             if (in_shared) result = ram->load_best(wanted, base_prefix);
+-            if (!result && store) result = store->load_best(wanted, base_prefix, {}, maximum);
++            if (!result && store) result = store->load_best(wanted, base_prefix, {}, maximum, prefill_rate);
+         }
+         catch (const std::exception & e) { fprintf(stderr, "persistent cache read skipped: %s\n", e.what()); }
+         p.set_value(std::move(result));
+         if (notify) { notify(); }
+     });
++    if (notify) {
++        restore_alarm = std::thread([ready = disk_read, deadline = restore_deadline, notify] {
++            if (ready.wait_until(deadline) == std::future_status::timeout) { notify(); }
++        });
++    }
+     return false;
+ }
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -674,10 +674,15 @@
+     std::future<std::pair<std::shared_ptr<server_prompt_disk>,bool>> disk_open;
+     std::thread disk_opener;
+     void persist(server_prompt_cache_state * state);
+-    std::future<std::shared_ptr<server_prompt_cache_state>> disk_read;
++    static constexpr double initial_prefill_tokens_per_second = 850.0;
++    double prefill_tokens_per_second = initial_prefill_tokens_per_second;
++    int restore_task = -1;
++    std::chrono::steady_clock::time_point restore_deadline;
++    std::shared_future<std::shared_ptr<server_prompt_cache_state>> disk_read;
++    std::thread restore_alarm;
+     std::thread disk_reader;
+     std::function<void()> disk_ready;
+-    bool prepare_disk(const server_tokens & tokens, size_t base_prefix);
++    bool prepare_disk(const server_tokens & tokens, size_t base_prefix, int task_id);
+ 
+     // in bytes, 0 = no limit
+     size_t limit_size = 0;
+--- a/tools/server/test-prompt-disk.cpp
++++ b/tools/server/test-prompt-disk.cpp
+@@ -206,7 +206,9 @@
+     }
+     {
+         server_prompt_disk store(dir,identity,cap,0);
+-        auto got=store.load_best(continuation,0,empty,cap);
++        // Keep the cross-buffer codec test eligible with its artificial five-token prompt.
++        assert(!store.has_better(continuation, 0, cap));
++        auto got=store.load_best(continuation,0,empty,cap,20);
+         assert(got && got->data.main==sample->data.main && got->data.drft==sample->data.drft);
+         assert(got->prompt.checkpoints.size()==128 && got->prompt.checkpoints.back().data_spec==ck.data_spec);
+     }
+@@ -231,12 +233,40 @@
+         server_prompt_shared incompatible(dir,std::string(64,'c'),cap);assert(!incompatible.load_best(continuation,0));incompatible.clear();
+         server_prompt_shared bounded(dir,identity,1024);bounded.save(sample);assert(!bounded.has_better(continuation,0));bounded.clear();
+     }
++    // An on-disk hit is only useful if its incremental reuse pays for the file read.
++    {
++        const auto folder = dir / "cost";
++        std::filesystem::create_directory(folder); chmod(folder.c_str(), 0700);
++        auto donor = std::make_shared<server_prompt_cache_state>();
++        llama_tokens seq(20, 1);
++        donor->prompt.tokens = server_tokens(seq, false);
++        donor->data.main.resize(4 * 1024 * 1024);
++        { server_prompt_disk writer(folder, identity, 128*1024*1024, 0); writer.submit(donor); }
++        server_prompt_cache cache(128,262144);
++        cache.disk=std::make_shared<server_prompt_disk>(folder,identity,128*1024*1024,0);
++        seq[12] = 2;
++        server_tokens asked(seq,false);
++        assert(!cache.disk->plan_restore(asked,0,cache.limit_size,844).prefix);
++        assert(!cache.disk->load_best(asked,0,{},cache.limit_size,844));
++        assert(cache.prepare_disk(asked,0,100)); assert(!cache.disk_read.valid());
++        // At 20 tokens/s the same file beats recomputing 12 tokens, but not one.
++        assert(cache.disk->plan_restore(asked,0,cache.limit_size,20).prefix == 12);
++        assert(!cache.disk->plan_restore(asked,11,cache.limit_size,20).prefix);
++        // A blocked file read never delays other callers, or its owner past the deadline.
++        std::promise<std::shared_ptr<server_prompt_cache_state>> blocked;
++        cache.disk_read = blocked.get_future().share(); cache.restore_task = 101;
++        cache.restore_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(1);
++        assert(!cache.prepare_disk(asked,0,101)); assert(cache.prepare_disk(asked,0,102));
++        cache.restore_deadline=std::chrono::steady_clock::now();
++        assert(cache.prepare_disk(asked,0,101)); blocked.set_value(nullptr);
++        assert(cache.prepare_disk(asked,0,101));
++    }
+     // A pending filesystem opener cannot hold the inference admission path.
+     {
+         std::promise<std::pair<std::shared_ptr<server_prompt_disk>,bool>> blocked;
+         server_prompt_cache cache(64,1024);cache.disk_path=dir;cache.disk_open=blocked.get_future();
+         const auto started=std::chrono::steady_clock::now();
+-        assert(cache.prepare_disk(continuation,0));
++        assert(cache.prepare_disk(continuation,0,42));
+         assert(std::chrono::steady_clock::now()-started<std::chrono::milliseconds(100));
+         blocked.set_value({nullptr,false});
+     }

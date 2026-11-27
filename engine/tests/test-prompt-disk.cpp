@@ -206,7 +206,9 @@ int main() {
     }
     {
         server_prompt_disk store(dir,identity,cap,0);
-        auto got=store.load_best(continuation,0,empty,cap);
+        // Keep the cross-buffer codec test eligible with its artificial five-token prompt.
+        assert(!store.has_better(continuation, 0, cap));
+        auto got=store.load_best(continuation,0,empty,cap,20);
         assert(got && got->data.main==sample->data.main && got->data.drft==sample->data.drft);
         assert(got->prompt.checkpoints.size()==128 && got->prompt.checkpoints.back().data_spec==ck.data_spec);
     }
@@ -231,12 +233,40 @@ int main() {
         server_prompt_shared incompatible(dir,std::string(64,'c'),cap);assert(!incompatible.load_best(continuation,0));incompatible.clear();
         server_prompt_shared bounded(dir,identity,1024);bounded.save(sample);assert(!bounded.has_better(continuation,0));bounded.clear();
     }
+    // An on-disk hit is only useful if its incremental reuse pays for the file read.
+    {
+        const auto folder = dir / "cost";
+        std::filesystem::create_directory(folder); chmod(folder.c_str(), 0700);
+        auto donor = std::make_shared<server_prompt_cache_state>();
+        llama_tokens seq(20, 1);
+        donor->prompt.tokens = server_tokens(seq, false);
+        donor->data.main.resize(4 * 1024 * 1024);
+        { server_prompt_disk writer(folder, identity, 128*1024*1024, 0); writer.submit(donor); }
+        server_prompt_cache cache(128,262144);
+        cache.disk=std::make_shared<server_prompt_disk>(folder,identity,128*1024*1024,0);
+        seq[12] = 2;
+        server_tokens asked(seq,false);
+        assert(!cache.disk->plan_restore(asked,0,cache.limit_size,844).prefix);
+        assert(!cache.disk->load_best(asked,0,{},cache.limit_size,844));
+        assert(cache.prepare_disk(asked,0,100)); assert(!cache.disk_read.valid());
+        // At 20 tokens/s the same file beats recomputing 12 tokens, but not one.
+        assert(cache.disk->plan_restore(asked,0,cache.limit_size,20).prefix == 12);
+        assert(!cache.disk->plan_restore(asked,11,cache.limit_size,20).prefix);
+        // A blocked file read never delays other callers, or its owner past the deadline.
+        std::promise<std::shared_ptr<server_prompt_cache_state>> blocked;
+        cache.disk_read = blocked.get_future().share(); cache.restore_task = 101;
+        cache.restore_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+        assert(!cache.prepare_disk(asked,0,101)); assert(cache.prepare_disk(asked,0,102));
+        cache.restore_deadline=std::chrono::steady_clock::now();
+        assert(cache.prepare_disk(asked,0,101)); blocked.set_value(nullptr);
+        assert(cache.prepare_disk(asked,0,101));
+    }
     // A pending filesystem opener cannot hold the inference admission path.
     {
         std::promise<std::pair<std::shared_ptr<server_prompt_disk>,bool>> blocked;
         server_prompt_cache cache(64,1024);cache.disk_path=dir;cache.disk_open=blocked.get_future();
         const auto started=std::chrono::steady_clock::now();
-        assert(cache.prepare_disk(continuation,0));
+        assert(cache.prepare_disk(continuation,0,42));
         assert(std::chrono::steady_clock::now()-started<std::chrono::milliseconds(100));
         blocked.set_value({nullptr,false});
     }
