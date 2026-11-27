@@ -1,0 +1,89 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3156,6 +3156,53 @@
+         }
+     }
+ 
++    // A completed device batch is a safe fork point. Only share the plain-text
++    // prefix that both requests actually contain, leaving one token for logits.
++    // An unfinished or cancelled source is reconsidered on the next iteration.
++    bool wait_for_shared_prefill(server_slot & target) {
++        if (target.state != SLOT_STATE_STARTED || target.task->type != SERVER_TASK_TYPE_COMPLETION ||
++                !target.task->params.cache_prompt || target.task->is_parent() || target.task->is_child() ||
++                ctx_dft || !target.lora.empty() || !target.inp_embd.empty()) {
++            return false;
++        }
++        const auto & input = target.task->tokens;
++        const int quantum = llama_n_batch(ctx_tgt);
++        if (target.task->n_tokens() <= quantum || input.contains_media()) {
++            return false;
++        }
++        const int retained = target.prompt.tokens.get_common_prefix(input);
++        int best = retained;
++        int source_limit = 0;
++        server_slot * source = nullptr;
++        for (auto & peer : slots) {
++            if (peer.state != SLOT_STATE_PROCESSING_PROMPT || !peer.task->params.cache_prompt ||
++                    peer.task->is_parent() || peer.task->is_child() ||
++                    peer.task->params.echo_background != target.task->params.echo_background ||
++                    !target.can_batch_with(peer) || peer.task->tokens.contains_media()) {
++                continue;
++            }
++            const int done = peer.prompt.n_tokens();
++            const int limit = std::min({int(input.get_common_prefix(peer.task->tokens)),
++                    target.task->n_tokens() - 1, peer.task->n_tokens() - 1});
++            if (done > 0 && done <= limit && limit - retained >= quantum && done > best) {
++                best = done;
++                source_limit = limit;
++                source = &peer;
++            }
++        }
++        if (source == nullptr) {
++            return false;
++        }
++        // Continue the source alone until its next full batch would cross
++        // the divergence. The independent suffixes then schedule normally.
++        if (source_limit - best >= quantum) {
++            return true;
++        }
++        source->copy_prompt_to(target);
++        SLT_INF(target, "reused %d completed prefix tokens from active slot %d\n", best, source->id);
++        return false;
++    }
++
+     void pre_decode() {
+         // apply context-shift if needed
+         // TODO: simplify and improve
+@@ -3224,6 +3271,12 @@
+         // start populating the batch for this iteration
+         batch.clear();
+ 
++        // Decide before any slot appends tokens for the not-yet-evaluated batch.
++        std::vector<bool> waiting_for_prefix(slots.size(), false);
++        for (auto & slot : slots) {
++            waiting_for_prefix[slot.id] = wait_for_shared_prefill(slot);
++        }
++
+         // track if given slot can be batched with slots already in the batch
+         auto & slot_batched = batch.slot_batched;
+ 
+@@ -3430,7 +3483,7 @@
+                     return; // batch is full, skip remaining slots
+                 }
+ 
+-                if (!slot.is_processing() || !eligible(slot)) {
++                if (!slot.is_processing() || !eligible(slot) || waiting_for_prefix[slot.id]) {
+                     return;
+                 }
+ 
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -240,6 +240,8 @@
+         map_idx_to_media.clear();
+         tokens.clear();
+     }
++
++    bool contains_media() const { return !map_idx_to_media.empty(); }
+ 
+     void keep_first(size_t n);
+ 

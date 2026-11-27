@@ -1,0 +1,545 @@
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include <sstream>
+ #include "server-prompt-disk.h"
++#include "server-prompt-shared.h"
+ 
+ #if defined(__APPLE__)
+ #include <crt_externs.h>
+@@ -54,17 +55,45 @@
+     return out.str();
+ }
+ 
+-server_prompt_cache::~server_prompt_cache() { if (disk_reader.joinable()) { disk_reader.join(); } }
++server_prompt_cache::~server_prompt_cache() { if (disk_reader.joinable()) { disk_reader.join(); } if(disk_opener.joinable()) { disk_opener.join(); } }
+ 
+ void server_prompt_cache::enable_disk(const std::string & path, const std::string & identity) {
+-    try { disk = std::make_shared<server_prompt_disk>(path, prompt_disk_identity(identity)); SRV_INF("persistent prompt cache enabled at %s\n", path.c_str()); }
+-    catch (const std::exception & e) { SRV_WRN("persistent cache disabled: %s\n", e.what()); }
++    disk_path = path;
++    disk_identity = prompt_disk_identity(identity);
++    try { shared = std::make_shared<server_prompt_shared>(path,disk_identity,limit_size); }
++    catch(const std::exception & e) { SRV_WRN("shared cache unavailable: %s\n",e.what()); }
++    retry_disk();
++}
++
++void server_prompt_cache::retry_disk() {
++    if (disk || disk_path.empty()) { return; }
++    if(disk_open.valid()) {
++        if(disk_open.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
++        auto opened=disk_open.get();if(disk_opener.joinable())disk_opener.join();
++        disk=std::move(opened.first);
++        if(disk) SRV_INF("persistent prompt cache enabled at %s\n",disk_path.c_str());
++        else if(opened.second) disk_retry_after=ggml_time_us()+1000000;
++        else disk_path.clear();
++        return;
++    }
++    if(ggml_time_us()<disk_retry_after)return;
++    std::promise<std::pair<std::shared_ptr<server_prompt_disk>,bool>> promise;disk_open=promise.get_future();
++    disk_opener=std::thread([path=disk_path,identity=disk_identity,p=std::move(promise)]() mutable {
++        try {p.set_value({std::make_shared<server_prompt_disk>(path,identity),false});}
++        catch(const std::system_error & e) {
++            const bool retry=e.code().value()==EWOULDBLOCK||e.code().value()==EAGAIN;
++            fprintf(stderr,"persistent cache open deferred=%d: %s\n",retry,e.what());p.set_value({nullptr,retry});
++        }catch(const std::exception & e){fprintf(stderr,"persistent cache unavailable: %s\n",e.what());p.set_value({nullptr,false});}
++    });
+ }
+ 
+ void server_prompt_cache::persist(server_prompt_cache_state * state) {
+-    if (!disk) { return; }
+     for (const auto & entry : states) {
+-        if (entry.get() == state) { disk->submit(entry); return; }
++        if (entry.get() != state) { continue; }
++        if(shared) try { shared->submit(entry); } catch(const std::exception & e) { SRV_WRN("shared cache save skipped: %s\n",e.what()); }
++        retry_disk();
++        if(disk) { disk->submit(entry); }
++        return;
+     }
+ }
+ 
+@@ -1970,23 +1999,29 @@
+ // Disk IO never blocks the inference loop. A completion notification wakes
+ // deferred requests after the immutable snapshot is ready for GPU restoration.
+ bool server_prompt_cache::prepare_disk(const server_tokens & tokens, size_t base_prefix) {
+-    if (!disk) { return true; }
++    retry_disk();
++    if (!disk && !shared) { return true; }
+     if (disk_read.valid() && disk_read.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+         auto restored = disk_read.get();
+         if (disk_reader.joinable()) { disk_reader.join(); }
+         if (restored) { states.push_back(std::move(restored)); update(); }
+     }
+     for (const auto & state : states) { base_prefix = std::max(base_prefix, state->prompt.tokens.get_common_prefix(tokens)); }
+-    if (!disk->has_better(tokens, base_prefix, limit_size)) { return true; }
++    const bool in_shared = shared && shared->has_better(tokens,base_prefix);
++    if (!in_shared && (!disk || !disk->has_better(tokens, base_prefix, limit_size))) { return true; }
+     if (disk_read.valid()) { return false; }
+     std::promise<std::shared_ptr<server_prompt_cache_state>> promise;
+     disk_read = promise.get_future();
+     auto store = disk;
++    auto ram = shared;
+     auto notify = disk_ready;
+     const size_t maximum = limit_size;
+-    disk_reader = std::thread([store, notify, maximum, base_prefix, wanted = tokens.clone(), p = std::move(promise)]() mutable {
++    disk_reader = std::thread([store, ram, in_shared, notify, maximum, base_prefix, wanted = tokens.clone(), p = std::move(promise)]() mutable {
+         std::shared_ptr<server_prompt_cache_state> result;
+-        try { result = store->load_best(wanted, base_prefix, {}, maximum); }
++        try {
++            if(in_shared) result=ram->load_best(wanted,base_prefix);
++            if(!result && store) result=store->load_best(wanted,base_prefix,{},maximum);
++        }
+         catch (const std::exception & e) { fprintf(stderr, "persistent cache read skipped: %s\n", e.what()); }
+         p.set_value(std::move(result));
+         if (notify) { notify(); }
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -654,6 +654,7 @@
+ };
+ 
+ class server_prompt_disk;
++class server_prompt_shared;
+ 
+ struct server_prompt_cache {
+     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
+@@ -664,7 +665,13 @@
+     ~server_prompt_cache();
+     std::list<std::shared_ptr<server_prompt_cache_state>> states;
+     std::shared_ptr<server_prompt_disk> disk;
++    std::shared_ptr<server_prompt_shared> shared;
+     void enable_disk(const std::string & path, const std::string & identity);
++    void retry_disk();
++    std::string disk_path, disk_identity;
++    int64_t disk_retry_after = 0;
++    std::future<std::pair<std::shared_ptr<server_prompt_disk>,bool>> disk_open;
++    std::thread disk_opener;
+     void persist(server_prompt_cache_state * state);
+     std::future<std::shared_ptr<server_prompt_cache_state>> disk_read;
+     std::thread disk_reader;
+--- a/tools/server/server-prompt-disk.h
++++ b/tools/server/server-prompt-disk.h
+@@ -1,4 +1,6 @@
++#include <system_error>
+ #pragma once
++#include "server-prompt-codec.h"
+ // Disposable, bounded inference cache. Never a conversation archive.
+ // The writer owns immutable shared snapshots, not a model context. No model
+ // calls or filesystem writes run on the inference thread.
+@@ -15,6 +17,7 @@
+ #include <sys/file.h>
+ #include <sys/stat.h>
+ #include <sys/statvfs.h>
++#include <sys/resource.h>
+ #include <unistd.h>
+ #ifdef __APPLE__
+ #include <pthread/qos.h>
+@@ -30,6 +33,7 @@
+     std::string identity;
+     std::vector<entry> entries;
+     std::mutex mutex;
++    std::mutex queue_mutex;
+     std::condition_variable wake;
+     std::shared_ptr<server_prompt_cache_state> pending;
+     std::thread worker;
+@@ -51,6 +55,31 @@
+         uint64_t hash = 14695981039346656037ULL;
+         bool writing;
+         uint64_t free_reserve;
++        static constexpr size_t buffer_capacity = 8*1024*1024;
++        std::vector<char> buffer = std::vector<char>(buffer_capacity);
++        size_t buffer_used = 0;
++        size_t buffer_position = 0;
++        uint64_t physical_remaining = 0;
++        void flush_buffer() {
++            if (!buffer_used) { return; }
++            if (free_reserve) {
++                struct statvfs space{};
++                if (fstatvfs(fd, &space) || (uint64_t)space.f_bavail*space.f_frsize < free_reserve+buffer_used) {
++                    throw std::runtime_error("cache free-space reserve reached");
++                }
++            }
++            size_t done = 0;
++            while (done < buffer_used) {
++                const ssize_t count = ::write(fd, buffer.data()+done, std::min<size_t>(buffer_used-done, 512*1024));
++                if (count < 0 && errno == EINTR) { continue; }
++                if (count <= 0) { throw std::runtime_error("incomplete cache IO"); }
++                done += count;
++                // Pace outside the filesystem call, never while holding its
++                // vnode/volume locks. One bounded request may be outstanding.
++                if (done < buffer_used) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
++            }
++            buffer_used = 0;
++        }
+         stream(const std::filesystem::path & path, bool write_mode, uint64_t max_bytes, uint64_t reserved = 0) : remaining(max_bytes), writing(write_mode), free_reserve(reserved) {
+             fd = ::open(path.c_str(), (writing ? O_WRONLY|O_CREAT|O_EXCL : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC, 0600);
+             if (fd < 0) { throw std::runtime_error("cache file open failed"); }
+@@ -58,22 +87,35 @@
+             if (fstat(fd, &s) || !S_ISREG(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 0077) || s.st_nlink != 1) {
+                 close(fd); throw std::runtime_error("unsafe cache file");
+             }
+-            if (!writing) { remaining = std::min<uint64_t>(remaining, s.st_size); }
++#ifdef __APPLE__
++            if (writing && fcntl(fd, F_SINGLE_WRITER, 1) == -1) {
++                close(fd); throw std::system_error(errno, std::generic_category(), "cache single writer policy");
++            }
++#endif
++            if (!writing) { remaining = std::min<uint64_t>(remaining, s.st_size); physical_remaining = remaining; }
+         }
+         ~stream() { close(fd); }
+         void bytes(void * data, size_t n, bool hashed = true) {
+             if (n > remaining) { throw std::runtime_error("cache length exceeded"); }
+             size_t done = 0;
+             while (done < n) {
+-                const size_t chunk = std::min<size_t>(n-done, 8*1024*1024);
+-                if (writing && free_reserve) {
+-                    struct statvfs space{};
+-                    if (fstatvfs(fd, &space) || (uint64_t)space.f_bavail*space.f_frsize < free_reserve+chunk) { throw std::runtime_error("cache free-space reserve reached"); }
++                if (writing) {
++                    const size_t chunk = std::min(n-done, buffer_capacity-buffer_used);
++                    std::memcpy(buffer.data()+buffer_used, static_cast<char *>(data)+done, chunk);
++                    buffer_used += chunk; done += chunk;
++                    if (buffer_used == buffer_capacity) { flush_buffer(); }
++                } else {
++                    if (buffer_position == buffer_used) {
++                        const size_t wanted = std::min<uint64_t>(buffer_capacity, physical_remaining);
++                        ssize_t count = ::read(fd, buffer.data(), wanted);
++                        if (count < 0 && errno == EINTR) { continue; }
++                        if (count <= 0) { throw std::runtime_error("incomplete cache IO"); }
++                        buffer_position = 0; buffer_used = count; physical_remaining -= count;
++                    }
++                    const size_t chunk = std::min(n-done, buffer_used-buffer_position);
++                    std::memcpy(static_cast<char *>(data)+done, buffer.data()+buffer_position, chunk);
++                    buffer_position += chunk; done += chunk;
+                 }
+-                ssize_t count = writing ? ::write(fd, static_cast<char *>(data)+done, chunk) : ::read(fd, static_cast<char *>(data)+done, chunk);
+-                if (count < 0 && errno == EINTR) { continue; }
+-                if (count <= 0) { throw std::runtime_error("incomplete cache IO"); }
+-                done += count;
+             }
+             if (hashed) { hash = checksum(data, n, hash); }
+             remaining -= n;
+@@ -89,6 +131,7 @@
+             uint64_t expected = hash;
+             bytes(&expected, sizeof(expected), false);
+             if (expected != hash) { throw std::runtime_error("cache checksum mismatch"); }
++            if (writing) { flush_buffer(); }
+             if (writing && fsync(fd)) { throw std::runtime_error("cache flush failed"); }
+             if (!writing && remaining != 0) { throw std::runtime_error("cache trailing bytes"); }
+         }
+@@ -99,17 +142,7 @@
+         io.bytes(&actual[0], actual.size());
+         if (actual != magic) { throw std::runtime_error("incompatible cache identity"); }
+     }
+-    void token_data(stream & io, server_tokens & tokens) {
+-        std::vector<llama_token> packed;
+-        if (io.writing) {
+-            auto raw = tokens.serialize();
+-            if (raw.size() % sizeof(llama_token)) { throw std::runtime_error("invalid serialized tokens"); }
+-            packed.resize(raw.size()/sizeof(llama_token));
+-            memcpy(packed.data(), raw.data(), raw.size());
+-        }
+-        io.vector(packed, max_tokens_bytes);
+-        if (!io.writing) { tokens = server_tokens::deserialize(packed, true); }
+-    }
++    void token_data(stream & io, server_tokens & tokens) { server_prompt_codec::token_data(io,tokens); }
+     uint64_t estimated_size(const server_prompt_cache_state & state) const {
+         uint64_t n = state.data.size() + max_tokens_bytes;
+         size_t i = 0, stride = 1;
+@@ -118,29 +151,7 @@
+         }
+         return n + 4096;
+     }
+-    void state_data(stream & io, server_prompt_cache_state & state) {
+-        token_data(io, state.prompt.tokens);
+-        io.vector(state.data.main, budget);
+-        io.vector(state.data.drft, budget);
+-        uint64_t count = 0;
+-        size_t i = 0, stride = 1;
+-        if (io.writing) {
+-            for (const auto & c : state.prompt.checkpoints) { (void)c; if (++i % stride == 0 || i == state.prompt.checkpoints.size()) { ++count; } }
+-        }
+-        io.number(count);
+-        if (count > max_checkpoints+1) { throw std::runtime_error("invalid checkpoint count"); }
+-        auto checkpoint = [&](common_prompt_checkpoint & c) {
+-            io.number(c.n_tokens); io.number(c.pos_min); io.number(c.pos_max);
+-            io.vector(c.data_tgt, budget); io.vector(c.data_dft, budget); io.vector(c.data_spec, budget);
+-            if (c.n_tokens < 0 || c.n_tokens > state.prompt.n_tokens() || c.pos_min > c.pos_max) { throw std::runtime_error("invalid checkpoint boundary"); }
+-        };
+-        if (io.writing) {
+-            i = 0;
+-            for (auto & c : state.prompt.checkpoints) { if (++i % stride == 0 || i == state.prompt.checkpoints.size()) { checkpoint(c); } }
+-        } else {
+-            for (uint64_t j = 0; j < count; ++j) { state.prompt.checkpoints.emplace_back(); checkpoint(state.prompt.checkpoints.back()); }
+-        }
+-    }
++    void state_data(stream & io, server_prompt_cache_state & state) { server_prompt_codec::state_data(io,state,budget); }
+     void remove_entry(size_t i) {
+         std::error_code ec;
+         std::filesystem::remove(root/(entries[i].name+".meta"), ec);
+@@ -149,6 +160,7 @@
+         entries.erase(entries.begin()+i);
+     }
+     void save(const std::shared_ptr<server_prompt_cache_state> & state) {
++        const auto save_started = std::chrono::steady_clock::now();
+         const uint64_t required = estimated_size(*state);
+         if (required > budget || state->prompt.checkpoints.size() > max_checkpoints) { return; }
+         auto packed = state->prompt.tokens.serialize();
+@@ -180,22 +192,25 @@
+             std::filesystem::rename(data_tmp, root/(name+".kv"));
+             std::filesystem::rename(meta_tmp, root/(name+".meta"));
+             entries.push_back({name, state->prompt.tokens.clone(), size+std::filesystem::file_size(root/(name+".meta"))});
+-            fprintf(stderr, "persistent prompt cache saved: %d tokens, %llu bytes\n", state->prompt.n_tokens(), (unsigned long long)size);
++            fprintf(stderr, "persistent prompt cache saved: %d tokens, %llu bytes, %.3f seconds\n", state->prompt.n_tokens(), (unsigned long long)size, std::chrono::duration<double>(std::chrono::steady_clock::now()-save_started).count());
+         } catch (...) {
+             std::error_code ec; std::filesystem::remove(data_tmp, ec); std::filesystem::remove(meta_tmp, ec); throw;
+         }
+     }
+     void run() {
+ #ifdef __APPLE__
+-        // Persistence is background work even when foreground inference uses
+-        // an Interactive launchd service. Do not inherit its disk IO priority.
+-        const int qos_error = pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+-        if (qos_error) { fprintf(stderr, "persistent cache background QoS failed: %d\n", qos_error); }
++        // Kernel-throttled writes can sleep while holding filesystem locks.
++        // Use normal IO with bounded, explicitly paced writes outside syscalls
++        // so foreground readers do not wait behind a throttled vnode owner.
++        const int qos_error = pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
++        const int io_error = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_IMPORTANT);
++        if (qos_error || io_error) { fprintf(stderr, "persistent cache scheduling failed: qos=%d io=%d\n", qos_error, io_error); }
++        fprintf(stderr, "persistent cache writer IO policy: %d\n", getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD));
+ #endif
+         for (;;) {
+             std::shared_ptr<server_prompt_cache_state> next;
+             {
+-                std::unique_lock<std::mutex> guard(mutex);
++                std::unique_lock<std::mutex> guard(queue_mutex);
+                 wake.wait(guard, [&] { return stopping || pending; });
+                 if (!pending) { return; }
+                 next = std::move(pending);
+@@ -210,7 +225,12 @@
+         struct stat s{};
+         if (lstat(root.c_str(), &s) || !S_ISDIR(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 0077)) { throw std::runtime_error("cache directory must be owned, private and precreated"); }
+         lock_fd = ::open((root/"cache.lock").c_str(), O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC, 0600);
+-        if (lock_fd < 0 || flock(lock_fd, LOCK_EX|LOCK_NB)) { if (lock_fd >= 0) close(lock_fd); throw std::runtime_error("cache already owned"); }
++        if (lock_fd < 0) { throw std::system_error(errno, std::generic_category(), "cache lock open"); }
++        if (flock(lock_fd, LOCK_EX|LOCK_NB)) {
++            const int error = errno;
++            close(lock_fd); lock_fd = -1;
++            throw std::system_error(error, std::generic_category(), "cache lock acquisition");
++        }
+         try {
+             // Only this store's hex-named artifacts are managed. A failed save
+             // leaves no usable metadata and is safely discarded on restart.
+@@ -238,15 +258,16 @@
+         } catch (...) { close(lock_fd); throw; }
+     }
+     ~server_prompt_disk() {
+-        { std::lock_guard<std::mutex> guard(mutex); stopping = true; }
++        { std::lock_guard<std::mutex> guard(queue_mutex); stopping = true; }
+         wake.notify_one(); if (worker.joinable()) { worker.join(); } close(lock_fd);
+     }
+     void submit(const std::shared_ptr<server_prompt_cache_state> & state) {
+         // One writer and one replaceable pending snapshot: bounded memory and IO.
+-        std::lock_guard<std::mutex> guard(mutex); pending = state; wake.notify_one();
++        std::lock_guard<std::mutex> guard(queue_mutex); pending = state; wake.notify_one();
+     }
+     bool has_better(const server_tokens & tokens, size_t best, uint64_t memory_budget) {
+-        std::lock_guard<std::mutex> guard(mutex);
++        std::unique_lock<std::mutex> guard(mutex, std::try_to_lock);
++        if (!guard.owns_lock()) { return false; }
+         for (const auto & e : entries) {
+             size_t prefix = e.tokens.get_common_prefix(tokens);
+             if (prefix > best && prefix >= e.tokens.size()/4 && (!memory_budget || e.bytes <= memory_budget)) { return true; }
+@@ -263,6 +284,7 @@
+         }
+         if (selected == entries.size()) { return nullptr; }
+         const std::string selected_name = entries[selected].name;
++        const auto load_started = std::chrono::steady_clock::now();
+         try {
+             auto result = std::make_shared<server_prompt_cache_state>();
+             stream in(root/(selected_name+".kv"), false, budget);
+@@ -273,7 +295,7 @@
+             for (size_t i=0; i<entries.size(); ++i) {
+                 if (entries[i].name == selected_name) { auto e = std::move(entries[i]); entries.erase(entries.begin()+i); entries.push_back(std::move(e)); break; }
+             }
+-            fprintf(stderr, "persistent prompt cache restored: %d tokens, %zu checkpoints\n", result->prompt.n_tokens(), result->prompt.checkpoints.size());
++            fprintf(stderr, "persistent prompt cache restored: %d tokens, %zu checkpoints, %.3f seconds\n", result->prompt.n_tokens(), result->prompt.checkpoints.size(), std::chrono::duration<double>(std::chrono::steady_clock::now()-load_started).count());
+             return result;
+         } catch (const std::exception & e) {
+             fprintf(stderr, "persistent prompt cache restore skipped: %s\n", e.what());
+--- /dev/null
++++ b/tools/server/server-prompt-codec.h
+@@ -0,0 +1,39 @@
++#pragma once
++struct server_prompt_codec {
++    static constexpr uint64_t max_tokens_bytes=64ULL*1024*1024;
++    static constexpr size_t max_checkpoints=4096;
++    template<class IO> static void token_data(IO & io, server_tokens & tokens) {
++        std::vector<llama_token> packed;
++        if (io.writing) {
++            auto raw = tokens.serialize();
++            if (raw.size() % sizeof(llama_token)) { throw std::runtime_error("invalid serialized tokens"); }
++            packed.resize(raw.size()/sizeof(llama_token));
++            memcpy(packed.data(), raw.data(), raw.size());
++        }
++        io.vector(packed, max_tokens_bytes);
++        if (!io.writing) { tokens = server_tokens::deserialize(packed, true); }
++    }
++    template<class IO> static void state_data(IO & io, server_prompt_cache_state & state, uint64_t budget) {
++        token_data(io, state.prompt.tokens);
++        io.vector(state.data.main, budget);
++        io.vector(state.data.drft, budget);
++        uint64_t count = 0;
++        size_t i = 0, stride = 1;
++        if (io.writing) {
++            for (const auto & c : state.prompt.checkpoints) { (void)c; if (++i % stride == 0 || i == state.prompt.checkpoints.size()) { ++count; } }
++        }
++        io.number(count);
++        if (count > max_checkpoints+1) { throw std::runtime_error("invalid checkpoint count"); }
++        auto checkpoint = [&](common_prompt_checkpoint & c) {
++            io.number(c.n_tokens); io.number(c.pos_min); io.number(c.pos_max);
++            io.vector(c.data_tgt, budget); io.vector(c.data_dft, budget); io.vector(c.data_spec, budget);
++            if (c.n_tokens < 0 || c.n_tokens > state.prompt.n_tokens() || c.pos_min > c.pos_max) { throw std::runtime_error("invalid checkpoint boundary"); }
++        };
++        if (io.writing) {
++            i = 0;
++            for (auto & c : state.prompt.checkpoints) { if (++i % stride == 0 || i == state.prompt.checkpoints.size()) { checkpoint(c); } }
++        } else {
++            for (uint64_t j = 0; j < count; ++j) { state.prompt.checkpoints.emplace_back(); checkpoint(state.prompt.checkpoints.back()); }
++        }
++    }
++};
+--- /dev/null
++++ b/tools/server/server-prompt-shared.h
+@@ -0,0 +1,130 @@
++#pragma once
++#include "server-prompt-codec.h"
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <cstring>
++#include <chrono>
++#include <algorithm>
++#include <iomanip>
++#include <sstream>
++#include <mutex>
++#include <thread>
++#include <condition_variable>
++// Disposable private RAM checkpoints survive worker restarts within one boot.
++// The disk cache remains the durable fallback; neither cache is an archive.
++class server_prompt_shared {
++    struct header { uint64_t committed, capacity, length, digest, created; char identity[64]; };
++    struct mapping {
++        int fd=-1; void * data=MAP_FAILED; size_t size=0;
++        mapping(const std::string & name, size_t create_size=0) {
++            fd=shm_open(name.c_str(), create_size ? O_RDWR|O_CREAT|O_EXCL : O_RDONLY,0600);
++            if(fd<0) throw std::runtime_error("shared cache open");
++            if(create_size && ftruncate(fd,create_size)) { close(fd);fd=-1;throw std::runtime_error("shared cache allocate"); }
++            struct stat st{};
++            if(fstat(fd,&st) || st.st_uid!=geteuid() || (st.st_mode&0077) || st.st_size<(off_t)sizeof(header)) {close(fd);fd=-1;throw std::runtime_error("unsafe shared cache");}
++            size=st.st_size;data=mmap(nullptr,size,create_size?PROT_READ|PROT_WRITE:PROT_READ,MAP_SHARED,fd,0);
++            if(data==MAP_FAILED){close(fd);fd=-1;throw std::runtime_error("shared cache map");}
++        }
++        ~mapping(){if(data!=MAP_FAILED)munmap(data,size);if(fd>=0)close(fd);}
++        mapping(const mapping &)=delete; mapping & operator=(const mapping &)=delete;
++    };
++    struct stream {
++        char * data; size_t remaining,position=0; bool writing;
++        void bytes(void * value,size_t n) {if(n>remaining)throw std::runtime_error("shared cache length");if(writing)memcpy(data+position,value,n);else memcpy(value,data+position,n);position+=n;remaining-=n;}
++        template<class T>void number(T & v){bytes(&v,sizeof(v));}
++        template<class T>void vector(std::vector<T> & v,uint64_t max) {uint64_t n=v.size();number(n);if(n>max/sizeof(T)||n>remaining/sizeof(T))throw std::runtime_error("shared cache vector");if(!writing)v.resize(n);bytes(v.data(),v.size()*sizeof(T));}
++    };
++    struct entry {int slot;uint64_t size,created;server_tokens tokens;};
++    std::mutex queue_mutex;
++    std::condition_variable wake;
++    std::shared_ptr<server_prompt_cache_state> pending;
++    bool stopping=false;
++    std::thread writer;
++    void run() {
++        for(;;) {
++            std::shared_ptr<server_prompt_cache_state> next;
++            { std::unique_lock<std::mutex> lock(queue_mutex);
++              wake.wait(lock,[&]{return stopping || pending;});
++              if(!pending)return;
++              next=std::move(pending); }
++            try{save(next);}catch(const std::exception & e){fprintf(stderr,"shared cache save skipped: %s\n",e.what());}
++        }
++    }
++    std::string prefix,identity; uint64_t budget;
++    static constexpr int slots=16;
++    std::string name(int i)const{return prefix+std::to_string(i);}
++    bool valid(const mapping & m)const {
++        const auto * h=(const header*)m.data;
++        return m.size<=budget && __atomic_load_n(&h->committed,__ATOMIC_ACQUIRE)==1 && h->capacity==m.size && h->length<=m.size-sizeof(header) && memcmp(h->identity,identity.data(),64)==0;
++    }
++    std::vector<entry> scan()const {
++        std::vector<entry> out;
++        for(int i=0;i<slots;++i)try {
++            mapping m(name(i));if(!valid(m))continue;const auto * h=(const header*)m.data;
++            stream io{(char*)m.data+sizeof(header),(size_t)h->length,0,false};server_tokens tokens;
++            server_prompt_codec::token_data(io,tokens);out.push_back({i,m.size,h->created,std::move(tokens)});
++        }catch(const std::exception &){}
++        return out;
++    }
++public:
++    server_prompt_shared(const std::string & root,const std::string & id,uint64_t limit):identity(id),budget(limit?limit:64ULL*1024*1024*1024) {
++        if(identity.size()!=64)throw std::runtime_error("shared cache identity");
++        std::ostringstream n;n<<"/echo"<<std::hex<<std::setw(8)<<std::setfill('0')<<(uint32_t)XXH3_64bits(root.data(),root.size())<<"u"<<std::dec<<geteuid()<<"s";prefix=n.str();
++        // A fixed set of names bounds even interrupted, unpublished snapshots.
++        // Only objects owned by this user can be opened or retired.
++        for(int i=0;i<slots;++i)try{mapping m(name(i));if(!valid(m))shm_unlink(name(i).c_str());}catch(const std::exception &){}
++    }
++    ~server_prompt_shared(){
++        {std::lock_guard<std::mutex> lock(queue_mutex);stopping=true;}
++        wake.notify_one();if(writer.joinable())writer.join();
++    }
++    void submit(const std::shared_ptr<server_prompt_cache_state> & state){
++        {std::lock_guard<std::mutex> lock(queue_mutex);
++         if(!writer.joinable())writer=std::thread([this]{run();});
++         pending=state;}
++        wake.notify_one();
++    }
++    void clear(){for(int i=0;i<slots;++i)try{mapping m(name(i));shm_unlink(name(i).c_str());}catch(const std::exception &) {}}
++    bool has_better(const server_tokens & tokens,size_t base)const {for(auto & e:scan())if(e.tokens.get_common_prefix(tokens)>base)return true;return false;}
++    void save(const std::shared_ptr<server_prompt_cache_state> & state) {
++        const auto started=std::chrono::steady_clock::now();
++        uint64_t required=state->data.size()+64ULL*1024*1024+sizeof(header)+4096;
++        for(const auto & c:state->prompt.checkpoints)required+=c.size()+128;
++        const uint64_t page=(uint64_t)sysconf(_SC_PAGESIZE);
++        required=((required+page-1)/page)*page;
++        if(required>budget||state->prompt.checkpoints.size()>4096)return;
++        auto entries=scan();
++        for(auto it=entries.begin();it!=entries.end();) {
++            if(it->tokens.size()<=state->prompt.tokens.size() && it->tokens.get_common_prefix(state->prompt.tokens)==it->tokens.size()) {
++                shm_unlink(name(it->slot).c_str());it=entries.erase(it);
++            } else ++it;
++        }
++        uint64_t used=0;for(auto & e:entries)used+=e.size;
++        std::sort(entries.begin(),entries.end(),[](const entry&a,const entry&b){return a.created<b.created;});
++        while(!entries.empty()&&(used+required>budget||entries.size()==slots)){used-=entries.front().size;shm_unlink(name(entries.front().slot).c_str());entries.erase(entries.begin());}
++        int slot=0;while(std::any_of(entries.begin(),entries.end(),[&](const entry&e){return e.slot==slot;}))++slot;
++        // Unlink/recreate never mutates an immutable snapshot mapped by a reader.
++        try{mapping old(name(slot));shm_unlink(name(slot).c_str());}catch(const std::exception &){}
++        try {
++            mapping m(name(slot),required);auto * h=(header*)m.data;__atomic_store_n(&h->committed,0,__ATOMIC_RELAXED);
++            h->capacity=required;memcpy(h->identity,identity.data(),64);
++            stream io{(char*)m.data+sizeof(header),(size_t)(required-sizeof(header)),0,true};
++            server_prompt_codec::state_data(io,*state,budget);h->length=io.position;h->digest=XXH3_64bits(io.data,io.position);
++            h->created=std::chrono::steady_clock::now().time_since_epoch().count();__atomic_store_n(&h->committed,1,__ATOMIC_RELEASE);
++            fprintf(stderr,"shared prompt cache saved: %d tokens, %zu checkpoints, %llu bytes, %.3f seconds\n",state->prompt.n_tokens(),state->prompt.checkpoints.size(),(unsigned long long)h->length,std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count());
++        }catch(...){shm_unlink(name(slot).c_str());throw;}
++    }
++    std::shared_ptr<server_prompt_cache_state> load_best(const server_tokens & tokens,size_t base)const {
++        auto entries=scan();int slot=-1;for(auto & e:entries){const size_t n=e.tokens.get_common_prefix(tokens);if(n>base){base=n;slot=e.slot;}}
++        if(slot<0)return nullptr;
++        try {
++            const auto started=std::chrono::steady_clock::now();mapping m(name(slot));if(!valid(m))return nullptr;const auto * h=(const header*)m.data;
++            const char * bytes=(const char*)m.data+sizeof(header);if(XXH3_64bits(bytes,h->length)!=h->digest)throw std::runtime_error("shared cache checksum");
++            auto result=std::make_shared<server_prompt_cache_state>();stream io{const_cast<char*>(bytes),(size_t)h->length,0,false};
++            server_prompt_codec::state_data(io,*result,budget);if(io.remaining||result->prompt.tokens.get_common_prefix(tokens)!=base)throw std::runtime_error("shared cache content");
++            fprintf(stderr,"shared prompt cache restored: %d tokens, %zu checkpoints, %.3f seconds\n",result->prompt.n_tokens(),result->prompt.checkpoints.size(),std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count());return result;
++        }catch(const std::exception & e){fprintf(stderr,"shared prompt cache restore skipped: %s\n",e.what());return nullptr;}
++    }
++};

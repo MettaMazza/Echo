@@ -1,0 +1,282 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2250,16 +2250,6 @@
+     }
+ 
+     void send_final_response(server_slot & slot) {
+-        // Publish completed state before another request occupies this slot.
+-        // Other slots can then restore the shared prefix instead of cold-prefilling it.
+-        if (prompt_cache && slot.task->params.cache_prompt) {
+-            const int64_t started = ggml_time_us();
+-            if (slot.prompt_save(*prompt_cache)) {
+-                prompt_cache->update();
+-                SLT_INF(slot, "published completed prompt for other slots in %.2f ms\n",
+-                        (ggml_time_us() - started) / 1000.0);
+-            }
+-        }
+         auto res = std::make_unique<server_task_result_cmpl_final>();
+ 
+         res->id      = slot.task->id;
+@@ -2320,6 +2310,16 @@
+         res->generation_params = slot.task->params; // copy the parameters
+ 
+         queue_results.send(std::move(res));
++        // The response can leave while this worker saves its finished slot.
++        // Publish before releasing the slot or admitting the next request.
++        if (prompt_cache && slot.task->params.cache_prompt) {
++            const int64_t started = ggml_time_us();
++            if (slot.prompt_save(*prompt_cache)) {
++                prompt_cache->update();
++                SLT_INF(slot, "published completed prompt for other slots in %.2f ms\n",
++                        (ggml_time_us() - started) / 1000.0);
++            }
++        }
+     }
+ 
+     void send_embedding(const server_slot & slot, const common_batch & batch) {
+--- a/tools/server/server-prompt-codec.h
++++ b/tools/server/server-prompt-codec.h
+@@ -2,6 +2,11 @@
+ struct server_prompt_codec {
+     static constexpr uint64_t max_tokens_bytes=64ULL*1024*1024;
+     static constexpr size_t max_checkpoints=4096;
++    // A long donor can contain several complete useful prefill batches even
++    // when the new conversation branches before a quarter of its length.
++    static bool useful_memory_prefix(size_t prefix, size_t donor_size) {
++        return prefix > 0 && (prefix >= 2048 || prefix >= (donor_size + 3) / 4);
++    }
+     template<class IO> static void token_data(IO & io, server_tokens & tokens) {
+         std::vector<llama_token> packed;
+         if (io.writing) {
+--- a/tools/server/server-prompt-disk.h
++++ b/tools/server/server-prompt-disk.h
+@@ -319,7 +319,7 @@
+         if (!guard.owns_lock()) { return false; }
+         for (const auto & e : entries) {
+             size_t prefix = e.tokens.get_common_prefix(tokens);
+-            if (prefix > best && prefix >= e.tokens.size()/4 && (!memory_budget || e.bytes <= memory_budget)) { return true; }
++            if (prefix > best && prefix >= (e.tokens.size()+3)/4 && (!memory_budget || e.bytes <= memory_budget)) { return true; }
+         }
+         return false;
+     }
+@@ -329,7 +329,7 @@
+         size_t selected=entries.size();
+         for (size_t i=0; i<entries.size(); ++i) {
+             size_t prefix = entries[i].tokens.get_common_prefix(tokens);
+-            if (prefix > best && prefix >= entries[i].tokens.size()/4 && (!memory_budget || entries[i].bytes <= memory_budget)) { best=prefix; selected=i; }
++            if (prefix > best && prefix >= (entries[i].tokens.size()+3)/4 && (!memory_budget || entries[i].bytes <= memory_budget)) { best=prefix; selected=i; }
+         }
+         if (selected == entries.size()) { return nullptr; }
+         const std::string selected_name = entries[selected].name;
+--- a/tools/server/server-prompt-shared.h
++++ b/tools/server/server-prompt-shared.h
+@@ -5,6 +5,7 @@
+ #include <fcntl.h>
+ #include <unistd.h>
+ #include <cstring>
++#include <type_traits>
+ #include <chrono>
+ #include <algorithm>
+ #include <iomanip>
+@@ -34,7 +35,24 @@
+         char * data; size_t remaining,position=0; bool writing;
+         void bytes(void * value,size_t n) {if(n>remaining)throw std::runtime_error("shared cache length");if(writing)memcpy(data+position,value,n);else memcpy(value,data+position,n);position+=n;remaining-=n;}
+         template<class T>void number(T & v){bytes(&v,sizeof(v));}
+-        template<class T>void vector(std::vector<T> & v,uint64_t max) {uint64_t n=v.size();number(n);if(n>max/sizeof(T)||n>remaining/sizeof(T))throw std::runtime_error("shared cache vector");if(!writing)v.resize(n);bytes(v.data(),v.size()*sizeof(T));}
++        template<class T> void vector(std::vector<T> & v, uint64_t max) {
++            uint64_t n = v.size();
++            number(n);
++            if (n > max / sizeof(T) || n > remaining / sizeof(T)) throw std::runtime_error("shared cache vector");
++            if constexpr (std::is_same<T, uint8_t>::value) {
++                if (!writing) {
++                    // Construct the restored bytes directly. Resizing first
++                    // zero-fills multi-GiB buffers that we immediately replace.
++                    const auto * begin = reinterpret_cast<const uint8_t *>(data + position);
++                    v.assign(begin, begin + n);
++                    position += n;
++                    remaining -= n;
++                    return;
++                }
++            }
++            if (!writing) v.resize(n);
++            bytes(v.data(), v.size() * sizeof(T));
++        }
+     };
+     struct entry {int slot;uint64_t size,created;server_tokens tokens;};
+     std::mutex queue_mutex;
+@@ -87,7 +105,14 @@
+         wake.notify_one();
+     }
+     void clear(){for(int i=0;i<slots;++i)try{mapping m(name(i));shm_unlink(name(i).c_str());}catch(const std::exception &) {}}
+-    bool has_better(const server_tokens & tokens,size_t base)const {for(auto & e:scan())if(e.tokens.get_common_prefix(tokens)>base)return true;return false;}
++    size_t best_prefix(const server_tokens & tokens, size_t base) const {
++        for (const auto & e : scan()) {
++            const size_t prefix = e.tokens.get_common_prefix(tokens);
++            if (server_prompt_codec::useful_memory_prefix(prefix, e.tokens.size())) base = std::max(base, prefix);
++        }
++        return base;
++    }
++    bool has_better(const server_tokens & tokens, size_t base) const { return best_prefix(tokens, base) > base; }
+     void save(const std::shared_ptr<server_prompt_cache_state> & state) {
+         const auto started=std::chrono::steady_clock::now();
+         uint64_t required=state->data.size()+64ULL*1024*1024+sizeof(header)+4096;
+@@ -117,7 +142,7 @@
+         }catch(...){shm_unlink(name(slot).c_str());throw;}
+     }
+     std::shared_ptr<server_prompt_cache_state> load_best(const server_tokens & tokens,size_t base)const {
+-        auto entries=scan();int slot=-1;for(auto & e:entries){const size_t n=e.tokens.get_common_prefix(tokens);if(n>base){base=n;slot=e.slot;}}
++        auto entries=scan();int slot=-1;for(auto & e:entries){const size_t n=e.tokens.get_common_prefix(tokens);if(n>base && server_prompt_codec::useful_memory_prefix(n,e.tokens.size())){base=n;slot=e.slot;}}
+         if(slot<0)return nullptr;
+         try {
+             const auto started=std::chrono::steady_clock::now();mapping m(name(slot));if(!valid(m))return nullptr;const auto * h=(const header*)m.data;
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -26,12 +26,52 @@
+ std::string server_prompt_file_identity(const std::string & path, const struct stat & st) {
+     return path + ":" + std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":" + std::to_string(st.st_mtimespec.tv_sec) + ":" + std::to_string(st.st_mtimespec.tv_nsec) + ":" + std::to_string(st.st_ctimespec.tv_sec) + ":" + std::to_string(st.st_ctimespec.tv_nsec);
+ }
++// A reviewed, storage-compatible wrapper update can carry a previous binding.
++// Require the exact installed successor inode and timestamps. Replacing or
++// editing the wrapper, or losing the manifest, returns to normal invalidation.
++// All model shards, native libraries and runtime arguments are still bound.
++bool server_prompt_wrapper_lineage(const std::string & path, const std::string & build,
++                                   std::string & previous_build, std::string & previous_file) {
++    struct stat library{}, manifest{};
++    if (stat(path.c_str(), &library) != 0) return false;
++    int fd = open((path + ".cache-compat").c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
++    if (fd < 0) return false;
++    char data[8192];
++    const bool safe = fstat(fd, &manifest) == 0 && S_ISREG(manifest.st_mode) &&
++        (manifest.st_uid == 0 || manifest.st_uid == library.st_uid) &&
++        !(manifest.st_mode & 0022) && manifest.st_size > 0 && manifest.st_size < sizeof(data);
++    const ssize_t size = safe ? read(fd, data, sizeof(data)) : -1;
++    close(fd);
++    if (!safe || size != manifest.st_size) return false;
++    std::istringstream input(std::string(data, static_cast<size_t>(size)));
++    std::string successor_build, successor_file, ancestor_build, ancestor_file, extra;
++    if (!std::getline(input, successor_build) || !std::getline(input, successor_file) ||
++        !std::getline(input, ancestor_build) || !std::getline(input, ancestor_file) || std::getline(input, extra) ||
++        successor_build != build || successor_file != server_prompt_file_identity(path, library) ||
++        ancestor_build.size() != build.size() || ancestor_file.compare(0, path.size() + 1, path + ":") != 0) return false;
++    previous_build = ancestor_build;
++    previous_file = ancestor_file;
++    return true;
++}
+ #endif
+ 
+ static std::string prompt_disk_identity(const std::string & configured) {
+-    std::string binding = configured + ":" + __DATE__ + ":" + __TIME__;
++    const std::string build = std::string(__DATE__) + ":" + __TIME__;
++    std::string binding = configured + ":" + build;
+ #if defined(__APPLE__)
++    std::string wrapper, previous_build, previous_file;
++    Dl_info loaded{};
++    if (dladdr(reinterpret_cast<void *>(&llama_state_seq_set_data_ext), &loaded) && loaded.dli_fname) {
++        wrapper = (std::filesystem::path(loaded.dli_fname).parent_path() / "libllama-server-impl.dylib").string();
++        if (server_prompt_wrapper_lineage(wrapper, build, previous_build, previous_file)) {
++            binding = configured + ":" + previous_build;
++        }
++    }
+     auto bind_file = [&](const std::string & path) {
++        if (!previous_file.empty() && path == wrapper) {
++            binding += previous_file;
++            return;
++        }
+         struct stat st{};
+         if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+             binding += server_prompt_file_identity(path, st);
+@@ -53,8 +93,7 @@
+         auto shard = file.find("-00001-of-");
+         if (shard != std::string::npos) { bind_glob(file.substr(0, shard) + "-*-of-*.gguf"); }
+     }
+-    Dl_info loaded{};
+-    if (dladdr(reinterpret_cast<void *>(&llama_state_seq_set_data_ext), &loaded) && loaded.dli_fname) {
++    if (!wrapper.empty()) {
+         bind_glob((std::filesystem::path(loaded.dli_fname).parent_path()/"*.dylib").string());
+     }
+ #endif
+@@ -1919,8 +1958,8 @@
+ 
+         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", (*it)->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
+ 
+-        // don't trash large prompts
+-        if (f_keep_cur < 0.25f) {
++        // Use the same admission rule as the memory checkpoint index.
++        if (!server_prompt_codec::useful_memory_prefix(lcp_cur, (*it)->prompt.tokens.size())) {
+             continue;
+         }
+ 
+@@ -2019,8 +2058,14 @@
+         if (disk_reader.joinable()) { disk_reader.join(); }
+         if (restored) { states.push_back(std::move(restored)); update(); }
+     }
+-    for (const auto & state : states) { base_prefix = std::max(base_prefix, state->prompt.tokens.get_common_prefix(tokens)); }
+-    const bool in_shared = shared && shared->has_better(tokens,base_prefix);
++    for (const auto & state : states) {
++        const size_t common = state->prompt.tokens.get_common_prefix(tokens);
++        if (server_prompt_codec::useful_memory_prefix(common, state->prompt.tokens.size())) {
++            base_prefix = std::max(base_prefix, common);
++        }
++    }
++    const size_t shared_prefix = shared ? shared->best_prefix(tokens, base_prefix) : base_prefix;
++    const bool in_shared = shared_prefix > base_prefix;
+     if (!in_shared && (!disk || !disk->has_better(tokens, base_prefix, limit_size))) { return true; }
+     if (disk_read.valid()) { return false; }
+     std::promise<std::shared_ptr<server_prompt_cache_state>> promise;
+@@ -2032,8 +2077,8 @@
+     disk_reader = std::thread([store, ram, in_shared, notify, maximum, base_prefix, wanted = tokens.clone(), p = std::move(promise)]() mutable {
+         std::shared_ptr<server_prompt_cache_state> result;
+         try {
+-            if(in_shared) result=ram->load_best(wanted,base_prefix);
+-            if(!result && store) result=store->load_best(wanted,base_prefix,{},maximum);
++            if (in_shared) result = ram->load_best(wanted, base_prefix);
++            if (!result && store) result = store->load_best(wanted, base_prefix, {}, maximum);
+         }
+         catch (const std::exception & e) { fprintf(stderr, "persistent cache read skipped: %s\n", e.what()); }
+         p.set_value(std::move(result));
+--- a/tools/server/test-prompt-disk.cpp
++++ b/tools/server/test-prompt-disk.cpp
+@@ -7,10 +7,16 @@
+ #include <iostream>
+ 
+ #ifdef __APPLE__
++bool server_prompt_wrapper_lineage(const std::string &, const std::string &, std::string &, std::string &);
+ std::string server_prompt_file_identity(const std::string &, const struct stat &);
+ #endif
+ 
+ int main() {
++    assert(server_prompt_codec::useful_memory_prefix(19864, 90628));
++    assert(!server_prompt_codec::useful_memory_prefix(1, 90628));
++    assert(!server_prompt_codec::useful_memory_prefix(0, 0));
++    assert(server_prompt_codec::useful_memory_prefix(1, 4));
++
+ #ifdef __APPLE__
+     struct stat original{}, remounted{};
+     original.st_dev=1; original.st_ino=42; original.st_size=100;
+@@ -25,6 +31,26 @@
+ 
+     char pattern[] = "/tmp/echo-prompt-cache-test-XXXXXX";
+     const auto dir = std::filesystem::path(mkdtemp(pattern));
++#ifdef __APPLE__
++    {
++        const std::string wrapper = (dir/"lib-test").string();
++        std::ofstream(wrapper) << "new binary";
++        struct stat st{}; assert(stat(wrapper.c_str(), &st) == 0);
++        const auto successor = server_prompt_file_identity(wrapper, st);
++        const std::string build = "Nov 26 2026:17:10:00", ancestor = "Nov 26 2026:16:39:38";
++        std::string stamp, file;
++        const auto manifest = wrapper + ".cache-compat";
++        std::ofstream(manifest) << build << "\n" << successor << "\n" << ancestor << "\n" << wrapper << ":123\n";
++        chmod(manifest.c_str(), 0600);
++        assert(server_prompt_wrapper_lineage(wrapper,build,stamp,file) && stamp==ancestor && file==wrapper+":123");
++        assert(!server_prompt_wrapper_lineage(wrapper,ancestor,stamp,file));
++        chmod(manifest.c_str(),0666); assert(!server_prompt_wrapper_lineage(wrapper,build,stamp,file));
++        chmod(manifest.c_str(),0600);
++        std::ofstream(wrapper,std::ios::app) << "changed";
++        assert(!server_prompt_wrapper_lineage(wrapper,build,stamp,file));
++        std::filesystem::remove(manifest);std::filesystem::remove(wrapper);
++    }
++#endif
+     const std::string identity(64, 'a');
+     const uint64_t cap = 80*1024*1024;
+     auto sample = std::make_shared<server_prompt_cache_state>();

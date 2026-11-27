@@ -1,0 +1,466 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3040,6 +3040,9 @@
+ #endif
+ 
+     void update_slots() {
++        if (prompt_cache && std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) { return slot.is_processing(); })) {
++            prompt_cache->foreground_activity();
++        }
+ #ifdef DEBUG_TIMINGS
+         static int64_t t_prev = 0;
+         int64_t t_start = ggml_time_us();
+--- a/tools/server/server-prompt-disk.h
++++ b/tools/server/server-prompt-disk.h
+@@ -8,6 +8,7 @@
+ #define XXH_INLINE_ALL
+ #include "vendor/hash/xxhash/xxhash.h"
+ #include <condition_variable>
++#include <deque>
+ #include <filesystem>
+ #include <fstream>
+ #include <mutex>
+@@ -35,9 +36,11 @@
+     std::mutex mutex;
+     std::mutex queue_mutex;
+     std::condition_variable wake;
+-    std::shared_ptr<server_prompt_cache_state> pending;
++    std::deque<std::shared_ptr<server_prompt_cache_state>> pending;
+     std::thread worker;
+     bool stopping = false;
++    bool drain_on_shutdown = true;
++    std::chrono::steady_clock::time_point write_after{};
+     int lock_fd = -1;
+     static constexpr uint64_t gib = 1024ULL*1024*1024;
+     uint64_t budget;
+@@ -55,6 +58,7 @@
+         uint64_t hash = 14695981039346656037ULL;
+         bool writing;
+         uint64_t free_reserve;
++        std::function<void()> write_gate;
+         static constexpr size_t buffer_capacity = 8*1024*1024;
+         std::vector<char> buffer = std::vector<char>(buffer_capacity);
+         size_t buffer_used = 0;
+@@ -62,6 +66,7 @@
+         uint64_t physical_remaining = 0;
+         void flush_buffer() {
+             if (!buffer_used) { return; }
++            if (write_gate) { write_gate(); }
+             if (free_reserve) {
+                 struct statvfs space{};
+                 if (fstatvfs(fd, &space) || (uint64_t)space.f_bavail*space.f_frsize < free_reserve+buffer_used) {
+@@ -70,6 +75,7 @@
+             }
+             size_t done = 0;
+             while (done < buffer_used) {
++                if (write_gate) { write_gate(); }
+                 const ssize_t count = ::write(fd, buffer.data()+done, std::min<size_t>(buffer_used-done, 512*1024));
+                 if (count < 0 && errno == EINTR) { continue; }
+                 if (count <= 0) { throw std::runtime_error("incomplete cache IO"); }
+@@ -88,6 +94,14 @@
+                 close(fd); throw std::runtime_error("unsafe cache file");
+             }
+ #ifdef __APPLE__
++            // Large disposable snapshots must not accumulate dirty filesystem
++            // cache pages and turn final flush/close into a volume-wide stall.
++            // Keep bounded writes and the existing durable fsync/rename path.
++            // RAM prompt caching and ordinary cache reads are unaffected.
++            if (writing && fcntl(fd, F_NOCACHE, 1) == -1) {
++                const int error = errno;
++                close(fd); throw std::system_error(error, std::generic_category(), "cache uncached write policy");
++            }
+             if (writing && fcntl(fd, F_SINGLE_WRITER, 1) == -1) {
+                 close(fd); throw std::system_error(errno, std::generic_category(), "cache single writer policy");
+             }
+@@ -132,6 +146,7 @@
+             bytes(&expected, sizeof(expected), false);
+             if (expected != hash) { throw std::runtime_error("cache checksum mismatch"); }
+             if (writing) { flush_buffer(); }
++            if (writing && write_gate) { write_gate(); }
+             if (writing && fsync(fd)) { throw std::runtime_error("cache flush failed"); }
+             if (!writing && remaining != 0) { throw std::runtime_error("cache trailing bytes"); }
+         }
+@@ -165,23 +180,28 @@
+         if (required > budget || state->prompt.checkpoints.size() > max_checkpoints) { return; }
+         auto packed = state->prompt.tokens.serialize();
+         std::ostringstream key;
+-        key << std::hex << std::setw(16) << std::setfill('0') << checksum(packed.data(), packed.size());
++        key << std::hex << std::setw(16) << std::setfill('0') << (checksum(packed.data(), packed.size()) ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
+         const std::string name = key.str();
+         {
+             std::lock_guard<std::mutex> guard(mutex);
+-            // Replace prefixes rather than accumulating one snapshot per turn.
+-            for (size_t i = 0; i < entries.size();) {
+-                if (entries[i].name == name || entries[i].tokens.get_common_prefix(state->prompt.tokens) == entries[i].tokens.size()) { remove_entry(i); }
+-                else { ++i; }
+-            }
++            // Keep the last committed prefix until its replacement is published.
++            // Staging counts against the same budget; skip rather than destroy a
++            // recoverable snapshot when old + replacement cannot fit together.
+             auto usage = [&]() { uint64_t n=0; for (const auto & e : entries) { n += e.bytes; } return n; };
+-            while (!entries.empty() && (usage()+required > budget || entries.size() >= max_entries)) { remove_entry(0); }
++            while (!entries.empty() && (usage()+required > budget || entries.size() >= max_entries)) {
++                size_t victim=entries.size();
++                for(size_t i=0;i<entries.size();++i) {
++                    if(entries[i].tokens.get_common_prefix(state->prompt.tokens) != entries[i].tokens.size()) { victim=i;break; }
++                }
++                if(victim==entries.size()) return;
++                remove_entry(victim);
++            }
+             if (std::filesystem::space(root).available < reserve+required) { return; }
+         }
+         const auto data_tmp = root/(name+".kv.tmp"), meta_tmp = root/(name+".meta.tmp");
+         try {
+             {
+-                stream out(data_tmp, true, required, reserve); header(out); state_data(out, *state); out.finish();
++                stream out(data_tmp, true, required, reserve); out.write_gate = [this] { await_idle(); }; header(out); state_data(out, *state); out.finish();
+             }
+             const uint64_t size = std::filesystem::file_size(data_tmp);
+             {
+@@ -191,11 +211,22 @@
+             std::lock_guard<std::mutex> guard(mutex);
+             std::filesystem::rename(data_tmp, root/(name+".kv"));
+             std::filesystem::rename(meta_tmp, root/(name+".meta"));
++            for(size_t i=0;i<entries.size();) {
++                if(entries[i].tokens.get_common_prefix(state->prompt.tokens)==entries[i].tokens.size()) remove_entry(i);
++                else ++i;
++            }
+             entries.push_back({name, state->prompt.tokens.clone(), size+std::filesystem::file_size(root/(name+".meta"))});
+             fprintf(stderr, "persistent prompt cache saved: %d tokens, %llu bytes, %.3f seconds\n", state->prompt.n_tokens(), (unsigned long long)size, std::chrono::duration<double>(std::chrono::steady_clock::now()-save_started).count());
+         } catch (...) {
+             std::error_code ec; std::filesystem::remove(data_tmp, ec); std::filesystem::remove(meta_tmp, ec); throw;
+         }
++    }
++    void await_idle() {
++        std::unique_lock<std::mutex> guard(queue_mutex);
++        while (!stopping && std::chrono::steady_clock::now() < write_after) {
++            wake.wait_until(guard, write_after);
++        }
++        if (stopping && !drain_on_shutdown) { throw std::runtime_error("cache writer shutdown; RAM checkpoint retained"); }
+     }
+     void run() {
+ #ifdef __APPLE__
+@@ -211,19 +242,25 @@
+             std::shared_ptr<server_prompt_cache_state> next;
+             {
+                 std::unique_lock<std::mutex> guard(queue_mutex);
+-                wake.wait(guard, [&] { return stopping || pending; });
+-                if (!pending) { return; }
+-                next = std::move(pending);
++                wake.wait(guard, [&] { return stopping || !pending.empty(); });
++                if (pending.empty() || (stopping && !drain_on_shutdown)) { pending.clear(); return; }
++                while (!stopping && std::chrono::steady_clock::now() < write_after) {
++                    wake.wait_until(guard, write_after);
++                }
++                if (stopping && !drain_on_shutdown) { pending.clear(); return; }
++                next = std::move(pending.front());
++                pending.pop_front();
+             }
+             try { save(next); } catch (const std::exception & e) { fprintf(stderr, "persistent prompt cache save skipped: %s\n", e.what()); }
+         }
+     }
+ public:
+-    explicit server_prompt_disk(const std::string & directory, const std::string & id, uint64_t max_bytes = 128*gib, uint64_t free_reserve = 64*gib)
+-      : root(directory), identity(id), budget(max_bytes), reserve(free_reserve) {
++    explicit server_prompt_disk(const std::string & directory, const std::string & id, uint64_t max_bytes = 128*gib, uint64_t free_reserve = 64*gib, bool drain = true)
++      : root(directory), identity(id), drain_on_shutdown(drain), budget(max_bytes), reserve(free_reserve) {
+         if (id.size() != 64 || id.find_first_not_of("0123456789abcdef") != std::string::npos || !root.is_absolute()) { throw std::runtime_error("invalid cache configuration"); }
+         struct stat s{};
+-        if (lstat(root.c_str(), &s) || !S_ISDIR(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 0077)) { throw std::runtime_error("cache directory must be owned, private and precreated"); }
++        if (lstat(root.c_str(), &s)) { throw std::system_error(errno,std::generic_category(),"cache directory inspection"); }
++        if (!S_ISDIR(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 0077)) { throw std::runtime_error("cache directory must be owned, private and precreated"); }
+         lock_fd = ::open((root/"cache.lock").c_str(), O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC, 0600);
+         if (lock_fd < 0) { throw std::system_error(errno, std::generic_category(), "cache lock open"); }
+         if (flock(lock_fd, LOCK_EX|LOCK_NB)) {
+@@ -261,9 +298,21 @@
+         { std::lock_guard<std::mutex> guard(queue_mutex); stopping = true; }
+         wake.notify_one(); if (worker.joinable()) { worker.join(); } close(lock_fd);
+     }
++    // Only disposable disk persistence waits. RAM checkpoints, cache reads,
++    // model computation, reasoning and the archive are unchanged.
++    void foreground_activity(std::chrono::milliseconds quiet = std::chrono::seconds(60)) {
++        std::lock_guard<std::mutex> guard(queue_mutex);
++        write_after = std::max(write_after, std::chrono::steady_clock::now() + quiet);
++        wake.notify_one();
++    }
+     void submit(const std::shared_ptr<server_prompt_cache_state> & state) {
+-        // One writer and one replaceable pending snapshot: bounded memory and IO.
+-        std::lock_guard<std::mutex> guard(queue_mutex); pending = state; wake.notify_one();
++        // One writer plus two newest pending snapshots. Preserve both the
++        // foreground context and the small background-memory completion when
++        // quiet-period coalescing delays persistence. Memory/IO remain bounded.
++        std::lock_guard<std::mutex> guard(queue_mutex);
++        pending.push_back(state);
++        while (pending.size() > 2) { pending.pop_front(); }
++        wake.notify_one();
+     }
+     bool has_better(const server_tokens & tokens, size_t best, uint64_t memory_budget) {
+         std::unique_lock<std::mutex> guard(mutex, std::try_to_lock);
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -20,13 +20,21 @@
+ #include <dlfcn.h>
+ #endif
+ 
++#if defined(__APPLE__)
++// Device numbers are mount assignments, not model/engine identity. Retain
++// path, inode, size and modification/change timestamps to reject file changes.
++std::string server_prompt_file_identity(const std::string & path, const struct stat & st) {
++    return path + ":" + std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":" + std::to_string(st.st_mtimespec.tv_sec) + ":" + std::to_string(st.st_mtimespec.tv_nsec) + ":" + std::to_string(st.st_ctimespec.tv_sec) + ":" + std::to_string(st.st_ctimespec.tv_nsec);
++}
++#endif
++
+ static std::string prompt_disk_identity(const std::string & configured) {
+     std::string binding = configured + ":" + __DATE__ + ":" + __TIME__;
+ #if defined(__APPLE__)
+     auto bind_file = [&](const std::string & path) {
+         struct stat st{};
+         if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+-            binding += path + ":" + std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":" + std::to_string(st.st_mtimespec.tv_sec) + ":" + std::to_string(st.st_mtimespec.tv_nsec) + ":" + std::to_string(st.st_ctimespec.tv_sec) + ":" + std::to_string(st.st_ctimespec.tv_nsec);
++            binding += server_prompt_file_identity(path, st);
+         }
+     };
+     auto bind_glob = [&](const std::string & pattern) {
+@@ -78,13 +86,18 @@
+     }
+     if(ggml_time_us()<disk_retry_after)return;
+     std::promise<std::pair<std::shared_ptr<server_prompt_disk>,bool>> promise;disk_open=promise.get_future();
+-    disk_opener=std::thread([path=disk_path,identity=disk_identity,p=std::move(promise)]() mutable {
+-        try {p.set_value({std::make_shared<server_prompt_disk>(path,identity),false});}
++    disk_opener=std::thread([path=disk_path,identity=disk_identity,drain=!shared,p=std::move(promise)]() mutable {
++        try {p.set_value({std::make_shared<server_prompt_disk>(path,identity,128ULL*1024*1024*1024,64ULL*1024*1024*1024,drain),false});}
+         catch(const std::system_error & e) {
+-            const bool retry=e.code().value()==EWOULDBLOCK||e.code().value()==EAGAIN;
++            const int code=e.code().value();
++            const bool retry=code==EWOULDBLOCK||code==EAGAIN||code==ENOENT||code==ENODEV||code==ENXIO;
+             fprintf(stderr,"persistent cache open deferred=%d: %s\n",retry,e.what());p.set_value({nullptr,retry});
+         }catch(const std::exception & e){fprintf(stderr,"persistent cache unavailable: %s\n",e.what());p.set_value({nullptr,false});}
+     });
++}
++
++void server_prompt_cache::foreground_activity() {
++    if (disk) { disk->foreground_activity(); }
+ }
+ 
+ void server_prompt_cache::persist(server_prompt_cache_state * state) {
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -668,6 +668,7 @@
+     std::shared_ptr<server_prompt_shared> shared;
+     void enable_disk(const std::string & path, const std::string & identity);
+     void retry_disk();
++    void foreground_activity();
+     std::string disk_path, disk_identity;
+     int64_t disk_retry_after = 0;
+     std::future<std::pair<std::shared_ptr<server_prompt_disk>,bool>> disk_open;
+--- a/tools/server/test-prompt-disk.cpp
++++ b/tools/server/test-prompt-disk.cpp
+@@ -1,26 +1,128 @@
+ #undef NDEBUG
+ #include "server-task.h"
+ #include "server-prompt-disk.h"
++#include "server-prompt-shared.h"
++#include <sys/wait.h>
+ #include <cassert>
+ #include <iostream>
+ 
++#ifdef __APPLE__
++std::string server_prompt_file_identity(const std::string &, const struct stat &);
++#endif
++
+ int main() {
++#ifdef __APPLE__
++    struct stat original{}, remounted{};
++    original.st_dev=1; original.st_ino=42; original.st_size=100;
++    original.st_mtimespec.tv_sec=10; original.st_ctimespec.tv_sec=11;
++    remounted=original; remounted.st_dev=27;
++    assert(server_prompt_file_identity("/model",original)==server_prompt_file_identity("/model",remounted));
++    remounted.st_mtimespec.tv_nsec=1;
++    assert(server_prompt_file_identity("/model",original)!=server_prompt_file_identity("/model",remounted));
++    remounted=original;remounted.st_ino++;
++    assert(server_prompt_file_identity("/model",original)!=server_prompt_file_identity("/model",remounted));
++#endif
++
+     char pattern[] = "/tmp/echo-prompt-cache-test-XXXXXX";
+     const auto dir = std::filesystem::path(mkdtemp(pattern));
+     const std::string identity(64, 'a');
+-    const uint64_t cap = 70*1024*1024;
++    const uint64_t cap = 80*1024*1024;
+     auto sample = std::make_shared<server_prompt_cache_state>();
+     sample->prompt.tokens = server_tokens(llama_tokens{1,2,3,4,5}, false);
+     sample->data.main = {10,20,30,40}; sample->data.drft = {50,60};
+     common_prompt_checkpoint ck{};
+     ck.n_tokens=3; ck.pos_min=0; ck.pos_max=2; ck.data_tgt={70,80}; ck.data_dft={90}; ck.data_spec={100};
+     sample->prompt.checkpoints.push_back(ck);
++    // Active inference postpones disk writes, including a renewed activity
++    // window. The newest pending checkpoint persists once the engine is quiet.
++    {
++        const auto quiet_dir = dir / "quiet";
++        std::filesystem::create_directory(quiet_dir);
++        chmod(quiet_dir.c_str(), 0700);
++        server_prompt_disk quiet(quiet_dir, identity, cap, 0);
++        quiet.foreground_activity(std::chrono::milliseconds(120));
++        quiet.submit(sample);
++        auto small = std::make_shared<server_prompt_cache_state>();
++        small->prompt.tokens = server_tokens(llama_tokens{8,9}, false);
++        small->data.main = {11,12};
++        quiet.submit(small);
++        std::this_thread::sleep_for(std::chrono::milliseconds(30));
++        assert(!quiet.has_better(sample->prompt.tokens, 0, cap));
++        quiet.foreground_activity(std::chrono::milliseconds(120));
++        std::this_thread::sleep_for(std::chrono::milliseconds(70));
++        assert(!quiet.has_better(sample->prompt.tokens, 0, cap));
++        for (int attempt=0; attempt<200 && !quiet.has_better(sample->prompt.tokens,0,cap); ++attempt) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(10));
++        }
++        assert(quiet.has_better(sample->prompt.tokens,0,cap));
++        std::list<std::shared_ptr<server_prompt_cache_state>> none;
++        auto restored = quiet.load_best(sample->prompt.tokens,0,none,cap);
++        assert(restored && restored->data.main == sample->data.main);
++        for (int attempt=0; attempt<200 && !quiet.has_better(small->prompt.tokens,0,cap); ++attempt) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(10));
++        }
++        assert(quiet.has_better(small->prompt.tokens,0,cap));
++    }
++
+     {
+         server_prompt_disk store(dir, identity, cap, 0);
+         bool locked=false;
+         try { server_prompt_disk second(dir, identity, cap, 0); } catch (...) { locked=true; }
+         assert(locked);
+         store.submit(sample);
++    }
++    // Production with a shared-RAM store need not flush queued disk work on
++    // shutdown. An interrupted candidate cannot replace the verified cache.
++    {
++        const auto cancel_dir = dir / "cancel";
++        std::filesystem::create_directory(cancel_dir); chmod(cancel_dir.c_str(),0700);
++        { server_prompt_disk first(cancel_dir, identity, cap, 0); first.submit(sample); }
++        const auto started = std::chrono::steady_clock::now();
++        {
++            server_prompt_disk cancelled(cancel_dir,identity,cap,0,false);
++            cancelled.foreground_activity(std::chrono::seconds(60));
++            auto other = std::make_shared<server_prompt_cache_state>();
++            other->prompt.tokens = server_tokens(llama_tokens{99,98},false);
++            other->data.main={1,2}; cancelled.submit(other);
++        }
++        assert(std::chrono::steady_clock::now()-started < std::chrono::seconds(2));
++        server_prompt_disk reopened(cancel_dir,identity,cap,0);
++        std::list<std::shared_ptr<server_prompt_cache_state>> none;
++        assert(reopened.load_best(sample->prompt.tokens,0,none,cap));
++        assert(!reopened.has_better(server_tokens(llama_tokens{99,98},false),0,cap));
++    }
++    // Failed replacement must retain the older committed prefix, including
++    // after reopening. The previous implementation deleted it before this guard.
++    {
++        const auto retained_dir=dir/"retained";
++        std::filesystem::create_directory(retained_dir);chmod(retained_dir.c_str(),0700);
++        {server_prompt_disk first(retained_dir,identity,cap,0);first.submit(sample);}
++        auto extended=std::make_shared<server_prompt_cache_state>();
++        extended->prompt.tokens=server_tokens(llama_tokens{1,2,3,4,5,6},false);
++        extended->data.main={99};
++        {server_prompt_disk no_space(retained_dir,identity,cap,UINT64_MAX/2);no_space.submit(extended);}
++        {server_prompt_disk retained(retained_dir,identity,cap,0);
++         auto old=retained.load_best(extended->prompt.tokens,0,{},cap);
++         assert(old && old->data.main==sample->data.main);
++         retained.submit(extended);}
++        {server_prompt_disk replaced(retained_dir,identity,cap,0);
++         auto latest=replaced.load_best(extended->prompt.tokens,0,{},cap);
++         assert(latest && latest->data.main==extended->data.main);}
++        size_t snapshots=0;for(const auto & item:std::filesystem::directory_iterator(retained_dir))if(item.path().extension()==".kv")++snapshots;
++        assert(snapshots==1);
++    }
++    // A queued immutable checkpoint drains on clean restart and is available
++    // to a new cache instance without inference or data loss.
++    {
++        server_prompt_shared async(dir.string()+"-async",identity,cap);
++        async.submit(sample);
++    }
++    {
++        server_prompt_shared reopened(dir.string()+"-async",identity,cap);
++        auto restored=reopened.load_best(server_tokens(llama_tokens{1,2,3,4,5,6},false),0);
++        assert(restored && restored->data.main==sample->data.main);
++        assert(restored->prompt.checkpoints.front().data_spec==ck.data_spec);
++        reopened.clear();
+     }
+     const server_tokens continuation(llama_tokens{1,2,3,4,5,6}, false);
+     std::list<std::shared_ptr<server_prompt_cache_state>> empty;
+@@ -70,6 +172,77 @@
+         auto got=store.load_best(continuation,0,empty,cap);
+         assert(got && got->prompt.n_tokens()==5 && got->prompt.checkpoints.size()==128);
+     }
++    // Cross the IO buffer boundary and retain the exact state and tail fields.
++    sample->data.main.resize(8*1024*1024+73);
++    for (size_t i=0; i<sample->data.main.size(); ++i) { sample->data.main[i]=uint8_t(i*37); }
++    {
++        server_prompt_disk store(dir,identity,cap,0); store.submit(sample);
++    }
++    {
++        server_prompt_disk store(dir,identity,cap,0);
++        auto got=store.load_best(continuation,0,empty,cap);
++        assert(got && got->data.main==sample->data.main && got->data.drft==sample->data.drft);
++        assert(got->prompt.checkpoints.size()==128 && got->prompt.checkpoints.back().data_spec==ck.data_spec);
++    }
++    // A fresh process restores the entire checkpoint without disk IO.
++    {
++        const pid_t child=fork();assert(child>=0);
++        if(child==0){server_prompt_shared cache(dir,identity,cap);cache.save(sample);_exit(0);}
++        int status=0;assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
++        server_prompt_shared cache(dir,identity,cap);
++        assert(cache.has_better(continuation,0));
++        auto got=cache.load_best(continuation,0);
++        assert(got && got->data.main==sample->data.main && got->data.drft==sample->data.drft);
++        assert(got->prompt.checkpoints.size()==128 && got->prompt.checkpoints.back().data_spec==ck.data_spec);
++        assert(!cache.load_best(continuation,5));
++        assert(!cache.load_best(server_tokens(llama_tokens{9,9,9},false),0));
++        // Corrupt only the private fixture: checksum must reject before use.
++        std::ostringstream name;const auto root=dir.string();
++        name<<"/echo"<<std::hex<<std::setw(8)<<std::setfill('0')<<(uint32_t)XXH3_64bits(root.data(),root.size())<<"u"<<std::dec<<geteuid()<<"s0";
++        const int fd=shm_open(name.str().c_str(),O_RDWR,0600);assert(fd>=0);struct stat st{};assert(fstat(fd,&st)==0);
++        auto * data=(char*)mmap(nullptr,st.st_size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);assert(data!=MAP_FAILED);data[4096]^=1;munmap(data,st.st_size);close(fd);
++        assert(!cache.load_best(continuation,0));cache.clear();cache.save(sample);
++        server_prompt_shared incompatible(dir,std::string(64,'c'),cap);assert(!incompatible.load_best(continuation,0));incompatible.clear();
++        server_prompt_shared bounded(dir,identity,1024);bounded.save(sample);assert(!bounded.has_better(continuation,0));bounded.clear();
++    }
++    // A pending filesystem opener cannot hold the inference admission path.
++    {
++        std::promise<std::pair<std::shared_ptr<server_prompt_disk>,bool>> blocked;
++        server_prompt_cache cache(64,1024);cache.disk_path=dir;cache.disk_open=blocked.get_future();
++        const auto started=std::chrono::steady_clock::now();
++        assert(cache.prepare_disk(continuation,0));
++        assert(std::chrono::steady_clock::now()-started<std::chrono::milliseconds(100));
++        blocked.set_value({nullptr,false});
++    }
++    // A late external mount must not permanently disable persistence. Keep
++    // unsafe ownership/permission failures separate from a missing directory.
++    {
++        const auto late=dir/"late-mount";
++        server_prompt_cache cache(64,1024);cache.enable_disk(late,identity);
++        for(int attempt=0;attempt<1000 && cache.disk_open.valid();++attempt) {
++            cache.retry_disk();std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        }
++        assert(!cache.disk && !cache.disk_path.empty());
++        std::filesystem::create_directory(late);chmod(late.c_str(),0700);
++        for(int attempt=0;attempt<1000 && !cache.disk;++attempt) {
++            cache.disk_retry_after=0;cache.retry_disk();std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        }
++        assert(cache.disk);
++        if(cache.shared)cache.shared->clear();
++    }
++    // Transient ownership during restart must not disable persistence forever.
++    {
++        server_prompt_cache cache(64, 1024);
++        {
++            server_prompt_disk previous(dir,identity,cap,0);
++            cache.enable_disk(dir,identity);
++            assert(!cache.disk && !cache.disk_path.empty());
++        }
++        for(int attempt=0;attempt<1000 && !cache.disk;++attempt) {
++            cache.disk_retry_after=0;cache.retry_disk();std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        }
++        assert(cache.disk);
++    }
+     std::filesystem::remove_all(dir);
+-    std::cout << "PASS: restart roundtrip, checkpoints, draft state, locking, exact-prefix selection, warm-cache preference, corruption rejection, identity invalidation, disk reserve, full checkpoint retention\n";
++    std::cout << "PASS: restart roundtrip, checkpoints, draft state, locking, exact-prefix selection, warm-cache preference, corruption rejection, identity invalidation, disk reserve, full checkpoint retention, cross-process shared RAM, shared corruption/identity/budget checks\n";
+ }
