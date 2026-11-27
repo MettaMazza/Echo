@@ -1,4 +1,6 @@
 import "archive_recall"
+import "private_scope"
+import "lite_bridge"
 import "../security/group_history"
 import "../tools/history_tools"
 
@@ -20,6 +22,11 @@ define private_bridge_identity with database as Int and run as Str returning Str
 # Result: source database, permitted principal JSON, configuration digest.
 # The model chooses only the fixed alias 'linked', never a file or account.
 define private_bridge_open with database as Int and run as Str returning List:
+    return private_bridge_open_named(database and run and "linked")
+
+define private_bridge_open_named with database as Int and run as Str and alias as Str returning List:
+    if not (alias equals "linked" or else alias equals "lite"):
+        return create_list()
     set principal to private_bridge_identity(database and run)
     if string_length(principal) equals 0:
         return create_list()
@@ -38,7 +45,10 @@ define private_bridge_open with database as Int and run as Str returning List:
     for each link in links:
         set local_path to provider_value(fields and provider_member(fields and link and "local_database"))
         set active to provider_value(fields and provider_member(fields and link and "enabled"))
-        if active equals "true" and local_path equals archive_list_text(local and 1):
+        set configured_alias to provider_value(fields and provider_member(fields and link and "archive"))
+        if string_length(configured_alias) equals 0:
+            set configured_alias to "linked"
+        if active equals "true" and local_path equals archive_list_text(local and 1) and configured_alias equals alias:
             set permitted to 0
             set owners to provider_items(fields and provider_member(fields and link and "local_principals"))
             set retained_list_added to append_list(retained_lists and owners)
@@ -48,7 +58,13 @@ define private_bridge_open with database as Int and run as Str returning List:
             if permitted:
                 set source to provider_value(fields and provider_member(fields and link and "remote_database"))
                 set principals to agent_json_source(raw and fields and provider_member(fields and link and "remote_principals"))
-                if not file_exists(source) or else not (provider_kind(fields and provider_member(fields and link and "remote_principals")) equals "["):
+                if alias equals "lite":
+                    set principals to agent_json_source(raw and fields and provider_member(fields and link and "remote_scope"))
+                    if not (provider_kind(fields and provider_member(fields and link and "remote_scope")) equals "{"):
+                        return create_list()
+                else if not (provider_kind(fields and provider_member(fields and link and "remote_principals")) equals "["):
+                    return create_list()
+                if not file_exists(source):
                     return create_list()
                 set library to ep_dlopen("/usr/lib/libsqlite3.dylib")
                 if library equals 0:
@@ -64,22 +80,24 @@ define private_bridge_open with database as Int and run as Str returning List:
                 if sql_execute(remote and "PRAGMA query_only=ON; BEGIN;") is not equal to 0:
                     set closed to sql_close(remote)
                     return create_list()
+                if alias equals "lite" and private_lite_authorized(remote and principals) equals 0:
+                    set closed to sql_close(remote)
+                    return create_list()
                 return [remote,principals,ep_sha256(raw)]
     return create_list()
 
 # Read owned originals without changing either archive or merging identities.
 # Active devices/principals are revalidated in the source database on each read.
-define private_bridge_scope returning Str:
-    return "WITH owners AS (SELECT DISTINCT p.identity FROM echo_principals p JOIN echo_principal_devices b ON b.principal=p.identity JOIN echo_devices d ON d.device=b.device WHERE p.revoked=0 AND d.revoked=0 AND p.identity IN (SELECT value FROM json_each(?1))), permitted AS (SELECT p.session FROM echo_session_principals p JOIN owners o ON o.identity=p.principal UNION SELECT s.session FROM echo_group_sessions s JOIN echo_groups g ON g.identity=s.group_id JOIN owners o ON o.identity=g.creator WHERE g.platform='discord' AND g.origin LIKE 'silo:user-in-channel:%' AND (SELECT COUNT(*) FROM echo_group_audiences a WHERE a.group_id=s.group_id AND a.revision=s.revision)=1 AND EXISTS(SELECT 1 FROM echo_group_audiences a WHERE a.group_id=s.group_id AND a.revision=s.revision AND a.principal=o.identity)) "
 
 define private_bridge_read with database as Int and run as Str and name as Str and arguments as Str returning Str:
     set fields to provider_json_tokens(arguments)
     if fields equals 0 or else provider_unique_objects(fields) equals 0 or else not (provider_kind(fields and 0) equals "{"):
         return "{\"status\":\"invalid-arguments\"}"
-    if not (provider_value(fields and provider_member(fields and 0 and "archive")) equals "linked"):
+    set alias to provider_value(fields and provider_member(fields and 0 and "archive"))
+    if not (alias equals "linked" or else alias equals "lite"):
         return "{\"status\":\"invalid-archive\"}"
     set identity to private_bridge_identity(database and run)
-    set opened to private_bridge_open(database and run)
+    set opened to private_bridge_open_named(database and run and alias)
     if length_list(opened) is not equal to 3:
         return "{\"status\":\"linked-archive-not-authorized\"}"
     set remote to get_list(opened and 0)
@@ -97,6 +115,11 @@ define private_bridge_read with database as Int and run as Str and name as Str a
     return output
 
 define private_bridge_owners with remote as Int and owners as Str returning Str:
+    set fields to provider_json_tokens(owners)
+    if provider_kind(fields and 0) equals "{":
+        if private_lite_authorized(remote and owners):
+            return owners
+        return ""
     set row to history_collect_one(checkpoint_prepare(remote and concat(private_bridge_scope() and "SELECT COALESCE(json_group_array(identity),'[]') FROM (SELECT identity FROM owners ORDER BY identity);") and [owners]))
     if not (archive_list_text(row and 0) equals "found"):
         return ""
@@ -106,6 +129,10 @@ define private_bridge_owners with remote as Int and owners as Str returning Str:
 # round-trip in next; a partial message never advances the event cursor.
 define private_bridge_read_open with remote as Int and owners as Str and name as Str and arguments as Str returning Str:
     set fields to provider_json_tokens(arguments)
+    set alias to provider_value(fields and provider_member(fields and 0 and "archive"))
+    set lite to alias equals "lite"
+    if lite and private_lite_authorized(remote and owners) equals 0:
+        return "{\"status\":\"linked-archive-not-authorized\"}"
     set index to 1
     repeat while not (provider_kind(fields and index) equals "}"):
         set key to provider_value(fields and index)
@@ -114,6 +141,8 @@ define private_bridge_read_open with remote as Int and owners as Str and name as
             set allowed to allowed or else key equals "after" or else key equals "through" or else key equals "limit"
         if name equals "memory_messages":
             set allowed to allowed or else key equals "session"
+            if lite and key equals "order_after":
+                set allowed to true
         if name equals "memory_search":
             set allowed to allowed or else key equals "query"
         if name equals "memory_read" or else name equals "reasoning_read":
@@ -141,6 +170,15 @@ define private_bridge_read_open with remote as Int and owners as Str and name as
         set limit to history_tool_integer(fields and "limit")
     if after < 0 or else offset < 0 or else characters < 1 or else limit < 0:
         return "{\"status\":\"invalid-range\"}"
+    set order_after to "[-1,0,0,0]"
+    if lite and name equals "memory_messages":
+        if provider_member(fields and 0 and "order_after") >= 0:
+            set order_after to agent_json_source(arguments and fields and provider_member(fields and 0 and "order_after"))
+        else if after > 0:
+            return "{\"status\":\"ordered-cursor-required\"}"
+        set valid_order to history_collect_one(checkpoint_prepare(remote and "SELECT CASE WHEN json_valid(?1) THEN json_type(?1)='array' AND json_array_length(?1)=4 AND (SELECT min(type='integer' AND value>=-1) FROM json_each(?1)) ELSE 0 END;" and [order_after]))
+        if not (archive_list_text(valid_order and 1) equals "1"):
+            return "{\"status\":\"invalid-order-cursor\"}"
     set scope to private_bridge_scope()
     set session to provider_value(fields and provider_member(fields and 0 and "session"))
     set event to provider_value(fields and provider_member(fields and 0 and "event"))
@@ -150,6 +188,9 @@ define private_bridge_read_open with remote as Int and owners as Str and name as
     set bound_query to "SELECT COALESCE(MAX(e.sequence),0) FROM echo_events e JOIN permitted p ON p.session=e.session;"
     if name equals "memory_sessions":
         set bound_query to "SELECT COALESCE(MAX(s.rowid),0) FROM echo_sessions s JOIN permitted p ON p.session=s.session;"
+    if lite:
+        set scope to ""
+        set bound_query to private_lite_boundary_query(name equals "memory_sessions")
     set boundary to history_collect_one(checkpoint_prepare(remote and concat(scope and bound_query) and [owners]))
     if not (archive_list_text(boundary and 0) equals "found"):
         return "{\"status\":\"linked-archive-read-error\"}"
@@ -160,7 +201,28 @@ define private_bridge_read_open with remote as Int and owners as Str and name as
         return "{\"status\":\"invalid-range\"}"
     set query to ""
     set values to [owners,int_to_string(after),int_to_string(through)]
-    if name equals "memory_sessions":
+    if lite:
+        if name equals "memory_sessions":
+            set query to private_lite_sessions_query()
+        else if name equals "memory_messages":
+            set query to private_lite_messages_query()
+            set added to append_list(values and session)
+            set added to append_list(values and order_after)
+            set native_session to private_lite_session_local(remote and owners and session)
+            if string_length(native_session) equals 0:
+                return "{\"status\":\"linked-archive-read-error\"}"
+            set added to append_list(values and native_session)
+        else if name equals "memory_search":
+            if not (provider_kind(fields and provider_member(fields and 0 and "query")) equals "string"):
+                return "{\"status\":\"invalid-arguments\"}"
+            set query to private_lite_memory_query(0)
+            set added to append_list(values and provider_value(fields and provider_member(fields and 0 and "query")))
+        else if name equals "memory_read":
+            set query to private_lite_memory_query(1)
+            set values to [owners,event]
+        else:
+            return "{\"status\":\"unsupported-lite-reader\"}"
+    else if name equals "memory_sessions":
         set query to "SELECT s.session,s.rowid,json_object('session',s.session,'title',s.title,'created',s.created,'next_after',s.rowid,'archive','linked','source_platform',CASE WHEN EXISTS(SELECT 1 FROM echo_group_sessions g WHERE g.session=s.session) THEN 'discord' ELSE 'web' END),'',0 FROM echo_sessions s JOIN permitted p ON p.session=s.session WHERE s.rowid>CAST(?2 AS INTEGER) AND s.rowid<=CAST(?3 AS INTEGER) ORDER BY s.rowid;"
     else:
         set body to "CASE WHEN e.kind='assistant_final' THEN COALESCE(json_extract(CASE WHEN json_valid(e.payload) THEN e.payload ELSE '{}' END,'$.content'),'') ELSE e.payload END"
@@ -204,7 +266,7 @@ define private_bridge_read_open with remote as Int and owners as Str and name as
             set closed to ep_sqlite3_finalize(statement)
             return "{\"status\":\"linked-archive-read-error\"}"
         set source_session to concat(ptr_to_str(ep_sqlite3_column_text(statement and 0)) and "")
-        if group_history_allows(remote and source_session) equals 0:
+        if not lite and group_history_allows(remote and source_session) equals 0:
             continue
         if (limit > 0 and count >= limit) or else used >= characters:
             set more to 1
@@ -234,6 +296,9 @@ define private_bridge_read_open with remote as Int and owners as Str and name as
             else if not is_read:
                 set offset to 0
                 set cursor to sequence
+                if lite and name equals "memory_messages":
+                    set item_fields to provider_json_tokens(item)
+                    set order_after to agent_json_source(item and item_fields and provider_member(item_fields and 0 and "order"))
         else:
             set cursor to sequence
         if count > 0:
@@ -244,11 +309,13 @@ define private_bridge_read_open with remote as Int and owners as Str and name as
             break
     if ep_sqlite3_finalize(statement) is not equal to 0:
         return "{\"status\":\"linked-archive-read-error\"}"
-    set output to concat("{\"status\":\"found\",\"archive\":\"linked\",\"records\":" and concat(output and "]"))
+    set output to concat("{\"status\":\"found\",\"archive\":" and concat(provider_quote(alias) and concat(",\"records\":" and concat(output and "]"))))
     set output to concat(output and concat(",\"count\":" and int_to_string(count)))
     if not more:
         return concat(output and ",\"next\":null,\"complete\":true}")
-    set next to "{\"archive\":\"linked\""
+    set next to concat("{\"archive\":" and provider_quote(alias))
+    if lite and name equals "memory_messages":
+        set next to concat(next and concat(",\"order_after\":" and order_after))
     if is_read:
         set next to concat(next and concat(",\"event\":" and provider_quote(event)))
     else:
@@ -264,19 +331,42 @@ define private_bridge_read_open with remote as Int and owners as Str and name as
         set next to concat(next and concat(",\"characters\":" and int_to_string(characters)))
     return concat(output and concat(",\"complete\":false,\"next\":" and concat(next and "}}")))
 
-# Advertise the fixed linked archive only to the authenticated private owner.
+# Advertise host configuration without opening external databases on the
+# foreground prompt/schema path. Actual reads revalidate source ownership.
+define private_bridge_aliases with database as Int and run as Str returning Str:
+    set principal to private_bridge_identity(database and run)
+    if string_length(principal) equals 0:
+        return "[]"
+    set path to ptr_to_str(get_env("ECHO_PRIVATE_MEMORY_LINKS"))
+    if string_length(path) equals 0 or else not file_exists(path):
+        return "[]"
+    set raw to ptr_to_str(read_file(path))
+    set fields to provider_json_tokens(raw)
+    if fields equals 0 or else provider_unique_objects(fields) equals 0:
+        return "[]"
+    set local to history_collect_one(archive_prepare(database and "SELECT file FROM pragma_database_list WHERE name='main';"))
+    if not (archive_list_text(local and 0) equals "found"):
+        return "[]"
+    set row to history_collect_one(checkpoint_prepare(database and "SELECT json_group_array(alias) FROM (SELECT DISTINCT coalesce(json_extract(j.value,'$.archive'),'linked') alias FROM json_each(?1,'$.links') j WHERE json_extract(j.value,'$.enabled')=1 AND json_extract(j.value,'$.local_database')=?2 AND json_type(j.value,'$.remote_database')='text' AND EXISTS(SELECT 1 FROM json_each(j.value,'$.local_principals') p WHERE p.value=?3) AND coalesce(json_extract(j.value,'$.archive'),'linked') IN ('linked','lite') ORDER BY alias);" and [raw,archive_list_text(local and 1),principal]))
+    if not (archive_list_text(row and 0) equals "found"):
+        return "[]"
+    return archive_list_text(row and 1)
+
 define private_bridge_schemas with database as Int and run as Str and schemas as Str returning Str:
-    set opened to private_bridge_open(database and run)
-    if length_list(opened) is not equal to 3:
+    set aliases to private_bridge_aliases(database and run)
+    if aliases equals "[]":
         return schemas
-    set closed to sql_close(get_list(opened and 0))
-    if closed is not equal to 0:
-        return schemas
-    set query to "SELECT json_group_array(json(CASE WHEN json_extract(value,'$.function.name') IN ('memory_sessions','memory_messages','memory_search','memory_read','reasoning_read') THEN json_set(value,'$.function.parameters.properties.archive',json('{\"type\":\"string\",\"enum\":[\"linked\"],\"description\":\"Select your explicitly linked private archive. Omit for the current archive. Linked results are in records, with exact next continuation arguments.\"}')) ELSE value END)) FROM json_each(?1);"
-    set row to history_collect_one(checkpoint_prepare(database and query and [schemas]))
+    set query to "SELECT json_group_array(json(CASE WHEN json_extract(value,'$.function.name') IN ('memory_sessions','memory_messages','memory_search','memory_read') THEN json_set(value,'$.function.parameters.properties.archive',json_object('type','string','enum',json(?2),'description','Select your explicitly linked private archive. These aliases are configured destinations; reads verify availability and ownership. Omit for the current archive. Results are in records; pass next unchanged.')) WHEN json_extract(value,'$.function.name')='reasoning_read' AND EXISTS(SELECT 1 FROM json_each(?2) WHERE value='linked') THEN json_set(value,'$.function.parameters.properties.archive',json_object('type','string','enum',json('[\"linked\"]'),'description','Select your explicitly linked private archive.')) ELSE value END)) FROM json_each(?1);"
+    set row to history_collect_one(checkpoint_prepare(database and query and [schemas,aliases]))
     if not (archive_list_text(row and 0) equals "found"):
         return schemas
-    return archive_list_text(row and 1)
+    set configured to archive_list_text(row and 1)
+    if string_contains(aliases and "lite"):
+        set row to history_collect_one(checkpoint_prepare(database and "SELECT json_group_array(json(CASE WHEN json_extract(value,'$.function.name')='memory_messages' THEN json_set(value,'$.function.parameters.properties.order_after',json('{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":-1},\"minItems\":4,\"maxItems\":4,\"description\":\"Lite conversation ordering cursor; copy next unchanged. Omit on the first page.\"}')) ELSE value END)) FROM json_each(?1);" and [configured]))
+        if not (archive_list_text(row and 0) equals "found"):
+            return schemas
+        set configured to archive_list_text(row and 1)
+    return configured
 
 define private_bridge_requested with name as Str and arguments as Str returning Int:
     if not (name equals "memory_sessions" or else name equals "memory_messages" or else name equals "memory_search" or else name equals "memory_read" or else name equals "reasoning_read"):
@@ -285,10 +375,7 @@ define private_bridge_requested with name as Str and arguments as Str returning 
     return fields is not equal to 0 and also provider_member(fields and 0 and "archive") >= 0
 
 define private_bridge_context with database as Int and run as Str returning Str:
-    set opened to private_bridge_open(database and run)
-    if length_list(opened) is not equal to 3:
+    set aliases to private_bridge_aliases(database and run)
+    if aliases equals "[]":
         return ""
-    set closed to sql_close(get_list(opened and 0))
-    if closed is not equal to 0:
-        return ""
-    return "Private archive availability: this authenticated private conversation has an explicit owner link between Discord and web history. The existing memory_sessions, memory_messages, memory_search, memory_read and reasoning_read tools accept archive=linked to read that owner's other archive. Omit archive to read this archive. The linked archive contains owned originals with source session and author attribution. Results are in records; pass next unchanged for bounded continuation. This record supplies access information, not a new task."
+    return concat("Private archive configuration: available aliases " and concat(aliases and ". Existing memory_sessions, memory_messages, memory_search and memory_read accept archive to select one; omit archive for this archive. Reads verify source availability and ownership. lite reads the synced Echo Lite replica, with original_context identifying the original application and device when recorded; replica_application identifies the container, not the author. Results are in records; pass next unchanged. This is access information, not a task."))

@@ -1,0 +1,98 @@
+import "../providers/archived_stream"
+import "../lifecycle/service_profile"
+import "../transport/isolated_process"
+import "fs"
+import "os"
+
+# Operator-owned local configuration only. Nothing in a request, peer record or
+# model tool call can create a host service. Reuse the existing service profiles
+# and protected Echo launch ancestry instead of separate unsigned launch agents.
+define echo_host_entries with port as Str returning List:
+    set path to ptr_to_str(get_env("ECHO_PRIVATE_MEMORY_LINKS"))
+    if string_length(path) equals 0 or else not file_exists(path):
+        return 0
+    set tokens to provider_json_tokens(ptr_to_str(read_file(path)))
+    if tokens equals 0 or else provider_unique_objects(tokens) equals 0:
+        return 0
+    set host to provider_member(tokens and 0 and "host_services")
+    if not (provider_kind(tokens and provider_member(tokens and host and "enabled")) equals "true") or else not (provider_index(tokens and provider_member(tokens and host and "port")) equals port):
+        return 0
+    set items to provider_items(tokens and provider_member(tokens and host and "profiles"))
+    if items equals 0 or else length_list(items) > 4:
+        return 0
+    set result to create_list()
+    for each item in items:
+        set profile to provider_value(tokens and provider_member(tokens and item and "profile"))
+        set log to provider_value(tokens and provider_member(tokens and item and "log"))
+        if string_length(profile) equals 0 or else get_character(profile and 0) is not equal to 47 or else service_native_text(profile) equals 0 or else string_length(log) equals 0 or else get_character(log and 0) is not equal to 47 or else service_native_text(log) equals 0:
+            return 0
+        set added to append_list(result and [profile,log])
+    return result
+
+define echo_host_child with port as Str and index as Int returning Int:
+    set entries to echo_host_entries(port)
+    if entries equals 0 or else index < 0 or else index >= length_list(entries):
+        return 78
+    set entry to get_list(entries and index)
+    if not file_exists(get_list(entry and 0)):
+        return 78
+    set profile to ptr_to_str(read_file(get_list(entry and 0)))
+    if service_profile_valid(provider_json_tokens(profile)) equals 0:
+        return 78
+    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
+    if ep_dlcall0(ep_dlsym(library and "geteuid")) equals 0:
+        return 78
+    # Open logs after the protected launcher has established Echo's identity.
+    # O_NOFOLLOW, append-only diagnostics, private creation mode; no shell.
+    set fd to socket_signed_result(ep_dlcall9(ep_dlsym(library and "open") and str_to_ptr(get_list(entry and 1)) and 777 and 0 and 0 and 0 and 0 and 0 and 0 and 384))
+    if fd < 0:
+        return 74
+    set redirected to ep_dlcall2(ep_dlsym(library and "dup2") and fd and 1)
+    set redirected_error to ep_dlcall2(ep_dlsym(library and "dup2") and fd and 2)
+    set closed to net_close(fd)
+    if redirected < 0 or else redirected_error < 0:
+        return 74
+    return service_profile_run(profile and 0)
+
+define echo_host_children with port as Str returning List:
+    set result to create_list()
+    set entries to echo_host_entries(port)
+    if entries equals 0:
+        return result
+    set index to 0
+    repeat while index < length_list(entries):
+        set added to append_list(result and [0,0,index])
+        set index to index + 1
+    return result
+
+define echo_host_tick with children as List and port as Str returning Int:
+    if length_list(children) equals 0:
+        return 0
+    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
+    set status to [0]
+    for each child in children:
+        set pid to get_list(child and 0)
+        if pid > 0:
+            set observed to socket_signed_result(ep_dlcall3(ep_dlsym(library and "waitpid") and pid and get_list_data_ptr(status) and 1))
+            if observed is not equal to 0:
+                set changed to set_list(child and 0 and 0)
+                set changed to set_list(child and 1 and ep_time_now_ms() + 30000)
+                set recorded to echo_diagnostic("host-service-exit" and int_to_string(get_list(child and 2)) and get_list(status and 0))
+        if get_list(child and 0) equals 0 and ep_time_now_ms() >= get_list(child and 1):
+            set pid to echo_process_start(["--host-service",port,int_to_string(get_list(child and 2))] and -1)
+            set changed to set_list(child and 0 and pid)
+            set changed to set_list(child and 1 and ep_time_now_ms() + 30000)
+            if pid < 0:
+                set changed to set_list(child and 0 and 0)
+    return ep_dlclose(library)
+
+define echo_host_stop with children as List returning Int:
+    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
+    set status to [0]
+    for each child in children:
+        set pid to get_list(child and 0)
+        if pid > 0:
+            set observed to socket_signed_result(ep_dlcall3(ep_dlsym(library and "waitpid") and pid and get_list_data_ptr(status) and 1))
+            if observed equals 0:
+                set stopped to ep_dlcall2(ep_dlsym(library and "kill") and pid and 15)
+    return ep_dlclose(library)
