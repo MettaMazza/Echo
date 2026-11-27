@@ -57,6 +57,8 @@ define attachment_text_execute with database as Int and session as Str and argum
         set row to history_collect_one(checkpoint_prepare(database and concat(attachment_shared_scope_sql() and "SELECT a.path,a.digest,CAST(a.bytes AS TEXT),a.event,a.media_type FROM shared_scopes s JOIN echo_attachments a ON a.session=s.session JOIN echo_events e ON e.event=a.event AND e.sequence<=s.boundary WHERE a.attachment=?2;") and values))
     if not (archive_list_text(row and 0) equals "found"):
         return concat("{\"status\":" and concat(provider_quote(archive_list_text(row and 0)) and "}"))
+    if archive_list_text(row and 5) equals "application/pdf":
+        return pdf_attachment_execute(database and identity and row and tokens and mode and query and offset and characters)
     set page to 0
     if provider_member(tokens and 0 and "page") is not equal to -1:
         set page to history_tool_integer(tokens and "page")
@@ -209,3 +211,136 @@ define attachment_text_find with text as Str and mode as Str and query as Str an
         set line_start to code equals 10
         set position to position + 1
     return -1
+
+# PDF search walks pages only until a match; headings use PDF bookmarks without
+# extracting page text. Keep page-local offsets explicit in returned receipts.
+define pdf_attachment_execute with database as Int and identity as Str and row as List and tokens as Int and mode as Str and query as Str and offset as Int and characters as Int returning Str:
+    set selected to -1
+    if provider_member(tokens and 0 and "page") is not equal to -1:
+        set selected to history_tool_integer(tokens and "page")
+        if selected < 0:
+            return "{\"status\":\"invalid-arguments\"}"
+    set opened to pdf_document_open(archive_list_text(row and 1) and archive_list_text(row and 2) and http_decimal(archive_list_text(row and 3)))
+    if sql_execute(database and "SAVEPOINT echo_pdf_operation;") is not equal to 0:
+        set closed to pdf_document_close(opened)
+        return "{\"status\":\"cache-error\"}"
+    set result to pdf_attachment_open_execute(database and identity and row and opened and selected and mode and query and offset and characters)
+    set closed to pdf_document_close(opened)
+    if sql_execute(database and "RELEASE echo_pdf_operation;") is not equal to 0:
+        set rolled_back to sql_execute(database and "ROLLBACK TO echo_pdf_operation; RELEASE echo_pdf_operation;")
+        return "{\"status\":\"cache-error\"}"
+    return result
+
+define pdf_attachment_open_execute with database as Int and identity as Str and row as List and opened as List and selected as Int and mode as Str and query as Str and offset as Int and characters as Int returning Str:
+    set pages to get_list(opened and 2)
+    set base to concat("{\"attachment\":" and provider_quote(identity))
+    set base to concat(base and concat(",\"event\":" and provider_quote(archive_list_text(row and 4))))
+    set base to concat(base and concat(",\"sha256\":" and provider_quote(archive_list_text(row and 2))))
+    set base to concat(base and concat(",\"pages\":" and int_to_string(pages)))
+    set base to concat(base and concat(",\"mode\":" and provider_quote(mode)))
+    set base to concat(base and ",\"text_normalization\":\"Embedded U+0000 extraction separators are replaced with spaces; other UTF-8 text is preserved.\"")
+    if not (archive_list_text(opened and 0) equals "opened"):
+        return concat(base and concat(",\"status\":" and concat(provider_quote(archive_list_text(opened and 0)) and "}")))
+    if selected >= pages:
+        return concat(base and ",\"status\":\"page-out-of-range\"}")
+    if mode equals "headings":
+        set document to get_list(opened and 3)
+        set outline to pdf_outline_lines(document and pdf_objc(document and "outlineRoot"))
+        if string_length(outline) equals 0:
+            return concat(base and ",\"status\":\"no-outline\",\"recovery\":\"This PDF has no bookmarks. Use literal search or read its contents pages.\"}")
+        set window to attachment_unicode_window(outline and offset and characters)
+        set next to offset + get_list(window and 2)
+        set remaining to attachment_unicode_window(outline and next and 1)
+        set complete to "false"
+        if get_list(remaining and 2) equals 0:
+            set complete to "true"
+        return concat(base and concat(",\"status\":\"found\",\"representation\":\"pdfkit-outline\",\"offset\":" and concat(int_to_string(offset) and concat(",\"characters\":" and concat(int_to_string(get_list(window and 2)) and concat(",\"next_offset\":" and concat(int_to_string(next) and concat(",\"complete\":" and concat(complete and concat(",\"text\":" and concat(provider_quote(archive_list_text(window and 1)) and "}")))))))))))
+    set page to 0
+    set limit to pages
+    if selected >= 0:
+        set page to selected
+        set limit to selected + 1
+    set absolute to 0
+    set collected to ""
+    set scanned to 0
+    set found to -1
+    set found_page to -1
+    set page_offset to 0
+    set last_page to page
+    repeat while page < limit:
+        set extracted to pdf_cached_open_page(database and archive_list_text(row and 4) and archive_list_text(row and 2) and page and opened)
+        set state to archive_list_text(extracted and 0)
+        if not (state equals "extracted" or else state equals "no-extractable-text"):
+            return concat(base and concat(",\"status\":" and concat(provider_quote(state) and concat(",\"page\":" and concat(int_to_string(page) and "}")))))
+        set text to archive_list_text(extracted and 1)
+        if state equals "no-extractable-text":
+            set text to "[No extractable text on this page; OCR or image inspection is required.]"
+        set scanned to scanned + 1
+        set segment to text
+        set label_length to 0
+        if selected < 0:
+            set label to concat("\n[Page " and concat(int_to_string(page + 1) and "]\n"))
+            set label_window to attachment_unicode_window(label and 0 and 9223372036854775807)
+            set label_length to get_list(label_window and 2)
+            set segment to concat(label and text)
+        set whole to attachment_unicode_window(segment and 0 and 9223372036854775807)
+        set size to get_list(whole and 2)
+        if mode equals "search":
+            set local_offset to offset - absolute - label_length
+            if local_offset < 0:
+                set local_offset to 0
+            set local to attachment_text_find(text and "search" and query and local_offset)
+            if local >= 0:
+                set found to absolute + label_length + local
+                set found_page to page
+                set page_offset to local
+                set window to attachment_unicode_window(text and local and characters)
+                set collected to archive_list_text(window and 1)
+                set last_page to page
+                break
+        else:
+            set local_offset to offset - absolute
+            if local_offset < 0:
+                set local_offset to 0
+            if local_offset < size:
+                if found < 0:
+                    set found to absolute + local_offset
+                    set found_page to page
+                    set page_offset to local_offset - label_length
+                    if page_offset < 0:
+                        set page_offset to 0
+                set current to attachment_unicode_window(collected and 0 and 9223372036854775807)
+                set budget to characters - get_list(current and 2)
+                set window to attachment_unicode_window(segment and local_offset and budget)
+                set collected to concat(collected and archive_list_text(window and 1))
+                set last_page to page
+                if get_list(window and 2) >= budget:
+                    break
+        set absolute to absolute + size
+        set page to page + 1
+    if found < 0:
+        return concat(base and concat(",\"status\":\"end\",\"pages_scanned\":" and concat(int_to_string(scanned) and "}")))
+    set window to attachment_unicode_window(collected and 0 and characters)
+    set received to get_list(window and 2)
+    set next to found + received
+    if mode equals "search":
+        set next to found + 1
+    set complete to "false"
+    if page >= limit:
+        set complete to "true"
+    set representation to "pdfkit-document-text"
+    if selected >= 0:
+        set representation to "pdfkit-page-text"
+    set result to concat(base and ",\"status\":\"found\"")
+    set result to concat(result and concat(",\"representation\":" and provider_quote(representation)))
+    set result to concat(result and concat(",\"extractor\":" and provider_quote(pdf_extractor_version())))
+    set result to concat(result and concat(",\"offset\":" and int_to_string(found)))
+    set result to concat(result and concat(",\"characters\":" and int_to_string(received)))
+    set result to concat(result and concat(",\"next_offset\":" and int_to_string(next)))
+    set result to concat(result and concat(",\"page\":" and int_to_string(found_page)))
+    set result to concat(result and concat(",\"page_offset\":" and int_to_string(page_offset)))
+    set result to concat(result and concat(",\"last_page\":" and int_to_string(last_page)))
+    set result to concat(result and concat(",\"pages_scanned\":" and int_to_string(scanned)))
+    set result to concat(result and concat(",\"complete\":" and complete))
+    set result to concat(result and concat(",\"text\":" and provider_quote(collected)))
+    return concat(result and "}")

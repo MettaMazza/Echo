@@ -1,17 +1,15 @@
 import "../retained_text"
 import "file_base64"
 
-# Decode the verified original bytes into immutable NSData before PDFKit sees
-# them. This avoids reopening a mutable path between hashing and extraction.
-# The first implementation holds the encoded and decoded file in memory.
-define pdf_text_verified with path as Str and digest as Str and bytes as Int returning List:
-    return pdf_text_page_verified(path and digest and bytes and -1)
-
-# Page minus one is the internal whole-document compatibility path.
-define pdf_text_page_verified with path as Str and digest as Str and bytes as Int and page as Int returning List:
+# A verified immutable document is owned for one operation; pages never reopen
+# or rehash the file. Ownership/scope is checked by attachment_text_execute.
+define pdf_document_open with path as Str and digest as Str and bytes as Int returning List:
     set result to create_list()
     set added to append_list(result and "unavailable")
     set added to append_list(result and "")
+    set added to append_list(result and 0)
+    set added to append_list(result and 0)
+    set added to append_list(result and 0)
     set added to append_list(result and 0)
     set encoded to file_base64_verified(path and digest and bytes and 65536)
     if not (archive_list_text(encoded and 0) equals "verified"):
@@ -42,6 +40,9 @@ define pdf_text_page_verified with path as Str and digest as Str and bytes as In
     set document to 0
     if data is not equal to 0:
         set document to ep_dlcall3(message and ep_dlcall2(message and document_class and allocate) and document_selector and data)
+    set changed to set_list(result and 3 and document)
+    set changed to set_list(result and 4 and pool)
+    set changed to set_list(result and 5 and data)
     set changed to set_list(result and 0 and "invalid-pdf")
     if document is not equal to 0:
         set locked_selector to ep_dlcall1(selector_function and str_to_ptr("isLocked"))
@@ -49,34 +50,103 @@ define pdf_text_page_verified with path as Str and digest as Str and bytes as In
             set changed to set_list(result and 0 and "locked-pdf")
         else:
             set count_selector to ep_dlcall1(selector_function and str_to_ptr("pageCount"))
-            set pages to ep_dlcall2(message and document and count_selector)
-            set text_selector to ep_dlcall1(selector_function and str_to_ptr("string"))
-            set text to 0
-            if page equals -1:
-                set text to ep_dlcall2(message and document and text_selector)
-            else if page >= 0 and page is less than pages:
-                set page_selector to ep_dlcall1(selector_function and str_to_ptr("pageAtIndex:"))
-                set page_object to ep_dlcall3(message and document and page_selector and page)
-                set text to ep_dlcall2(message and page_object and text_selector)
-            set changed to set_list(result and 0 and "no-extractable-text")
-            set changed to set_list(result and 2 and pages)
-            if page >= pages or else page is less than -1:
-                set changed to set_list(result and 0 and "page-out-of-range")
-            if text is not equal to 0:
-                set utf8_selector to ep_dlcall1(selector_function and str_to_ptr("UTF8String"))
-                set raw to ep_dlcall2(message and text and utf8_selector)
-                if raw is not equal to 0:
-                    set content to ptr_to_str(raw)
-                    set byte_count_selector to ep_dlcall1(selector_function and str_to_ptr("lengthOfBytesUsingEncoding:"))
-                    set byte_count to ep_dlcall3(message and text and byte_count_selector and 4)
-                    if byte_count is not equal to string_length(content):
-                        set changed to set_list(result and 0 and "unsupported-text")
-                    else if string_length(content) is greater than 0:
-                        set changed to set_list(result and 0 and "extracted")
-                        set changed to set_list(result and 1 and content)
-    set freed to ep_dlcall2(message and document and release)
-    set freed to ep_dlcall2(message and data and release)
-    set drain to ep_dlcall1(selector_function and str_to_ptr("drain"))
-    set freed to ep_dlcall2(message and pool and drain)
-    # Objective-C classes remain registered; keep framework handles loaded.
+            set changed to set_list(result and 2 and ep_dlcall2(message and document and count_selector))
+            set changed to set_list(result and 0 and "opened")
     return result
+
+define pdf_objc with object as Int and selector as Str returning Int:
+    set runtime to ep_dlopen("/usr/lib/libobjc.A.dylib")
+    set message to ep_dlsym(runtime and "objc_msgSend")
+    set selector_function to ep_dlsym(runtime and "sel_registerName")
+    return ep_dlcall2(message and object and ep_dlcall1(selector_function and str_to_ptr(selector)))
+
+define pdf_objc_argument with object as Int and selector as Str and argument as Int returning Int:
+    set runtime to ep_dlopen("/usr/lib/libobjc.A.dylib")
+    set message to ep_dlsym(runtime and "objc_msgSend")
+    set selector_function to ep_dlsym(runtime and "sel_registerName")
+    return ep_dlcall3(message and object and ep_dlcall1(selector_function and str_to_ptr(selector)) and argument)
+
+define pdf_document_close with opened as List returning Int:
+    if length_list(opened) >= 6:
+        set freed to pdf_objc(get_list(opened and 3) and "release")
+        set freed to pdf_objc(get_list(opened and 5) and "release")
+        set freed to pdf_objc(get_list(opened and 4) and "drain")
+    return 0
+
+# PDFKit may emit embedded U+0000 for unmapped glyphs. Copy by the explicit
+# UTF-8 byte length, replacing those separators with spaces, never truncating
+# the rest of the page or rejecting other pages. Preserve every other byte.
+define pdf_string_text with text as Int returning Str:
+    if text equals 0:
+        return ""
+    set raw to pdf_objc(text and "UTF8String")
+    set size to pdf_objc_argument(text and "lengthOfBytesUsingEncoding:" and 4)
+    if raw equals 0 or else size <= 0:
+        return ""
+    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
+    set allocate to ep_dlsym(library and "malloc")
+    set release to ep_dlsym(library and "free")
+    set copy to ep_dlsym(library and "memcpy")
+    set buffer to ep_dlcall1(allocate and size + 1)
+    if buffer equals 0:
+        return ""
+    set copied to ep_dlcall3(copy and buffer and raw and size)
+    set position to 0
+    repeat while position < size:
+        if peek_byte(buffer and position) equals 0:
+            set written to poke_byte(buffer and position and 32)
+        set position to position + 1
+    set written to poke_byte(buffer and size and 0)
+    set content to ptr_to_str(buffer)
+    set freed to ep_dlcall1(release and buffer)
+    set closed to ep_dlclose(library)
+    return content
+
+define pdf_open_page with opened as List and page as Int returning List:
+    set pages to get_list(opened and 2)
+    if not (archive_list_text(opened and 0) equals "opened"):
+        return file_digest_result(archive_list_text(opened and 0) and "" and pages)
+    if page < -1 or else page >= pages:
+        return file_digest_result("page-out-of-range" and "" and pages)
+    set object to get_list(opened and 3)
+    if page >= 0:
+        set object to pdf_objc_argument(object and "pageAtIndex:" and page)
+    set text to pdf_string_text(pdf_objc(object and "string"))
+    if string_length(text) equals 0:
+        return file_digest_result("no-extractable-text" and "" and pages)
+    return file_digest_result("extracted" and text and pages)
+
+define pdf_text_verified with path as Str and digest as Str and bytes as Int returning List:
+    return pdf_text_page_verified(path and digest and bytes and -1)
+
+define pdf_text_page_verified with path as Str and digest as Str and bytes as Int and page as Int returning List:
+    set opened to pdf_document_open(path and digest and bytes)
+    set result to pdf_open_page(opened and page)
+    set closed to pdf_document_close(opened)
+    return result
+
+# Use PDF bookmarks and their real destinations, not Markdown heading guesses.
+define pdf_outline_lines with document as Int and node as Int returning Str:
+    set builder to create_builder()
+    set count to pdf_objc(node and "numberOfChildren")
+    set index to 0
+    repeat while index < count:
+        set child to pdf_objc_argument(node and "childAtIndex:" and index)
+        set label to pdf_string_text(pdf_objc(child and "label"))
+        set destination to pdf_objc(child and "destination")
+        if destination equals 0:
+            set action to pdf_objc(child and "action")
+            set runtime to ep_dlopen("/usr/lib/libobjc.A.dylib")
+            set selector_function to ep_dlsym(runtime and "sel_registerName")
+            set selector to ep_dlcall1(selector_function and str_to_ptr("destination"))
+            if pdf_objc_argument(action and "respondsToSelector:" and selector) is not equal to 0:
+                set destination to pdf_objc(action and "destination")
+        set target to pdf_objc(destination and "page")
+        if target is not equal to 0:
+            set page to pdf_objc_argument(document and "indexForPage:" and target)
+            set appended to builder_append(builder and concat("[page=" and concat(int_to_string(page) and concat("; printed PDF page " and concat(int_to_string(page + 1) and concat("] " and concat(label and "\n")))))))
+        else:
+            set appended to builder_append(builder and concat("[no page destination] " and concat(label and "\n")))
+        set appended to builder_append(builder and pdf_outline_lines(document and child))
+        set index to index + 1
+    return builder_to_string(builder)
