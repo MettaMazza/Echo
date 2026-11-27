@@ -18,7 +18,7 @@ define group_memory_pending with database as Int and run as Str returning List:
     if string_length(scope) equals 0:
         return create_list()
     set current to agent_run_read(database and run)
-    set query to "SELECT e.event,e.digest FROM echo_events e WHERE __AUDIENCE__ AND e.sequence<(SELECT o.sequence FROM echo_runs r JOIN echo_events o ON o.event=r.objective_event WHERE r.run=?3) AND (e.session<>?2 OR e.sequence<=COALESCE((SELECT z.sequence FROM echo_active_context a JOIN echo_checkpoints c ON c.identity=a.checkpoint JOIN echo_events z ON z.event=c.source_end WHERE a.session=?2),0)) AND (EXISTS(SELECT 1 FROM echo_runs r WHERE r.objective_event=e.event AND e.kind='user') OR EXISTS(SELECT 1 FROM echo_runs r WHERE r.last_event=e.event AND r.state='completed' AND e.kind='assistant_final')) AND NOT EXISTS(SELECT 1 FROM echo_events m WHERE m.kind='memory_indexed' AND json_extract(m.payload,'$.source_event')=e.event AND json_extract(m.payload,'$.source_digest')=e.digest) ORDER BY e.sequence;"
+    set query to "WITH accepted_sources AS MATERIALIZED (SELECT objective_event AS event FROM echo_runs UNION SELECT last_event AS event FROM echo_runs WHERE state='completed'), indexed_sources AS MATERIALIZED (SELECT json_extract(payload,'$.source_event') AS event,json_extract(payload,'$.source_digest') AS digest FROM echo_events WHERE kind='memory_indexed') SELECT e.event,e.digest FROM accepted_sources accepted CROSS JOIN echo_events e ON e.event=accepted.event WHERE __AUDIENCE__ AND e.sequence<(SELECT o.sequence FROM echo_runs r JOIN echo_events o ON o.event=r.objective_event WHERE r.run=?3) AND (e.session<>?2 OR e.sequence<=COALESCE((SELECT z.sequence FROM echo_active_context a JOIN echo_checkpoints c ON c.identity=a.checkpoint JOIN echo_events z ON z.event=c.source_end WHERE a.session=?2),0)) AND (EXISTS(SELECT 1 FROM echo_runs r WHERE r.objective_event=e.event AND e.kind='user') OR EXISTS(SELECT 1 FROM echo_runs r WHERE r.last_event=e.event AND r.state='completed' AND e.kind='assistant_final')) AND NOT EXISTS(SELECT 1 FROM indexed_sources m WHERE m.event=e.event AND m.digest=e.digest) ORDER BY e.sequence;"
     set query to ptr_to_str(string_replace(query and "__AUDIENCE__" and group_memory_automatic_session_sql(database and "?2" and "e.session")))
     set query to ptr_to_str(string_replace(query and " ORDER BY e.sequence;" and concat(" AND " and concat(group_memory_automatic_sql("?1" and "e.event") and " ORDER BY e.sequence;"))))
     set query to ptr_to_str(string_replace(query and " ORDER BY e.sequence;" and concat(" AND " and concat(group_memory_branch_automatic_sql("?2" and "e.event") and " ORDER BY e.sequence;"))))
@@ -52,14 +52,18 @@ define memory_extraction_read with database as Int and run as Str and event as S
     set source to archive_read_event(database and event)
     if source equals 0 or else group_memory_source_allowed(database and run and event and archive_list_text(source and 6)) equals 0:
         return history_status("not-authorized")
-    set allowed to history_collect_one(checkpoint_prepare(database and concat("SELECT 1 WHERE " and concat(group_memory_automatic_sql("?1" and "?2") and ";")) and [group_memory_scope(database and run),event]))
+    set lifecycle_sql to group_memory_automatic_sql("?1" and "?2")
+    set lifecycle_query to concat("SELECT 1 WHERE " and concat(lifecycle_sql and ";"))
+    set source_scope to group_memory_scope(database and run)
+    set lifecycle_values to [source_scope,event]
+    set allowed to history_collect_one(checkpoint_prepare(database and lifecycle_query and lifecycle_values))
     if not (archive_list_text(allowed and 0) equals "found"):
-        return history_status("not-authorized")
+        return history_status("not-authorized:lifecycle")
     set current to agent_run_read(database and run)
     set arguments to [archive_list_text(current and 0),event]
     set boundary to history_collect_one(checkpoint_prepare(database and concat("SELECT 1 WHERE " and concat(group_memory_branch_automatic_sql("?1" and "?2") and ";")) and arguments))
     if not (archive_list_text(boundary and 0) equals "found"):
-        return history_status("not-authorized")
+        return history_status("not-authorized:branch")
     if not (archive_list_text(source and 2) equals "user" or else archive_list_text(source and 2) equals "assistant_final"):
         return history_status("not-authorized")
     return history_read_piece(database and archive_list_text(source and 0) and event and 0 and 1)

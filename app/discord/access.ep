@@ -351,6 +351,27 @@ define discord_access_snapshot_epoch with journal as Int returning Str:
 # Only stable audience resources cross model passes. Membership observations
 # are refreshed every pass, since the Gateway does not subscribe to member
 # updates. A disconnected/stale Gateway cannot authorize cross-pass reuse.
+# Thread metadata changes invalidate that thread, not guild/role resources
+# or unrelated channels. Guild member observations also do not change when
+# a thread title/archive flag changes; they still never persist across passes.
+# Other audience changes remain conservatively global.
+define discord_access_resource_epoch with journal as Int and bucket as Str and major as Str returning Str:
+    set row to history_collect_one(checkpoint_prepare(journal and "SELECT CAST(COALESCE(MAX(rowid),0) AS TEXT) FROM discord_inbox WHERE identity LIKE 'audience:%' AND (kind NOT IN ('THREAD_UPDATE','THREAD_DELETE') OR ?1 NOT IN ('GET:channel','GET:guild','GET:roles','GET:member') OR (?1='GET:channel' AND (json_type(payload,'$.thread_id') IS NULL OR json_extract(payload,'$.thread_id')=?2)));" and [bucket,major]))
+    if not (archive_list_text(row and 0) equals "found"):
+        return ""
+    set epoch to archive_list_text(row and 1)
+    set installed to history_collect_one(archive_prepare(journal and "SELECT name FROM sqlite_master WHERE type='table' AND name='discord_gateway_health';"))
+    if not (archive_list_text(installed and 0) equals "found"):
+        return epoch
+    set health to history_collect_one(archive_prepare(journal and "SELECT generation,status,observed_ms FROM discord_gateway_health WHERE singleton=1;"))
+    set age to ep_time_now_ms() - http_decimal(archive_list_text(health and 3))
+    if not (archive_list_text(health and 0) equals "found") or else not (archive_list_text(health and 2) equals "heartbeat-ack") or else age < 0 or else age > 90000:
+        return concat(epoch and concat(":uncertain:" and int_to_string(ep_time_now_ms())))
+    return concat(epoch and concat(":" and archive_list_text(health and 1)))
+
+# Only stable audience resources cross model passes. Membership observations
+# are refreshed every pass, since the Gateway does not subscribe to member
+# updates. A disconnected/stale Gateway cannot authorize cross-pass reuse.
 define discord_access_continuation_snapshot with previous as List returning List:
     set retained to create_list()
     for each entry in previous:
@@ -363,7 +384,7 @@ define discord_access_continuation_snapshot with previous as List returning List
     return retained
 
 define discord_access_snapshot_get with library as Str and token as Str and journal as Int and directory_path as Str and route as Str and bucket as Str and major as Str and snapshot as List returning List:
-    set epoch to discord_access_snapshot_epoch(journal)
+    set epoch to discord_access_resource_epoch(journal and bucket and major)
     if string_length(epoch) equals 0:
         return history_status("audience-observation-unavailable")
     for each entry in snapshot:
@@ -374,7 +395,7 @@ define discord_access_snapshot_get with library as Str and token as Str and jour
         set added to append_list(snapshot and cached)
         return get_list(cached and 4)
     set observed to discord_access_get_receipted(library and token and journal and directory_path and route and bucket and major and 1)
-    if archive_list_text(observed and 0) equals "observed" and discord_access_snapshot_epoch(journal) equals epoch:
+    if archive_list_text(observed and 0) equals "observed" and discord_access_resource_epoch(journal and bucket and major) equals epoch:
         set observed_ms to ep_time_now_ms()
         set added to append_list(snapshot and [route,bucket,major,epoch,observed,observed_ms])
         set saved to discord_access_metadata_save(journal and route and bucket and major and epoch and observed and observed_ms)
@@ -428,7 +449,7 @@ define discord_access_metadata_read with journal as Int and route as Str and buc
         return missing
     set now to ep_time_now_ms()
     set row to history_collect_one(checkpoint_prepare(journal and "SELECT body,digest,receipt,observed_ms FROM discord_access_metadata_cache WHERE route=?1 AND bucket=?2 AND major=?3 AND epoch=?4 AND observed_ms<=CAST(?5 AS INTEGER) AND observed_ms>CAST(?5 AS INTEGER)-120000;" and [route,bucket,major,epoch,int_to_string(now)]))
-    if not (archive_list_text(row and 0) equals "found") or else not (discord_access_snapshot_epoch(journal) equals epoch):
+    if not (archive_list_text(row and 0) equals "found") or else not (discord_access_resource_epoch(journal and bucket and major) equals epoch):
         return missing
     set observed to ["observed",archive_list_text(row and 1),archive_list_text(row and 2),archive_list_text(row and 3)]
     return [route,bucket,major,epoch,observed,http_decimal(archive_list_text(row and 4))]
@@ -438,5 +459,5 @@ define discord_access_metadata_save with journal as Int and route as Str and buc
         return 0
     if discord_access_metadata_schema(journal) is not equal to 0:
         return 1
-    set expired to archive_finish(checkpoint_prepare(journal and "DELETE FROM discord_access_metadata_cache WHERE epoch<>?1 OR observed_ms<=CAST(?2 AS INTEGER)-120000;" and [epoch,int_to_string(observed_ms)]) and 101)
+    set expired to archive_finish(checkpoint_prepare(journal and "DELETE FROM discord_access_metadata_cache WHERE observed_ms<=CAST(?2 AS INTEGER)-120000;" and [epoch,int_to_string(observed_ms)]) and 101)
     return archive_finish(checkpoint_prepare(journal and "INSERT INTO discord_access_metadata_cache VALUES(?1,?2,?3,?4,?5,?6,?7,CAST(?8 AS INTEGER)) ON CONFLICT(route,bucket,major) DO UPDATE SET epoch=excluded.epoch,body=excluded.body,digest=excluded.digest,receipt=excluded.receipt,observed_ms=excluded.observed_ms;" and [route,bucket,major,epoch,archive_list_text(observed and 1),archive_list_text(observed and 2),archive_list_text(observed and 3),int_to_string(observed_ms)]) and 101)
