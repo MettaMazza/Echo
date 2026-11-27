@@ -221,6 +221,10 @@ def diagnose_storage():
 def main():
  if os.geteuid()!=0 or os.environ.get('SUDO_UID')!=str(json.loads((HOME/'policy.json').read_bytes())['uid']):fail('Only the enrolled local owner can administer Echo')
  args=sys.argv[1:]
+ if len(args)==2 and args[0]=='latency-policy':
+  sys.path.insert(0,str(HOME))
+  from inference_service_policy import operate
+  return operate(args[1])
  if len(args)==3 and args[0]=='qol-flag':
   if args[1] not in ('me_file','recall_awareness','change_notices','disclaimer_flag') or args[2] not in ('on','off'):fail('Expected qol-flag <feature> on|off')
   path=ROOT/'notices/qol.json';value=json.loads(regular(path));value[args[1]]=args[2]=='on'

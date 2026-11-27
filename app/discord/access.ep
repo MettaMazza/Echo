@@ -369,9 +369,15 @@ define discord_access_snapshot_get with library as Str and token as Str and jour
     for each entry in snapshot:
         if archive_list_text(entry and 0) equals route and archive_list_text(entry and 1) equals bucket and archive_list_text(entry and 2) equals major and archive_list_text(entry and 3) equals epoch:
             return get_list(entry and 4)
+    set cached to discord_access_metadata_read(journal and route and bucket and major and epoch)
+    if length_list(cached) equals 6:
+        set added to append_list(snapshot and cached)
+        return get_list(cached and 4)
     set observed to discord_access_get_receipted(library and token and journal and directory_path and route and bucket and major and 1)
     if archive_list_text(observed and 0) equals "observed" and discord_access_snapshot_epoch(journal) equals epoch:
-        set added to append_list(snapshot and [route,bucket,major,epoch,observed,ep_time_now_ms()])
+        set observed_ms to ep_time_now_ms()
+        set added to append_list(snapshot and [route,bucket,major,epoch,observed,observed_ms])
+        set saved to discord_access_metadata_save(journal and route and bucket and major and epoch and observed and observed_ms)
     return observed
 
 # Durable permission-read evidence in the existing private Discord journal avoids
@@ -406,3 +412,31 @@ define discord_access_observe_journal with library as Str and token as Str and j
         set diagnostic to concat("transfer-unresolved:" and concat(archive_list_text(result and 0) and concat(":curl=" and concat(archive_list_text(result and 2) and concat(":http=" and archive_list_text(result and 1))))))
         return [diagnostic,receipt]
     return discord_access_observed(journal and bucket and major and result and body and headers and receipt)
+
+# Share only the same bounded metadata already eligible for continuation reuse.
+# Membership, source messages and authorization decisions are never cached.
+# The Gateway generation and audience epoch must still match at every read.
+define discord_access_metadata_eligible with bucket as Str and epoch as Str returning Int:
+    return (bucket equals "GET:channel" or else bucket equals "GET:guild" or else bucket equals "GET:roles") and also string_contains(epoch and ":") and also not (string_contains(epoch and ":uncertain:"))
+
+define discord_access_metadata_schema with journal as Int returning Int:
+    return sql_execute(journal and "CREATE TABLE IF NOT EXISTS discord_access_metadata_cache(route TEXT NOT NULL,bucket TEXT NOT NULL,major TEXT NOT NULL,epoch TEXT NOT NULL,body TEXT NOT NULL,digest TEXT NOT NULL,receipt TEXT NOT NULL,observed_ms INTEGER NOT NULL,PRIMARY KEY(route,bucket,major));")
+
+define discord_access_metadata_read with journal as Int and route as Str and bucket as Str and major as Str and epoch as Str returning List:
+    set missing to create_list()
+    if not (discord_access_metadata_eligible(bucket and epoch)) or else discord_access_metadata_schema(journal) is not equal to 0:
+        return missing
+    set now to ep_time_now_ms()
+    set row to history_collect_one(checkpoint_prepare(journal and "SELECT body,digest,receipt,observed_ms FROM discord_access_metadata_cache WHERE route=?1 AND bucket=?2 AND major=?3 AND epoch=?4 AND observed_ms<=CAST(?5 AS INTEGER) AND observed_ms>CAST(?5 AS INTEGER)-120000;" and [route,bucket,major,epoch,int_to_string(now)]))
+    if not (archive_list_text(row and 0) equals "found") or else not (discord_access_snapshot_epoch(journal) equals epoch):
+        return missing
+    set observed to ["observed",archive_list_text(row and 1),archive_list_text(row and 2),archive_list_text(row and 3)]
+    return [route,bucket,major,epoch,observed,http_decimal(archive_list_text(row and 4))]
+
+define discord_access_metadata_save with journal as Int and route as Str and bucket as Str and major as Str and epoch as Str and observed as List and observed_ms as Int returning Int:
+    if not (discord_access_metadata_eligible(bucket and epoch)) or else not (archive_list_text(observed and 0) equals "observed"):
+        return 0
+    if discord_access_metadata_schema(journal) is not equal to 0:
+        return 1
+    set expired to archive_finish(checkpoint_prepare(journal and "DELETE FROM discord_access_metadata_cache WHERE epoch<>?1 OR observed_ms<=CAST(?2 AS INTEGER)-120000;" and [epoch,int_to_string(observed_ms)]) and 101)
+    return archive_finish(checkpoint_prepare(journal and "INSERT INTO discord_access_metadata_cache VALUES(?1,?2,?3,?4,?5,?6,?7,CAST(?8 AS INTEGER)) ON CONFLICT(route,bucket,major) DO UPDATE SET epoch=excluded.epoch,body=excluded.body,digest=excluded.digest,receipt=excluded.receipt,observed_ms=excluded.observed_ms;" and [route,bucket,major,epoch,archive_list_text(observed and 1),archive_list_text(observed and 2),archive_list_text(observed and 3),int_to_string(observed_ms)]) and 101)

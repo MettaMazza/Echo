@@ -4,7 +4,7 @@ import argparse,json,os,shutil
 p=argparse.ArgumentParser();p.add_argument('destination',type=Path);p.add_argument('--runtime',type=Path,required=True);args=p.parse_args()
 source=Path(__file__).resolve().parent;dest=args.destination.resolve()
 dest.mkdir(mode=0o700,parents=True,exist_ok=True)
-for name in ['echo-admin.py','tool_installation.py','research_installation.py','gmail_installation.py','qualify-tool-registration.py','qol_notice.py','self_monitor_installation.py']:
+for name in ['echo-admin.py','tool_installation.py','research_installation.py','gmail_installation.py','qualify-tool-registration.py','qol_notice.py','self_monitor_installation.py','inference_service_policy.py']:
  shutil.copyfile(source/name,dest/name)
 shutil.copyfile(source/'install-unattended-admin.py',dest/'bootstrap.py')
 text=(source/'install-prepared-release-root.py').read_text()

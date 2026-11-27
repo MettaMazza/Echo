@@ -1,0 +1,28 @@
+import "access"
+
+# Only the host-bound original-response PATCH uses this path. Retrying that
+# same resource is idempotent. Never store its token-bearing webhook route.
+# Record intent before network and full response before reporting completion.
+define discord_status_update_journal with library as Str and token as Str and journal as Int and interaction as Str and route as Str and body as Str returning List:
+    if discord_delivery_schema(journal) is not equal to 0:
+        return history_status("rate-store-unavailable")
+    set bucket to "PATCH:interaction-original"
+    set deadline to discord_rate_deadline(journal and bucket and interaction)
+    if deadline < 0:
+        return history_status("rate-store-unavailable")
+    if deadline > ep_time_now_ms():
+        return ["rate-limited",int_to_string(deadline)]
+    if sql_execute(journal and "CREATE TABLE IF NOT EXISTS discord_status_intents(identity TEXT PRIMARY KEY,interaction TEXT NOT NULL REFERENCES discord_interaction_jobs(identity),body_sha256 TEXT NOT NULL,started_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS discord_status_responses(identity TEXT PRIMARY KEY REFERENCES discord_status_intents(identity),transport TEXT NOT NULL,status TEXT NOT NULL,code TEXT NOT NULL,timing TEXT NOT NULL,body TEXT NOT NULL,headers TEXT NOT NULL,finished_ms INTEGER NOT NULL); CREATE TRIGGER IF NOT EXISTS discord_status_intents_no_update BEFORE UPDATE ON discord_status_intents BEGIN SELECT RAISE(ABORT,'Status intent is immutable'); END; CREATE TRIGGER IF NOT EXISTS discord_status_responses_no_update BEFORE UPDATE ON discord_status_responses BEGIN SELECT RAISE(ABORT,'Status receipt is immutable'); END;") is not equal to 0:
+        return history_status("receipt-store-unavailable")
+    set identity to ptr_to_str(ep_uuid_v4())
+    if archive_finish(checkpoint_prepare(journal and "INSERT INTO discord_status_intents VALUES(?1,?2,?3,CAST(?4 AS INTEGER));" and [identity,interaction,ep_sha256(body),int_to_string(ep_time_now_ms())]) and 101) is not equal to 0:
+        return history_status("receipt-store-unavailable")
+    set result to discord_rest_transfer_memory(library and token and "PATCH" and route and body and 20000 and 60000)
+    set response_body to archive_list_text(result and 4)
+    set headers to archive_list_text(result and 5)
+    set values to [identity,archive_list_text(result and 0),archive_list_text(result and 1),archive_list_text(result and 2),archive_list_text(result and 3),response_body,headers,int_to_string(ep_time_now_ms())]
+    if archive_finish(checkpoint_prepare(journal and "INSERT INTO discord_status_responses VALUES(?1,?2,?3,?4,?5,?6,?7,CAST(?8 AS INTEGER));" and values) and 101) is not equal to 0:
+        return history_status("receipt-store-unavailable")
+    if not (archive_list_text(result and 0) equals "complete"):
+        return history_status("status-transfer-unresolved")
+    return discord_access_observed(journal and bucket and interaction and result and response_body and headers and concat("journal:discord_status_responses:" and identity))

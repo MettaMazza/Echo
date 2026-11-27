@@ -214,27 +214,33 @@ define discord_delivery_send_policy with library_path as Str and token as Str an
         return "rate-state-unavailable"
     if deadline > ep_time_now_ms():
         return "rate-limited"
-    set system to ep_dlopen("/usr/lib/libSystem.B.dylib")
-    set directory to workspace_root_open(system and directory_path)
-    if directory < 0:
-        set closed to ep_dlclose(system)
-        return "private-output-unavailable"
     set attempt to ptr_to_str(ep_uuid_v4())
-    set receipt_name to discord_receipt_name(system and directory and attempt)
-    set filename to concat(receipt_name and ".json")
-    set headerfile to concat(receipt_name and ".headers")
+    set filename to concat("journal:discord_delivery_responses:" and attempt)
     set output to -1
-    if string_length(receipt_name) > 0:
-        set output to workspace_file_open(system and directory and filename and 1)
-    set headers to workspace_file_open(system and directory and headerfile and 1)
-    set closed to net_close(directory)
-    set closed to ep_dlclose(system)
-    if output < 0 or else headers < 0:
-        if output >= 0:
-            set closed to net_close(output)
-        if headers >= 0:
-            set closed to net_close(headers)
-        return "private-output-unavailable"
+    set headers to -1
+    if pointer equals 0:
+        if sql_execute(database and "CREATE TABLE IF NOT EXISTS discord_delivery_responses(attempt TEXT PRIMARY KEY,identity TEXT NOT NULL REFERENCES discord_outbox(identity),transport TEXT NOT NULL,status TEXT NOT NULL,code TEXT NOT NULL,timing TEXT NOT NULL,body TEXT NOT NULL,headers TEXT NOT NULL,observed_ms INTEGER NOT NULL); CREATE TRIGGER IF NOT EXISTS discord_delivery_responses_no_update BEFORE UPDATE ON discord_delivery_responses BEGIN SELECT RAISE(ABORT,'Delivery response is immutable'); END;") is not equal to 0:
+            return "receipt-store-unavailable"
+    else:
+        set system to ep_dlopen("/usr/lib/libSystem.B.dylib")
+        set directory to workspace_root_open(system and directory_path)
+        if directory < 0:
+            set closed to ep_dlclose(system)
+            return "private-output-unavailable"
+        set receipt_name to discord_receipt_name(system and directory and attempt)
+        set filename to concat(receipt_name and ".json")
+        set headerfile to concat(receipt_name and ".headers")
+        if string_length(receipt_name) > 0:
+            set output to workspace_file_open(system and directory and filename and 1)
+        set headers to workspace_file_open(system and directory and headerfile and 1)
+        set closed to net_close(directory)
+        set closed to ep_dlclose(system)
+        if output < 0 or else headers < 0:
+            if output >= 0:
+                set closed to net_close(output)
+            if headers >= 0:
+                set closed to net_close(headers)
+            return "private-output-unavailable"
     set claim to discord_outbox_claim(database and identity and attempt)
     if not (archive_list_text(claim and 0) equals "claimed"):
         set closed to net_close(output)
@@ -261,21 +267,29 @@ define discord_delivery_send_policy with library_path as Str and token as Str an
             return discord_outbox_finish(database and identity and attempt and "rejected" and "" and "Quiet policy receipt failed; no HTTP request made")
     set result to create_list()
     if pointer equals 0:
-        set result to discord_rest_transfer(library_path and token and "POST" and concat("/channels/" and concat(room and "/messages")) and request and output and headers)
+        set result to discord_rest_transfer_memory(library_path and token and "POST" and concat("/channels/" and concat(room and "/messages")) and request and 20000 and 60000)
     else:
         set result to discord_rest_transfer_bytes(library_path and token and "POST" and concat("/channels/" and concat(room and "/messages")) and pointer and size and media and output and headers and 20000 and 60000)
+    if pointer equals 0:
+        set values to [attempt,identity,archive_list_text(result and 0),archive_list_text(result and 1),archive_list_text(result and 2),archive_list_text(result and 3),archive_list_text(result and 4),archive_list_text(result and 5),int_to_string(ep_time_now_ms())]
+        if archive_finish(checkpoint_prepare(database and "INSERT INTO discord_delivery_responses VALUES(?1,?2,?3,?4,?5,?6,?7,?8,CAST(?9 AS INTEGER));" and values) and 101) is not equal to 0:
+            return discord_outbox_finish(database and identity and attempt and "uncertain" and "" and "Delivery response could not be retained; no implicit retry")
     set detail to concat("private-response:" and filename)
     if archive_list_text(result and 0) equals "secret-check-failed":
         return discord_outbox_finish(database and identity and attempt and "rejected" and "" and "Secret-redaction check failed; no HTTP request made")
     if not (archive_list_text(result and 0) equals "complete"):
         return discord_outbox_finish(database and identity and attempt and "uncertain" and "" and concat(detail and "; transfer outcome unknown"))
-    set response_file to read_file(concat(directory_path and concat("/" and filename)))
-    set header_file to read_file(concat(directory_path and concat("/" and headerfile)))
-    if response_file equals 0 or else header_file equals 0:
-        return discord_outbox_finish(database and identity and attempt and "uncertain" and "" and concat(detail and "; retained response unreadable"))
-    set body to ptr_to_str(response_file)
+    set body to archive_list_text(result and 4)
+    set header_text to archive_list_text(result and 5)
+    if pointer is not equal to 0:
+        set response_file to read_file(concat(directory_path and concat("/" and filename)))
+        set header_file to read_file(concat(directory_path and concat("/" and headerfile)))
+        if response_file equals 0 or else header_file equals 0:
+            return discord_outbox_finish(database and identity and attempt and "uncertain" and "" and concat(detail and "; retained response unreadable"))
+        set body to ptr_to_str(response_file)
+        set header_text to ptr_to_str(header_file)
     set status to archive_list_text(result and 1)
-    set rate to discord_rate_observe(database and "POST:messages" and room and status and ptr_to_str(header_file) and body and ep_time_now_ms())
+    set rate to discord_rate_observe(database and "POST:messages" and room and status and header_text and body and ep_time_now_ms())
     if not (rate equals "recorded"):
         set recorded to discord_outbox_finish(database and identity and attempt and "uncertain" and "" and concat(detail and concat("; " and rate)))
         return "rate-response-unresolved"

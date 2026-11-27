@@ -6,7 +6,7 @@ root=Path('/Library/Application Support/EchoRSI/administration')
 root.mkdir(mode=0o755,exist_ok=True)
 assert not root.is_symlink()
 os.chown(root,0,0);root.chmod(0o755)
-for name in ['install-root.py','tool_installation.py','research_installation.py','gmail_installation.py','qualify-tool-registration.py','qol_notice.py','self_monitor_installation.py','policy.json']:
+for name in ['install-root.py','tool_installation.py','research_installation.py','gmail_installation.py','qualify-tool-registration.py','qol_notice.py','self_monitor_installation.py','inference_service_policy.py','policy.json']:
  dst=root/name
  assert not dst.is_symlink()
  data=(stage/name).read_bytes()
