@@ -1,6 +1,6 @@
 # Current deployed build — 2 December 2026
 
-The installed release is **`echo-rsi-autoheal-v3o-20261202`** (paired with the live self-monitor worker `echo-self-monitor-fix-20261130`). This publication reconciles the public repository's `app/` source tree and `tools/monitor/` helpers byte-for-byte with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
+The installed release is **`echo-rsi-autoheal-v3p-20261202`** (paired with the live self-monitor worker `echo-self-monitor-fix-20261130`). This publication reconciles the public repository's `app/` source tree and `tools/monitor/` helpers byte-for-byte with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
 
 ## What is deployed
 
@@ -21,6 +21,7 @@ See [minimum model & memory requirements](MODEL-QUALIFICATION.md), [features](re
 
 ## Recorded deployment verification (2 December 2026)
 
+- **Public `host_read_text` error tagging & `execute_guardian` rebuild (`v3p`):** Tags non-read error results (`open-failed`, etc.) from `host_read_text` on `host_public_source_path` with `"audience":"public-application-source"`, updates `app/security/group_history.ep` to honor that audience tag and the exact zero-content pre-`v3p` `open-failed` envelope, and rebuilds `execute_guardian` from `v3p` source so `host_execute` and `workspace_build` recognize `rsi_cycle` `public-system` events. Live parity (`test_v3p_unit`) and all 5 frozen acceptance tests passed (`exit 0`).
 - **Public-system `rsi_cycle` allowlist & Step 1 RSI (`v3o`):** Preserves Echo's `activated-and-verified` Step 1 `app/context/qol_config.ep` fix and adds `rsi_cycle` to `public_system` in `app/security/tool_policy.ep` and the `public-system` result allowlist in `app/security/group_history.ep` (so enrolled admins can open/status/close bounded cycles in public-system channels without quarantining shared history, while non-admins remain denied). All 11 runtime binaries, `test_v3o_unit`, and all 5 frozen acceptance tests passed (`exit 0`).
 - **Cyclical RSI & frozen acceptance (`v3n`):** All 11 runtime executables compiled cleanly on `epc`; `test_v3n_unit` (exclusion rails, prefix-overlap rejection, envelope enforcement, `completed -> ready` continuation, `halt` & `retry_once` policies, `archive_verify == 0`) and all five frozen acceptance tests (`test_rsi_request`, `test_rsi_admission`, `test_run_state`, `test_tool_ledger`, `test_delivery`) passed (`exit 0`).
 - **Live activation:** Deployed via `local.echo.admin deploy-owner` (`fixed_acceptance_passed: true`, `integrity_passed: true`, `/health == {"status":"ready"}`, all 8 persistent services running: `web`, `agent`, `activity`, `queue_controls`, `gateway`, `actions`, `interaction_ack`, `rsi-controller`).
