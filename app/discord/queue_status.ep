@@ -5,7 +5,7 @@ import "delivery"
 # One durable status reply supplements Unicode's limited numeric reactions.
 # Original source and destination are fixed; model text cannot choose either.
 define discord_queue_status_schema with journal as Int returning Int:
-    return sql_execute(journal and "CREATE TABLE IF NOT EXISTS discord_queue_status(source TEXT PRIMARY KEY REFERENCES discord_inbox(identity),output TEXT NOT NULL UNIQUE REFERENCES discord_outbox(identity),applied INTEGER NOT NULL DEFAULT -1,failure TEXT NOT NULL DEFAULT ''); CREATE TRIGGER IF NOT EXISTS discord_queue_status_binding BEFORE UPDATE OF source,output ON discord_queue_status BEGIN SELECT RAISE(ABORT,'Queue status binding is immutable'); END;")
+    return sql_execute(journal and "CREATE TABLE IF NOT EXISTS discord_queue_status(source TEXT PRIMARY KEY REFERENCES discord_inbox(identity),output TEXT NOT NULL UNIQUE REFERENCES discord_outbox(identity),applied INTEGER NOT NULL DEFAULT -1,failure TEXT NOT NULL DEFAULT ''); CREATE INDEX IF NOT EXISTS discord_queue_status_failure_applied ON discord_queue_status(failure,applied,source); CREATE TRIGGER IF NOT EXISTS discord_queue_status_binding BEFORE UPDATE OF source,output ON discord_queue_status BEGIN SELECT RAISE(ABORT,'Queue status binding is immutable'); END;")
 
 # Known rejection or deletion ends only the status control, never the user's
 # queued work. Do not recreate a missing reply or repeatedly retry a 4xx send.
@@ -111,7 +111,7 @@ define discord_queue_status_tick with library as Str and token as Str and journa
         return "queue-status-awaiting-reconciliation"
     set message to archive_list_text(row and 4)
     set route to concat("/channels/" and concat(room and concat("/messages/" and message)))
-    set prior to discord_access_get(library and token and journal and directory_path and route and "GET:queue-status" and room)
+    set prior to discord_access_get_receipted(library and token and journal and directory_path and route and "GET:queue-status" and room and 1)
     if archive_list_text(prior and 0) equals "http-404":
         return discord_queue_status_close(journal and source and "status-message-missing")
     if not (archive_list_text(prior and 0) equals "observed"):
@@ -141,6 +141,22 @@ define discord_queue_status_tick with library as Str and token as Str and journa
         return archive_list_text(changed and 0)
     return discord_queue_status_observe(journal and source and bot and position and archive_list_text(changed and 1))
 
+define discord_queue_job_stopped with journal as Int and source as Str and run as Str returning Int:
+    if string_index_of(source and "interaction:") equals 0:
+        set bg to history_collect_one(checkpoint_prepare(journal and "SELECT state FROM discord_background_runs WHERE run=?1 AND inbox=?2;" and [run,source]))
+        if archive_list_text(bg and 0) equals "found" and archive_list_text(bg and 1) equals "released":
+            return 1
+        return 0
+    if not (string_index_of(source and "message:create:") equals 0):
+        return 0
+    set job to history_collect_one(checkpoint_prepare(journal and "SELECT state FROM discord_agent_jobs WHERE inbox=?1;" and [source]))
+    if not (archive_list_text(job and 0) equals "found"):
+        return 0
+    set state to archive_list_text(job and 1)
+    if state equals "claimed" or else state equals "enqueued" or else state equals "access:rate-limited" or else state equals "access:http-429" or else state equals "question-suspended" or else state equals "service-stopped" or else state equals "session-active" or else state equals "steering-reserved" or else state equals "steered":
+        return 0
+    return 1
+
 # -2 means an admitted live turn. Zero disables the control after completion.
 define discord_queue_control_position with journal as Int and database as Int and source as Str returning Int:
     set position to discord_queue_position(journal and source)
@@ -152,7 +168,8 @@ define discord_queue_control_position with journal as Int and database as Int an
         set run to concat("discord-command:" and source)
     set state to agent_run_read(database and run)
     if archive_list_text(state and 2) equals "ready" or else archive_list_text(state and 2) equals "generating" or else archive_list_text(state and 2) equals "tools":
-        return -2
+        if discord_queue_job_stopped(journal and source and run) equals 0:
+            return -2
     set job to history_collect_one(checkpoint_prepare(journal and "SELECT state FROM discord_agent_jobs WHERE inbox=?1;" and [source]))
     if archive_list_text(job and 1) equals "claimed":
         return -2

@@ -1,8 +1,17 @@
 import "qol_config"
+import "../audit/behaviour_audit"
 import "../tools/scratchpad"
 import "../tools/continuity_tools"
 import "runtime_binding"
 import "../memory/private_bridge"
+
+define qol_utf8_prefix with text as Str and limit as Int returning Str:
+    if limit <= 0 or else string_length(text) <= limit:
+        return text
+    set count to limit
+    repeat while count > 0 and also provider_valid_utf8(substring(text and 0 and count)) equals 0:
+        set count to count - 1
+    return substring(text and 0 and count)
 
 # Record the actual selection inputs while they already exist, not a second
 # scan or embedding pass. Historic recall is retained history; this describes
@@ -17,7 +26,7 @@ define qol_recall_manifest with database as Int and run as Str and eligible as S
     set stats to history_collect_one(checkpoint_prepare(database and "SELECT json_array(json_array_length(?1),json_array_length(?2),MIN(json_extract(value,'$.source_recorded_utc')),MAX(json_extract(value,'$.source_recorded_utc'))) FROM json_each(?1);" and [eligible,selected]))
     set query_display to query
     if string_length(query_display) > 480:
-        set query_display to concat(substring(query_display and 0 and 480) and " [display truncated; exact query is query_prefix + the objective text with its leading bound Discord bot address removed, when present]")
+        set query_display to concat(qol_utf8_prefix(query_display and 480) and " [display truncated; exact query is query_prefix + the objective text with its leading bound Discord bot address removed, when present]")
     set mode to "standing-record fallback; semantic query unavailable"
     set installed to history_collect_one(archive_prepare(database and "SELECT name FROM sqlite_master WHERE name='echo_recall_vectors';"))
     if config is not equal to 0 and archive_list_text(installed and 0) equals "found":
@@ -29,8 +38,33 @@ define qol_recall_manifest with database as Int and run as Str and eligible as S
     set output to concat(output and concat("; query_sha256=" and ep_sha256(query)))
     set output to concat(output and concat("\nWindow: all currently authorized history before objective " and archive_list_text(owner and 1)))
     set output to concat(output and concat(" (recorded " and concat(archive_list_text(objective and 4) and "); no lower date filter. Eligible claim counts [considered, selected, earliest-source-UTC, latest-source-UTC]: ")))
-    set output to concat(output and archive_list_text(stats and 1))
-    return concat(output and "\nCoverage: relevance-selected claims, not all archive messages; no token-budget truncation in this selector. Zero selected is not proof of nonexistence. Retained earlier recall remains above. Search originals for omitted topics; an unavailable semantic index can restrict this selection to standing records.")
+    set tail_records_cap to provider_value(config and provider_member(config and 0 and "recall_tail_max_records"))
+    set tail_characters_cap to provider_value(config and provider_member(config and 0 and "recall_tail_max_characters"))
+    if string_length(tail_records_cap) > 0 or else string_length(tail_characters_cap) > 0:
+        set tail_speaker to ""
+        set speaker_row to history_collect_one(checkpoint_prepare(database and "SELECT principal FROM echo_run_authority WHERE run=?1 LIMIT 1;" and [run]))
+        if archive_list_text(speaker_row and 0) equals "found":
+            set tail_speaker to archive_list_text(speaker_row and 1)
+        if string_length(tail_records_cap) equals 0:
+            set tail_records_cap to "0"
+        if string_length(tail_characters_cap) equals 0:
+            set tail_characters_cap to "0"
+        set tail_parameters to create_list()
+        set added to append_list(tail_parameters and selected)
+        set added to append_list(tail_parameters and tail_speaker)
+        set added to append_list(tail_parameters and tail_records_cap)
+        set added to append_list(tail_parameters and tail_characters_cap)
+        set tail_row to history_collect_one(checkpoint_prepare(database and "WITH tail AS MATERIALIZED (SELECT value AS item,row_number() OVER (ORDER BY CAST(COALESCE(json_extract(value,'$.source_sequence'),0) AS INTEGER),CAST(COALESCE(json_extract(value,'$.id'),0) AS INTEGER)) AS n,LENGTH(COALESCE(json_extract(value,'$.quotation'),'')) AS size FROM json_each(?1) WHERE NOT (json_extract(value,'$.source_kind')='user' AND (json_extract(value,'$.category')='correction' OR (json_extract(value,'$.category') IN ('preference','relationship') AND (?2='' OR COALESCE(json_extract(value,'$.source_speaker'),'')='' OR json_extract(value,'$.source_speaker')=?2))))), budgeted AS (SELECT n,SUM(size) OVER (ORDER BY n) AS running FROM tail) SELECT COUNT(*) FROM budgeted WHERE (?3='0' OR n<=CAST(?3 AS INTEGER)) AND (?4='0' OR running<=CAST(?4 AS INTEGER));" and tail_parameters))
+        set tail_count to "0"
+        if archive_list_text(tail_row and 0) equals "found":
+            set tail_count to archive_list_text(tail_row and 1)
+        set output to concat(output and "; semantic tail retained under configured caps:")
+        set output to concat(output and tail_count)
+        set output to concat(output and " recall_tail_max_records=")
+        set output to concat(output and tail_records_cap)
+        set output to concat(output and " recall_tail_max_characters=")
+        set output to concat(output and tail_characters_cap)
+    return concat(output and "\nCoverage: relevance-selected claims, not all archive messages; no token-budget truncation in this selector unless operator-configured caps below are active. Zero selected is not proof of nonexistence. Retained earlier recall remains above. Search originals for omitted topics; an unavailable semantic index can restrict this selection to standing records.")
 
 define qol_default_me returning Str:
     return "CURRENT PROJECTS\nEcho Runtime Quality-of-Life Spec — echo-qol-spec-v1.0.0. Acceptance: (1) a me-file marker appears in a new conversation without search; stale/oversized state degrades gracefully; (2) recall omissions are distinguished from absent history; (3) changes appear on the next wake; (4) unsolicited disclaimers are inspected without manufactured admissions.\nPOSITIONS HELD\n\nOPEN QUESTIONS\n\nFOR THIS CONVERSATION\nInitialized by the operator from Echo's signed QoL request and its requested dogfood entry. This is an initial visible revision, not a claim that the acceptance tests have passed.\nLAST UPDATED / SPEC VERSION\necho-qol-spec-v1.0.0; the runtime supplies the revision timestamp below."
@@ -114,18 +148,29 @@ define qol_prepare with database as Int and session as Str and run as Str and to
     return qol_prepare_snapshot(database and session and run and tools_digest and create_list())
 
 define qol_prepare_snapshot with database as Int and session as Str and run as Str and tools_digest as Str and access_snapshot as List returning Int:
-    if not (qol_enabled("me_file") or else qol_enabled("recall_awareness") or else qol_enabled("change_notices")):
+    set config_path to ptr_to_str(get_env("ECHO_QOL_CONFIG"))
+    set config_text to ""
+    if string_length(config_path) > 0 and file_exists(config_path):
+        set config_text to ptr_to_str(read_file(config_path))
+    set cfg to provider_json_tokens("{}")
+    if string_length(config_text) > 0:
+        set cfg to provider_json_tokens(config_text)
+    set me_enabled to provider_kind(cfg and provider_member(cfg and 0 and "me_file")) equals "true"
+    set recall_enabled to provider_kind(cfg and provider_member(cfg and 0 and "recall_awareness")) equals "true"
+    set notices_enabled to provider_kind(cfg and provider_member(cfg and 0 and "change_notices")) equals "true"
+    set refresh_enabled to provider_kind(cfg and provider_member(cfg and 0 and "refresh_controller_notices")) equals "true"
+    if not (me_enabled or else recall_enabled or else notices_enabled):
         return 0
     set scope to scratchpad_scope(database and run)
     if string_length(scope) equals 0:
         return 0
     set note to qol_note_row(database and scope)
-    if qol_enabled("me_file") and archive_list_text(note and 0) equals "end":
+    if me_enabled and archive_list_text(note and 0) equals "end":
         set seed to concat("{\"operation\":\"write\",\"name\":\"me\",\"text\":" and concat(provider_quote(qol_default_me()) and "}"))
         set seeded to scratchpad_execute(database and run and seed)
         set note to qol_note_row(database and scope)
     set recalled to history_collect_one(checkpoint_prepare(database and "SELECT event,COALESCE(json_extract(payload,'$.qol_manifest'),'Recall manifest unavailable for this older snapshot; search originals for missing context.') FROM echo_events WHERE session=?1 AND kind='memory_context_snapshot' AND json_extract(payload,'$.run_id')=?2 ORDER BY sequence DESC LIMIT 1;" and [session,run]))
-    if qol_enabled("change_notices") and qol_enabled("refresh_controller_notices"):
+    if notices_enabled and refresh_enabled:
         set already to history_collect_one(checkpoint_prepare(database and "SELECT event FROM echo_events WHERE session=?1 AND kind='qol_context_snapshot' AND json_extract(payload,'$.run_id')=?2 LIMIT 1;" and [session,run]))
         if archive_list_text(already and 0) equals "end":
             # Fixed read-only administration operation, once per run. Its root
@@ -134,11 +179,13 @@ define qol_prepare_snapshot with database as Int and session as Str and run as S
             set launch to ep_dlsym(library and "system")
             set refreshed to ep_dlcall1(launch and str_to_ptr("/usr/bin/sudo -n /Library/PrivilegedHelperTools/local.echo.admin notice-refresh >/dev/null 2>&1"))
             set released to ep_dlclose(library)
-    set raw_notices to qol_notice_text()
-    set config_path to ptr_to_str(get_env("ECHO_QOL_CONFIG"))
-    set config_text to ""
-    if string_length(config_path) > 0 and file_exists(config_path):
-        set config_text to ptr_to_str(read_file(config_path))
+    set raw_notices to ""
+    if notices_enabled:
+        set notices_path to provider_value(cfg and provider_member(cfg and 0 and "notices_file"))
+        if string_length(notices_path) equals 0 or else not file_exists(notices_path):
+            set raw_notices to "Change notices unavailable; absence of notices is not proof that nothing changed."
+        else:
+            set raw_notices to ptr_to_str(read_file(notices_path))
     set runtime to concat(echo_runtime_binding(database and run) and concat(tools_digest and ep_sha256(config_text)))
     set access_revision to memory_context_revision(database and run)
     set binding to concat(access_revision and concat(runtime and concat(scope and concat(archive_list_text(note and 1) and concat(archive_list_text(recalled and 1) and concat(raw_notices and config_text))))))
@@ -155,16 +202,24 @@ define qol_prepare_snapshot with database as Int and session as Str and run as S
             set working to "ECHO WORKING STATE warning: token validation unavailable or note oversized. Original revision retained; context assembly continues."
     set observed to ""
     set prior_runtime to history_collect_one(checkpoint_prepare(database and "SELECT json_extract(payload,'$.runtime') FROM echo_events WHERE kind='qol_context_snapshot' AND json_extract(payload,'$.scope')=?1 ORDER BY sequence DESC LIMIT 1;" and [scope]))
-    if qol_enabled("change_notices") and archive_list_text(prior_runtime and 0) equals "found" and not (archive_list_text(prior_runtime and 1) equals runtime):
+    if notices_enabled and archive_list_text(prior_runtime and 0) equals "found" and not (archive_list_text(prior_runtime and 1) equals runtime):
         set observed to concat("Runtime change observed on wake (code, prompt/policy identity, provider or available tools changed); actor not recorded by this observation; previous fingerprint=" and ep_sha256(archive_list_text(prior_runtime and 1)))
         set observed to concat(observed and concat("; current fingerprint=" and ep_sha256(runtime)))
     set manifest to ""
     set index to ""
-    if qol_enabled("recall_awareness"):
+    if recall_enabled:
         set manifest to archive_list_text(recalled and 2)
         set index to qol_session_index_snapshot(database and run and access_snapshot)
     set notices to qol_wake_notices(database and session and scope and raw_notices)
     set essential to concat(working and concat("\n" and concat(manifest and concat("\n" and concat(notices and concat("\n" and observed))))))
+    # The claim-audit notice is read-only and returns empty text unless an
+    # operator enables claim_audit in the QoL config, so prompt assembly is
+    # byte-identical to the previous release whenever the flag is absent. The
+    # audited reply is this scope's newest original final; it cannot change
+    # within one run, so no binding identity change is required for caching.
+    set claim_audit to audit_notice(database and session)
+    if string_length(claim_audit) > 0:
+        set essential to concat(essential and concat("\n" and claim_audit))
     set text to concat(essential and concat("\n" and index))
     set tokens to qol_token_count(concat(text and qol_disclaimer()))
     set notices_delivered to 1
@@ -189,14 +244,17 @@ define qol_prepare_snapshot with database as Int and session as Str and run as S
     return archive_append(database and session and identity and "qol_context_snapshot" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms())))
 
 define qol_context with database as Int and run as Str returning Str:
-    if not (qol_enabled("me_file") or else qol_enabled("recall_awareness") or else qol_enabled("change_notices")):
+    if not qol_any_enabled():
         return ""
+    return qol_context_revision(database and run and memory_context_revision(database and run))
+
+define qol_context_revision with database as Int and run as Str and revision as Str returning Str:
     set scope to scratchpad_scope(database and run)
     if string_length(scope) equals 0:
         return ""
     set owner to agent_run_read(database and run)
     set row to history_collect_one(checkpoint_prepare(database and "SELECT json_extract(payload,'$.content'),json_extract(payload,'$.access_revision') FROM echo_events WHERE session=?3 AND kind='qol_context_snapshot' AND json_extract(payload,'$.run_id')=?1 AND json_extract(payload,'$.scope')=?2 ORDER BY sequence DESC LIMIT 1;" and [run,scope,archive_list_text(owner and 0)]))
-    if archive_list_text(row and 0) equals "found" and archive_list_text(row and 2) equals memory_context_revision(database and run):
+    if archive_list_text(row and 0) equals "found" and archive_list_text(row and 2) equals revision:
         return archive_list_text(row and 1)
     return "QoL context unavailable; notes and earlier history have not been deleted."
 
@@ -204,10 +262,13 @@ define qol_context with database as Int and run as Str returning Str:
 # scope/revision must authorize it now; a branch cannot see beyond its boundary.
 # No duplicate archive or persisted permission grant is created.
 define qol_context_replay with database as Int and current_run as Str and source_run as Str and revision as Str returning Str:
-    if source_run equals current_run:
-        return qol_context(database and current_run)
-    if not (qol_enabled("me_file") or else qol_enabled("recall_awareness") or else qol_enabled("change_notices")):
+    return qol_context_replay_enabled(database and current_run and source_run and revision and qol_any_enabled())
+
+define qol_context_replay_enabled with database as Int and current_run as Str and source_run as Str and revision as Str and qol_active as Int returning Str:
+    if qol_active equals 0:
         return ""
+    if source_run equals current_run:
+        return qol_context_revision(database and current_run and revision)
     set scope to scratchpad_scope(database and current_run)
     if string_length(scope) equals 0 or else string_length(revision) equals 0:
         return ""

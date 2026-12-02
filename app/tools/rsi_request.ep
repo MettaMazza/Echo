@@ -1,9 +1,13 @@
 import "../security/tool_policy"
 import "../workspace/files"
+import "../workspace/sessions"
+import "../workspace/read_text"
 import "../rights/proposals"
+import "../lifecycle/rsi_preflight"
+import "rsi_cycle"
 
-# Model data contains source changes and their measured objective, never test
-# commands, service commands, approval receipts or replacement gate settings.
+# Strict validation for resolved candidate requests (must contain inline source).
+# Used by rsi_source_stage, frozen test_rsi_request, and inline admission checks.
 define rsi_request_valid with arguments as Str returning Int:
     set tokens to provider_json_tokens(arguments)
     if tokens equals 0 or else provider_unique_objects(tokens) equals 0 or else not (provider_kind(tokens and 0) equals "{"):
@@ -49,6 +53,152 @@ define rsi_request_valid with arguments as Str returning Int:
             return 0
     return 1
 
+# Validation for model tool_call arguments to self_improve. Each change entry
+# supplies either inline (path, before_sha256, source) OR a cryptographically
+# pinned workspace file reference (path, before_sha256, workspace_path, after_sha256).
+define rsi_request_valid_call with arguments as Str returning Int:
+    set tokens to provider_json_tokens(arguments)
+    if tokens equals 0 or else provider_unique_objects(tokens) equals 0 or else not (provider_kind(tokens and 0) equals "{"):
+        return 0
+    set index to 1
+    repeat while not (provider_kind(tokens and index) equals "}"):
+        set key to provider_value(tokens and index)
+        if not (key equals "objective" or else key equals "changes"):
+            return 0
+        set index to provider_after(tokens and index + 2)
+        if provider_kind(tokens and index) equals ",":
+            set index to index + 1
+    set objective to provider_member(tokens and 0 and "objective")
+    if not (provider_kind(tokens and objective) equals "string") or else string_length(provider_value(tokens and objective)) equals 0:
+        return 0
+    set changes to provider_items(tokens and provider_member(tokens and 0 and "changes"))
+    if changes equals 0 or else length_list(changes) equals 0:
+        return 0
+    set paths to create_list()
+    for each change in changes:
+        if not (provider_kind(tokens and change) equals "{"):
+            return 0
+        set index to change + 1
+        set fields to 0
+        set has_source to 0
+        set has_ws to 0
+        set has_after to 0
+        repeat while not (provider_kind(tokens and index) equals "}"):
+            set key to provider_value(tokens and index)
+            if not (key equals "path" or else key equals "before_sha256" or else key equals "source" or else key equals "workspace_path" or else key equals "after_sha256") or else not (provider_kind(tokens and index + 2) equals "string"):
+                return 0
+            if key equals "source":
+                set has_source to 1
+            else if key equals "workspace_path":
+                set has_ws to 1
+            else if key equals "after_sha256":
+                set has_after to 1
+            set fields to fields + 1
+            set index to provider_after(tokens and index + 2)
+            if provider_kind(tokens and index) equals ",":
+                set index to index + 1
+        set path to provider_value(tokens and provider_member(tokens and change and "path"))
+        if string_length(path) < 8 or else not (ptr_to_str(substring(path and 0 and 4)) equals "app/") or else not (ptr_to_str(substring(path and string_length(path) - 3 and 3)) equals ".ep") or else workspace_path_parts(path) equals 0:
+            return 0
+        for each previous in paths:
+            if ptr_to_str(previous) equals path:
+                return 0
+        set added to append_list(paths and path)
+        if protected_digest_valid(provider_value(tokens and provider_member(tokens and change and "before_sha256"))) equals 0:
+            return 0
+        if has_source equals 1:
+            if fields is not equal to 3 or else has_ws is not equal to 0 or else has_after is not equal to 0:
+                return 0
+            if string_length(provider_value(tokens and provider_member(tokens and change and "source"))) equals 0:
+                return 0
+        else:
+            if fields is not equal to 4 or else has_ws is not equal to 1 or else has_after is not equal to 1:
+                return 0
+            set ws_path to provider_value(tokens and provider_member(tokens and change and "workspace_path"))
+            set after_sha to provider_value(tokens and provider_member(tokens and change and "after_sha256"))
+            if workspace_path_parts(ws_path) equals 0 or else protected_digest_valid(after_sha) equals 0:
+                return 0
+    return 1
+
+# Resolve any workspace_path + after_sha256 entries against the authenticated
+# session workspace before preflight and archival. Pure inline calls return
+# verbatim unchanged so existing inline requests keep exact byte identity.
+define rsi_request_resolve with database as Int and run as Str and call_id as Str and session as Str and arguments as Str returning List:
+    if rsi_request_valid(arguments) equals 1:
+        return ["resolved",arguments]
+    if rsi_request_valid_call(arguments) equals 0:
+        return history_status("invalid-request")
+    set root_path to ptr_to_str(get_env("ECHO_WORKSPACE_ROOT"))
+    if string_length(root_path) equals 0:
+        set root_path to ptr_to_str(get_env("ECHO_DISCORD_WORKSPACE_ROOT"))
+    if string_length(root_path) equals 0:
+        return ["workspace-error","{\"reason\":\"workspace-not-configured\",\"direction\":\"ECHO_WORKSPACE_ROOT is not configured; submit inline source or contact the operator.\"}"]
+    set device to ""
+    set auth_row to history_collect_one(checkpoint_prepare(database and "SELECT device FROM echo_tool_authority WHERE run=?1 AND call_id=?2;" and [run,call_id]))
+    if archive_list_text(auth_row and 0) equals "found":
+        set device to archive_list_text(auth_row and 1)
+    else:
+        set owner_row to history_collect_one(checkpoint_prepare(database and "SELECT device FROM echo_session_owners WHERE session=?1 LIMIT 1;" and [session]))
+        if archive_list_text(owner_row and 0) equals "found":
+            set device to archive_list_text(owner_row and 1)
+    if string_length(device) equals 0:
+        return ["workspace-error","{\"reason\":\"workspace-device-unavailable\",\"direction\":\"Could not resolve session workspace owner device.\"}"]
+    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
+    if library equals 0:
+        return ["workspace-error","{\"reason\":\"host-unavailable\"}"]
+    set ws_fd to workspace_session_open(database and library and device and session and root_path)
+    if ws_fd < 0:
+        set closed to ep_dlclose(library)
+        return ["workspace-error","{\"reason\":\"workspace-unavailable\",\"direction\":\"Could not open your session workspace. Verify the file exists in your workspace via workspace_list / workspace_read_text.\"}"]
+    set tokens to provider_json_tokens(arguments)
+    set objective to provider_value(tokens and provider_member(tokens and 0 and "objective"))
+    set changes to provider_items(tokens and provider_member(tokens and 0 and "changes"))
+    set builder to create_builder()
+    set added to builder_append(builder and concat("{\"objective\":" and concat(provider_quote(objective) and ",\"changes\":[")))
+    set idx to 0
+    set err_detail to ""
+    for each change in changes:
+        set path to provider_value(tokens and provider_member(tokens and change and "path"))
+        set before to provider_value(tokens and provider_member(tokens and change and "before_sha256"))
+        set src_field to provider_member(tokens and change and "source")
+        set source to ""
+        if src_field >= 0:
+            set source to provider_value(tokens and src_field)
+        else:
+            set ws_path to provider_value(tokens and provider_member(tokens and change and "workspace_path"))
+            set expected_after to provider_value(tokens and provider_member(tokens and change and "after_sha256"))
+            set read to workspace_read_text(library and ws_fd and ws_path and 65536 and 0 and -1)
+            if not (archive_list_text(read and 0) equals "read"):
+                set err_detail to concat("{\"path\":" and provider_quote(path))
+                set err_detail to concat(err_detail and concat(",\"workspace_path\":" and provider_quote(ws_path)))
+                set err_detail to concat(err_detail and concat(",\"read_status\":" and provider_quote(archive_list_text(read and 0))))
+                set err_detail to concat(err_detail and ",\"direction\":\"Could not read workspace_path from your session workspace. Verify the relative path with workspace_list / workspace_read_text and resubmit self_improve.\"}")
+                break
+            set source to archive_list_text(read and 1)
+            set actual_sha to archive_list_text(read and 3)
+            if string_length(source) equals 0 or else not (actual_sha equals expected_after) or else not (ep_sha256(source) equals expected_after):
+                set err_detail to concat("{\"path\":" and provider_quote(path))
+                set err_detail to concat(err_detail and concat(",\"workspace_path\":" and provider_quote(ws_path)))
+                set err_detail to concat(err_detail and concat(",\"expected_after_sha256\":" and provider_quote(expected_after)))
+                set err_detail to concat(err_detail and concat(",\"actual_workspace_sha256\":" and provider_quote(actual_sha)))
+                set err_detail to concat(err_detail and ",\"direction\":\"after_sha256 does not match the current workspace file bytes. Read the file or check workspace_edit_text output for the exact current sha256, then resubmit self_improve with after_sha256 set to actual_workspace_sha256.\"}")
+                break
+        if idx > 0:
+            set added to builder_append(builder and ",")
+        set added to builder_append(builder and concat("{\"path\":" and provider_quote(path)))
+        set added to builder_append(builder and concat(",\"before_sha256\":" and provider_quote(before)))
+        set added to builder_append(builder and concat(",\"source\":" and concat(provider_quote(source) and "}")))
+        set idx to idx + 1
+    set closed to net_close(ws_fd)
+    set closed to ep_dlclose(library)
+    if string_length(err_detail) > 0:
+        return ["workspace-error",err_detail]
+    set added to builder_append(builder and "]}")
+    set resolved to ptr_to_str(builder_to_string(builder))
+    if rsi_request_valid(resolved) equals 0:
+        return history_status("invalid-request")
+    return ["resolved",resolved]
+
 # Dispatch's durable call identity and current frozen authority own the request.
 # The external controller independently rechecks it before staging/activation.
 define rsi_request_execute with database as Int and run as Str and call_id as Str returning Str:
@@ -56,16 +206,38 @@ define rsi_request_execute with database as Int and run as Str and call_id as St
         return "{\"audience\":\"public-system\",\"status\":\"not-authorized\",\"effects\":\"none\"}"
     if not (ptr_to_str(get_env("ECHO_RSI_ENABLED")) equals "1"):
         return "{\"audience\":\"public-system\",\"status\":\"controller-not-installed\",\"effects\":\"none\"}"
+    # Read candidate arguments, resolve any workspace_path + after_sha256 files,
+    # and run fast live preflight BEFORE holding the DB write lock.
+    set preview to history_collect_one(checkpoint_prepare(database and "SELECT r.session,json_extract(e.payload,'$.arguments') FROM echo_tool_calls t JOIN echo_runs r ON r.run=t.run JOIN echo_events e ON e.event=t.request_event WHERE t.run=?1 AND t.call_id=?2 AND t.state='running' AND r.state='tools';" and [run,call_id]))
+    if not (archive_list_text(preview and 0) equals "found") or else rsi_request_valid_call(archive_list_text(preview and 2)) equals 0 or else tool_policy_allows(database and run and call_id and "self_improve") equals 0:
+        return "{\"audience\":\"public-system\",\"status\":\"invalid-or-revoked-request\",\"effects\":\"none\"}"
+    set session_preview to archive_list_text(preview and 1)
+    set raw_arguments to archive_list_text(preview and 2)
+    set resolved_res to rsi_request_resolve(database and run and call_id and session_preview and raw_arguments)
+    set resolved_status to archive_list_text(resolved_res and 0)
+    if resolved_status equals "workspace-error":
+        return concat("{\"status\":\"candidate-preflight-failed\",\"audience\":\"public-system\",\"effects\":\"none\",\"reason\":\"workspace-file-mismatch\",\"diagnostic\":" and concat(archive_list_text(resolved_res and 1) and "}"))
+    if not (resolved_status equals "resolved"):
+        return "{\"audience\":\"public-system\",\"status\":\"invalid-or-revoked-request\",\"effects\":\"none\"}"
+    set resolved_request to archive_list_text(resolved_res and 1)
+    set cycle_chk to rsi_cycle_check_submission(database and run and resolved_request)
+    if not (archive_list_text(cycle_chk and 0) equals "allow"):
+        return concat("{\"status\":\"cycle-policy-denied\",\"audience\":\"public-system\",\"effects\":\"none\",\"diagnostic\":" and concat(archive_list_text(cycle_chk and 1) and "}"))
+    if string_length(ptr_to_str(get_env("ECHO_RSI_STATUS_ROOT"))) > 0:
+        set pf to rsi_preflight_check(resolved_request)
+        set pf_status to archive_list_text(pf and 0)
+        if pf_status equals "preimage-mismatch" or else pf_status equals "build-failed":
+            return concat("{\"status\":\"candidate-preflight-failed\",\"audience\":\"public-system\",\"effects\":\"none\",\"reason\":" and concat(provider_quote(pf_status) and concat(",\"diagnostic\":" and concat(archive_list_text(pf and 1) and "}"))))
     if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
         return "{\"audience\":\"public-system\",\"status\":\"archive-busy\",\"effects\":\"none\"}"
     set row to history_collect_one(checkpoint_prepare(database and "SELECT r.session,json_extract(e.payload,'$.arguments') FROM echo_tool_calls t JOIN echo_runs r ON r.run=t.run JOIN echo_events e ON e.event=t.request_event WHERE t.run=?1 AND t.call_id=?2 AND t.state='running' AND r.state='tools';" and [run,call_id]))
-    if not (archive_list_text(row and 0) equals "found") or else rsi_request_valid(archive_list_text(row and 2)) equals 0 or else tool_policy_allows(database and run and call_id and "self_improve") equals 0:
+    if not (archive_list_text(row and 0) equals "found") or else not (archive_list_text(row and 2) equals raw_arguments) or else tool_policy_allows(database and run and call_id and "self_improve") equals 0:
         set ignored to sql_execute(database and "ROLLBACK;")
         return "{\"audience\":\"public-system\",\"status\":\"invalid-or-revoked-request\",\"effects\":\"none\"}"
     set identity to concat("rsi-request:" and ep_sha256(concat(archive_hash_field(run) and archive_hash_field(call_id))))
     set payload to concat("{\"run_id\":" and provider_quote(run))
     set payload to concat(payload and concat(",\"call_id\":" and provider_quote(call_id)))
-    set payload to concat(payload and concat(",\"request\":" and concat(archive_list_text(row and 2) and "}")))
+    set payload to concat(payload and concat(",\"request\":" and concat(resolved_request and "}")))
     set prior to archive_read_event(database and identity)
     if prior is not equal to 0:
         if not (archive_list_text(prior and 0) equals archive_list_text(row and 1)) or else not (archive_list_text(prior and 2) equals "rsi_candidate_request") or else not (archive_list_text(prior and 3) equals payload):
@@ -80,7 +252,7 @@ define rsi_request_execute with database as Int and run as Str and call_id as St
     return concat("{\"status\":\"queued\",\"audience\":\"public-system\",\"request\":" and concat(provider_quote(identity) and ",\"deployment\":\"pending independent build, fixed acceptance, Echo review and healthy activation\"}"))
 
 define rsi_request_schema returning Str:
-    return "{\"type\":\"function\",\"function\":{\"name\":\"self_improve\",\"description\":\"Admin: submit an isolated application source candidate to the installed autonomous improvement controller. First inspect actual source and record the measured defect. Supply full replacement Ernos source for changed app files and their observed preimage hashes. The controller owns build commands, frozen acceptance, exact Echo review, deployment, draining, health checks and rollback. Queued is not deployed. Cannot modify private memory, credentials, test definitions or the controller installation.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"objective\":{\"type\":\"string\"},\"changes\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"before_sha256\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"}},\"required\":[\"path\",\"before_sha256\",\"source\"],\"additionalProperties\":false}}},\"required\":[\"objective\",\"changes\"],\"additionalProperties\":false}}}"
+    return "{\"type\":\"function\",\"function\":{\"name\":\"self_improve\",\"description\":\"Admin: submit an isolated application source candidate to the installed autonomous improvement controller. First inspect actual source, edit and verify in your session workspace with workspace_build. RECOMMENDED: for each changed file, pass path, before_sha256, workspace_path (relative path in your session workspace), and after_sha256 (exact sha256 returned by workspace_edit_text / workspace_read_text) instead of inline source — this reads the exact verified bytes directly from your workspace with zero JSON-escape truncation for files of any size. Inline source (path, before_sha256, source) is also accepted for small edits. Live preflight verifies hashes and runs whole-app epc check before queuing. The controller owns build commands, frozen acceptance, exact Echo review, Observer audit, deployment, draining, health checks and rollback. Queued is not deployed.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"objective\":{\"type\":\"string\"},\"changes\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"before_sha256\":{\"type\":\"string\"},\"workspace_path\":{\"type\":\"string\"},\"after_sha256\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"}},\"required\":[\"path\",\"before_sha256\"],\"additionalProperties\":false}}},\"required\":[\"objective\",\"changes\"],\"additionalProperties\":false}}}"
 
 # Read only the public controller receipt; never expose its private ledger.
 define rsi_status_execute with database as Int and run as Str and call_id as Str and arguments as Str returning Str:

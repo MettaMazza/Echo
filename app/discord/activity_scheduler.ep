@@ -8,10 +8,15 @@ import "activity_steering"
 define discord_activity_scheduler_schema with journal as Int returning Int:
     if discord_steering_schema(journal) is not equal to 0 or else discord_activity_schema(journal) is not equal to 0:
         return 1
-    return sql_execute(journal and "CREATE TABLE IF NOT EXISTS discord_activity_activation(singleton INTEGER PRIMARY KEY CHECK(singleton=1),inbox_floor INTEGER NOT NULL); INSERT OR IGNORE INTO discord_activity_activation SELECT 1,COALESCE(MAX(rowid),0) FROM discord_inbox; CREATE TABLE IF NOT EXISTS discord_activity_targets(run TEXT PRIMARY KEY,inbox TEXT NOT NULL REFERENCES discord_inbox(identity),seen_ms INTEGER NOT NULL,next_ms INTEGER NOT NULL DEFAULT 0,active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),last_status TEXT NOT NULL DEFAULT 'discovered'); CREATE TRIGGER IF NOT EXISTS discord_activity_target_binding BEFORE UPDATE OF run,inbox ON discord_activity_targets BEGIN SELECT RAISE(ABORT,'Activity target binding is immutable'); END; CREATE TRIGGER IF NOT EXISTS discord_activity_target_no_delete BEFORE DELETE ON discord_activity_targets BEGIN SELECT RAISE(ABORT,'Activity targets persist'); END;")
+    return sql_execute(journal and "CREATE TABLE IF NOT EXISTS discord_activity_activation(singleton INTEGER PRIMARY KEY CHECK(singleton=1),inbox_floor INTEGER NOT NULL); INSERT OR IGNORE INTO discord_activity_activation SELECT 1,COALESCE(MAX(rowid),0) FROM discord_inbox; CREATE TABLE IF NOT EXISTS discord_activity_targets(run TEXT PRIMARY KEY,inbox TEXT NOT NULL REFERENCES discord_inbox(identity),seen_ms INTEGER NOT NULL,next_ms INTEGER NOT NULL DEFAULT 0,active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),last_status TEXT NOT NULL DEFAULT 'discovered'); CREATE INDEX IF NOT EXISTS discord_activity_targets_active_next ON discord_activity_targets(active,next_ms); CREATE INDEX IF NOT EXISTS discord_activity_targets_inbox_active ON discord_activity_targets(inbox,active); CREATE TRIGGER IF NOT EXISTS discord_activity_target_binding BEFORE UPDATE OF run,inbox ON discord_activity_targets BEGIN SELECT RAISE(ABORT,'Activity target binding is immutable'); END; CREATE TRIGGER IF NOT EXISTS discord_activity_target_no_delete BEFORE DELETE ON discord_activity_targets BEGIN SELECT RAISE(ABORT,'Activity targets persist'); END;")
 
 define discord_activity_discover with journal as Int returning Int:
-    set query to "INSERT INTO discord_activity_targets(run,inbox,seen_ms) SELECT a.run,a.inbox,MAX(a.updated_ms) FROM (SELECT 'discord-message:'||substr(j.inbox,16) AS run,j.inbox,j.updated_ms,j.state='claimed' AS running FROM discord_agent_jobs j WHERE j.inbox LIKE 'message:create:%' UNION ALL SELECT b.run,b.inbox,b.updated_ms,b.state IN ('reserved','running') AS running FROM discord_background_runs b) a JOIN discord_inbox i ON i.identity=a.inbox WHERE (i.rowid>(SELECT inbox_floor FROM discord_activity_activation WHERE singleton=1) OR a.running OR EXISTS(SELECT 1 FROM discord_activity_targets t WHERE t.run=a.run AND t.inbox=a.inbox)) GROUP BY a.run,a.inbox HAVING 1 ON CONFLICT(run) DO UPDATE SET seen_ms=excluded.seen_ms,next_ms=0,active=1 WHERE discord_activity_targets.inbox=excluded.inbox AND excluded.seen_ms>discord_activity_targets.seen_ms;"
+    set needed to history_collect_one(archive_prepare(journal and "SELECT 1 FROM (SELECT a.run,a.inbox,MAX(a.updated_ms) AS seen_ms FROM (SELECT 'discord-message:'||substr(j.inbox,16) AS run,j.inbox,j.updated_ms,j.state='claimed' AS running FROM discord_agent_jobs j WHERE j.inbox>='message:create:' AND j.inbox<'message:create;' UNION ALL SELECT b.run,b.inbox,b.updated_ms,b.state IN ('reserved','running') AS running FROM discord_background_runs b) a JOIN discord_inbox i ON i.identity=a.inbox WHERE (i.rowid>(SELECT inbox_floor FROM discord_activity_activation WHERE singleton=1) OR a.running OR EXISTS(SELECT 1 FROM discord_activity_targets t WHERE t.run=a.run AND t.inbox=a.inbox)) GROUP BY a.run,a.inbox) g WHERE NOT EXISTS(SELECT 1 FROM discord_activity_targets existing WHERE existing.run=g.run AND (existing.inbox<>g.inbox OR existing.seen_ms>=g.seen_ms)) LIMIT 1;"))
+    if archive_list_text(needed and 0) equals "end":
+        return 0
+    if not (archive_list_text(needed and 0) equals "found"):
+        return 1
+    set query to "INSERT INTO discord_activity_targets(run,inbox,seen_ms) SELECT g.run,g.inbox,g.seen_ms FROM (SELECT a.run,a.inbox,MAX(a.updated_ms) AS seen_ms FROM (SELECT 'discord-message:'||substr(j.inbox,16) AS run,j.inbox,j.updated_ms,j.state='claimed' AS running FROM discord_agent_jobs j WHERE j.inbox>='message:create:' AND j.inbox<'message:create;' UNION ALL SELECT b.run,b.inbox,b.updated_ms,b.state IN ('reserved','running') AS running FROM discord_background_runs b) a JOIN discord_inbox i ON i.identity=a.inbox WHERE (i.rowid>(SELECT inbox_floor FROM discord_activity_activation WHERE singleton=1) OR a.running OR EXISTS(SELECT 1 FROM discord_activity_targets t WHERE t.run=a.run AND t.inbox=a.inbox)) GROUP BY a.run,a.inbox) g WHERE NOT EXISTS(SELECT 1 FROM discord_activity_targets existing WHERE existing.run=g.run AND (existing.inbox<>g.inbox OR existing.seen_ms>=g.seen_ms)) ON CONFLICT(run) DO UPDATE SET seen_ms=excluded.seen_ms,next_ms=0,active=1 WHERE discord_activity_targets.inbox=excluded.inbox AND excluded.seen_ms>discord_activity_targets.seen_ms;"
     return sql_execute(journal and query)
 
 define discord_activity_due with journal as Int and now as Int returning List:
@@ -24,15 +29,28 @@ define discord_activity_due with journal as Int and now as Int returning List:
 define discord_activity_settle with journal as Int and run as Str and revision as Str and result as Str and terminal as Int and now as Int returning Int:
     set active to "1"
     set delay to 500
-    # Confirmed missing/changed destinations cannot be repaired by retrying.
-    # Keep receipts and let a new source revision reactivate this target.
-    if result equals "delivery:http-404" or else result equals "source-not-current" or else (terminal equals 1 and result equals "native-thread-unavailable"):
+    # Confirmed missing/changed destinations and terminal unadmitted/out-of-scope
+    # targets cannot be repaired by retrying. Keep receipts; a new source
+    # revision reactivates the target via discord_activity_discover.
+    if result equals "delivery:http-404" or else result equals "source-not-current" or else (terminal equals 1 and (result equals "native-thread-unavailable" or else result equals "awaiting-admission" or else result equals "scope-denied")):
         set active to "0"
     if result equals "caught-up":
         set delay to 1500
         if terminal equals 1:
             set active to "0"
-    else if not (result equals "advanced" or else result equals "part-sent" or else result equals "awaiting-admission"):
+    else if result equals "waiting-coalesce":
+        set delay to 1000
+    else if result equals "yielded-to-reply":
+        set delay to 500
+    else if result equals "advanced" or else result equals "part-sent":
+        # Pace multi-part activity bursts below Discord's GET:member bucket
+        # ceiling so background trace delivery does not 429-throttle live turns.
+        set active_turn to history_collect_one(archive_prepare(journal and "SELECT 1 FROM discord_agent_jobs WHERE state='claimed' LIMIT 1;"))
+        if archive_list_text(active_turn and 0) equals "found":
+            set delay to 1500
+        else:
+            set delay to 750
+    else if not (result equals "awaiting-admission"):
         set delay to 30000
     # Explicit throttle outcomes use authenticated source and thread buckets.
     # Unknown failures retain recovery backoff; no permission check is skipped.
@@ -59,6 +77,9 @@ define discord_activity_settle with journal as Int and run as Str and revision a
     return archive_finish(checkpoint_prepare(journal and "UPDATE discord_activity_targets SET next_ms=CAST(?3 AS INTEGER),active=CAST(?4 AS INTEGER),last_status=?5 WHERE run=?1 AND seen_ms=CAST(?2 AS INTEGER);" and values) and 101)
 
 define discord_activity_scheduler_tick with library as Str and token as Str and journal as Int and database as Int and bot as Str and admins as List and directory_path as Str and stop_file as Str returning Str:
+    return discord_activity_scheduler_tick_pooled(library and token and journal and database and bot and admins and directory_path and stop_file and 0 and 0)
+
+define discord_activity_scheduler_tick_pooled with library as Str and token as Str and journal as Int and database as Int and bot as Str and admins as List and directory_path as Str and stop_file as Str and pooled_connection as Int and known_secrets as List returning Str:
     if file_exists(stop_file):
         return "stopped"
     if discord_activity_discover(journal) is not equal to 0:
@@ -82,15 +103,21 @@ define discord_activity_scheduler_tick with library as Str and token as Str and 
     if agent_run_read(database and run) is not equal to 0:
         set published to discord_final_stream_step(journal and database and archive_list_text(target and 2) and run)
     set title_status to discord_activity_status_update(library and token and journal and database and archive_list_text(target and 2) and bot and admins and directory_path and stop_file)
-    set result to discord_activity_worker_tick(library and token and journal and database and archive_list_text(target and 2) and run and bot and admins and directory_path and stop_file)
+    set result to discord_activity_worker_tick_pooled(library and token and journal and database and archive_list_text(target and 2) and run and bot and admins and directory_path and stop_file and pooled_connection and known_secrets)
     set state to agent_run_read(database and run)
     set terminal to 0
     if state is not equal to 0:
         set status to archive_list_text(state and 2)
         if status equals "completed" or else status equals "cancelled" or else status equals "failed" or else status equals "waiting":
             set terminal to 1
+        else if (status equals "ready" or else status equals "generating" or else status equals "tools") and discord_activity_job_stopped(journal and archive_list_text(target and 2) and run) equals 1:
+            set terminal to 1
+    else if discord_activity_job_stopped(journal and archive_list_text(target and 2) and run) equals 1:
+        set terminal to 1
     if published equals "final-enqueued":
         set terminal to 0
+    else if published equals "scope-denied":
+        set result to published
     else if not (published equals "finals-caught-up"):
         set terminal to 0
         set result to published

@@ -44,6 +44,28 @@ define main returning Int:
         set slept to sleep_ms(1000)
     return 0
 
+# When a source archive is relocated (e.g. out of ~/Documents), legacy_paths
+# preserves terminal ledger recognition so historical requests are never replayed.
+define rsi_controller_legacy_terminal with database as Int and config as List and source as Int and event as Str returning Int:
+    set legacy_member to provider_member(config and source and "legacy_paths")
+    if legacy_member < 0:
+        return 0
+    set legacy_items to provider_items(config and legacy_member)
+    if legacy_items equals 0:
+        return 0
+    set event_field to archive_hash_field(event)
+    for each item in legacy_items:
+        if provider_kind(config and item) equals "string":
+            set old_path to provider_value(config and item)
+            set old_identity to ep_sha256(concat(archive_hash_field(old_path) and event_field))
+            set old_terminal_id to concat("rsi:" and concat(old_identity and ":terminal"))
+            set old_terminal to history_collect_one(checkpoint_prepare(database and "SELECT payload FROM echo_events WHERE event=? AND kind='rsi_terminal';" and [old_terminal_id]))
+            if archive_list_text(old_terminal and 0) equals "found":
+                return 1
+            if not (archive_list_text(old_terminal and 0) equals "end"):
+                return -1
+    return 0
+
 define rsi_controller_tick with database as Int and config as List and loaded as List returning Int:
     set sources to provider_items(config and provider_member(config and 0 and "sources"))
     if sources equals 0 or else length_list(sources) equals 0:
@@ -68,44 +90,55 @@ define rsi_controller_tick with database as Int and config as List and loaded as
         set closed to closed + sql_close(runtime)
         if step is not equal to 101 or else closed is not equal to 0:
             return 4
-        for each event in events:
+        set event_index to 0
+        repeat while event_index < length_list(events):
+            set event to get_list(events and event_index)
+            set event_index to event_index + 1
             set source_field to archive_hash_field(path)
             set event_field to archive_hash_field(ptr_to_str(event))
             set identity to ep_sha256(concat(source_field and event_field))
             set session to concat("rsi:" and identity)
             set terminal_id to concat(session and ":terminal")
             set terminal to history_collect_one(checkpoint_prepare(database and "SELECT payload FROM echo_events WHERE event=? AND kind='rsi_terminal';" and [terminal_id]))
-            if archive_list_text(terminal and 0) equals "found":
-                continue
-            if not (archive_list_text(terminal and 0) equals "end"):
-                return 5
-            set admitted to rsi_archive_admit(database and path and ptr_to_str(event) and principals)
-            set result to archive_list_text(admitted and 0)
-            if result equals "awaiting-origin-completion" or else result equals "source-busy":
-                continue
-            if result equals "admitted":
-                if rsi_status_publish(config and ptr_to_str(event) and "building-reviewing-qualifying") is not equal to 0:
-                    return 7
-                set result to rsi_pipeline_run(database and config and loaded and identity and archive_list_text(admitted and 2))
-            if rsi_status_publish(config and ptr_to_str(event) and result) is not equal to 0:
-                return 7
-            display identity
-            display result
-            if result equals "awaiting-idle" or else result equals "review:review-owner-busy":
-                return 0
-            set activation_text to controller_activation_policy(archive_list_text(loaded and 1))
-            set activation_fields to provider_json_tokens(activation_text)
-            set marker to provider_value(activation_fields and provider_member(activation_fields and 0 and "maintenance_file"))
-            if string_length(marker) > 0 and file_exists(marker):
-                # Activation/recovery is not terminal while intake remains held.
-                # Resume the recorded operation before considering another job.
-                return 0
-            if archive_append(database and session and terminal_id and "rsi_terminal" and result and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0:
-                return 6
+            if not (archive_list_text(terminal and 0) equals "found"):
+                if not (archive_list_text(terminal and 0) equals "end"):
+                    return 5
+                set legacy_done to rsi_controller_legacy_terminal(database and config and source and ptr_to_str(event))
+                if legacy_done < 0:
+                    return 5
+                if legacy_done equals 1:
+                    continue
+                set admitted to rsi_archive_admit(database and path and ptr_to_str(event) and principals)
+                set result to archive_list_text(admitted and 0)
+                if not (result equals "awaiting-origin-completion" or else result equals "source-busy"):
+                    set detail to ""
+                    if result equals "admitted":
+                        if rsi_status_publish_detail(config and ptr_to_str(event) and "building-reviewing-qualifying" and "") is not equal to 0:
+                            return 7
+                        set result to rsi_pipeline_run(database and config and loaded and identity and archive_list_text(admitted and 2))
+                        set detail to rsi_pipeline_failure_detail(database and identity and result)
+                    if rsi_status_publish_detail(config and ptr_to_str(event) and result and detail) is not equal to 0:
+                        return 7
+                    display identity
+                    display result
+                    if result equals "awaiting-idle" or else result equals "review:review-owner-busy":
+                        return 0
+                    set activation_text to controller_activation_policy(archive_list_text(loaded and 1))
+                    set activation_fields to provider_json_tokens(activation_text)
+                    set marker to provider_value(activation_fields and provider_member(activation_fields and 0 and "maintenance_file"))
+                    if string_length(marker) > 0 and file_exists(marker):
+                        # Activation/recovery is not terminal while intake remains held.
+                        # Resume the recorded operation before considering another job.
+                        return 0
+                    if archive_append(database and session and terminal_id and "rsi_terminal" and result and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0:
+                        return 6
     return 0
 
-# Fixed public metadata only. Publish atomically from the protected controller.
 define rsi_status_publish with config as List and event as Str and status as Str returning Int:
+    return rsi_status_publish_detail(config and event and status and "")
+
+# Fixed public metadata plus sanitized non-secret failure detail. Published atomically.
+define rsi_status_publish_detail with config as List and event as Str and status as Str and detail as Str returning Int:
     if string_length(event) is not equal to 76 or else not (substring(event and 0 and 12) equals "rsi-request:"):
         return 1
     set suffix to substring(event and 12 and 64)
@@ -120,6 +153,8 @@ define rsi_status_publish with config as List and event as Str and status as Str
     set temporary to concat(suffix and concat("-" and ptr_to_str(ep_uuid_v4())))
     set payload to concat("{\"audience\":\"public-system\",\"request\":" and provider_quote(event))
     set payload to concat(payload and concat(",\"status\":" and provider_quote(status)))
+    if string_length(detail) > 0:
+        set payload to concat(payload and concat(",\"detail\":" and provider_quote(detail)))
     set payload to concat(payload and concat(",\"updated_unix_ms\":" and concat(int_to_string(ep_time_now_ms()) and "}")))
     set stored to rsi_source_write(library and directory and temporary and payload)
     if stored equals 0:

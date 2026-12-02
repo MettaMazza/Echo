@@ -6,6 +6,9 @@ import "activity_transport"
 # the original channel. Full Discord-run activity is visible to its source
 # audience in the exact attached thread. No alternate private delivery exists.
 define discord_activity_deliver with library as Str and token as Str and journal as Int and database as Int and identity as Str and bot as Str and admins as List and directory_path as Str and stop_file as Str returning Str:
+    return discord_activity_deliver_pooled(library and token and journal and database and identity and bot and admins and directory_path and stop_file and 0 and 0)
+
+define discord_activity_deliver_pooled with library as Str and token as Str and journal as Int and database as Int and identity as Str and bot as Str and admins as List and directory_path as Str and stop_file as Str and pooled_connection as Int and known_secrets as List returning Str:
     if not (string_index_of(identity and "activity-page:") equals 0):
         return "not-activity"
     set values to create_list()
@@ -34,13 +37,41 @@ define discord_activity_deliver with library as Str and token as Str and journal
     set guild to archive_list_text(intake and 5)
     if archive_list_text(intake and 1) equals "INTERACTION_CREATE" and discord_command_source_allows(journal and intake and bot and admins) equals 0:
         return "command-source-denied"
-    set access to discord_access_check(library and token and journal and directory_path and bot and guild and room and user and admins)
+    set lib_handle to 0
+    set connection to pooled_connection
+    set owned_connection to 0
+    if connection equals 0:
+        set lib_handle to discord_library_open(library)
+        if lib_handle is not equal to 0:
+            set init_fn to ep_dlsym(lib_handle and "curl_easy_init")
+            if init_fn is not equal to 0:
+                set connection to ep_dlcall0(init_fn)
+                set owned_connection to 1
+    set outcome to discord_activity_deliver_connected_known(library and token and journal and database and identity and inbox and run and destination and user and room and guild and intake and bot and admins and directory_path and stop_file and connection and known_secrets)
+    if owned_connection equals 1 and connection is not equal to 0:
+        set cleanup_fn to ep_dlsym(lib_handle and "curl_easy_cleanup")
+        if cleanup_fn is not equal to 0:
+            set cleaned to ep_dlcall1(cleanup_fn and connection)
+    if lib_handle is not equal to 0:
+        set closed to ep_dlclose(lib_handle)
+    return outcome
+
+define discord_activity_deliver_connected with library as Str and token as Str and journal as Int and database as Int and identity as Str and inbox as Str and run as Str and destination as Str and user as Str and room as Str and guild as Str and intake as List and bot as Str and admins as List and directory_path as Str and stop_file as Str and connection as Int returning Str:
+    return discord_activity_deliver_connected_known(library and token and journal and database and identity and inbox and run and destination and user and room and guild and intake and bot and admins and directory_path and stop_file and connection and 0)
+
+define discord_activity_deliver_connected_known with library as Str and token as Str and journal as Int and database as Int and identity as Str and inbox as Str and run as Str and destination as Str and user as Str and room as Str and guild as Str and intake as List and bot as Str and admins as List and directory_path as Str and stop_file as Str and connection as Int and known_secrets as List returning Str:
+    set snapshot to create_list()
+    if connection is not equal to 0:
+        set added to append_list(snapshot and ["discord-pass-transport",connection])
+    set access to discord_access_check_snapshot(library and token and journal and directory_path and bot and guild and room and user and admins and -1 and create_list() and snapshot)
     if not (archive_list_text(access and 0) equals "allowed"):
         return concat("source-access:" and archive_list_text(access and 0))
-    set fresh to discord_run_source_check(library and token and journal and directory_path and inbox and intake)
+    set fresh to discord_run_source_check_connection(library and token and journal and directory_path and inbox and intake and connection)
     if not (fresh equals "current"):
         return fresh
-    set observed to discord_access_get(library and token and journal and directory_path and concat("/channels/" and destination) and "GET:channel" and destination)
+    set thread_route to concat("/channels/" and destination)
+    set thread_epoch to discord_access_resource_epoch(journal and "GET:channel" and destination)
+    set observed to discord_access_get_receipted_connection(library and token and journal and directory_path and thread_route and "GET:channel" and destination and 1 and connection)
     if not (archive_list_text(observed and 0) equals "observed") or else not (discord_activity_observe(journal and inbox and archive_list_text(observed and 1)) equals "ready"):
         return "thread-revalidation-failed"
     set thread_tokens to provider_json_tokens(archive_list_text(observed and 1))
@@ -49,7 +80,14 @@ define discord_activity_deliver with library as Str and token as Str and journal
         set reopened to discord_activity_archive_set(library and token and journal and inbox and 0 and bot and admins and directory_path and stop_file)
         if not (reopened equals "archive-state-confirmed"):
             return reopened
-    set target_access to discord_access_check(library and token and journal and directory_path and bot and guild and destination and user and admins)
+        set snapshot to create_list()
+        if connection is not equal to 0:
+            set added to append_list(snapshot and ["discord-pass-transport",connection])
+    else if string_length(thread_epoch) > 0 and discord_access_resource_epoch(journal and "GET:channel" and destination) equals thread_epoch:
+        set observed_ms to ep_time_now_ms()
+        set added to append_list(snapshot and [thread_route,"GET:channel",destination,thread_epoch,observed,observed_ms])
+        set saved to discord_access_metadata_save(journal and thread_route and "GET:channel" and destination and thread_epoch and observed and observed_ms)
+    set target_access to discord_access_check_snapshot(library and token and journal and directory_path and bot and guild and destination and user and admins and -1 and create_list() and snapshot)
     if not (archive_list_text(target_access and 0) equals "allowed"):
         return concat("thread-access:" and archive_list_text(target_access and 0))
     if file_exists(stop_file) or else not (discord_job_origin(journal and database and run) equals inbox):
@@ -58,7 +96,7 @@ define discord_activity_deliver with library as Str and token as Str and journal
     # transport so already queued backlog becomes silent when the run stops.
     set run_state to agent_run_read(database and run)
     set quiet to discord_activity_quiet_state(archive_list_text(run_state and 2))
-    return discord_delivery_send_policy(library and token and journal and identity and directory_path and 0 and 0 and "" and "" and quiet)
+    return discord_delivery_send_policy_connection_known(library and token and journal and identity and directory_path and 0 and 0 and "" and "" and quiet and connection and known_secrets)
 
 define discord_activity_quiet_state with state as Str returning Int:
     return state equals "completed" or else state equals "cancelled" or else state equals "failed" or else state equals "waiting"

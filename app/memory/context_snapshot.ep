@@ -104,17 +104,22 @@ define memory_context_capture with database as Int and run as Str returning Int:
 
 define memory_context_capture_snapshot with database as Int and run as Str and access_snapshot as List returning Int:
     set capture_started to ep_time_now_ms()
-    if discord_memory_prepare_snapshot(database and run and access_snapshot) is not equal to 0:
-        return 1
-    set early_revision to memory_context_revision(database and run)
-    set context_snapshot_arguments_3 to create_list()
-    set rooted_argument_value to concat(run and concat(":memory-context:" and early_revision))
-    set rooted_argument_added to append_list(context_snapshot_arguments_3 and rooted_argument_value)
-    set early to history_collect_one(checkpoint_prepare(database and "SELECT CASE WHEN json_valid(payload) THEN json_type(payload,'$.records') ELSE '' END FROM echo_events WHERE event=?1;" and context_snapshot_arguments_3))
-    if archive_list_text(early and 0) equals "found":
-        if archive_list_text(early and 1) equals "array":
-            return 0
-        return 1
+    # Avoid preparing Discord cross-channel access twice on Round 1 when no
+    # snapshot exists for this run yet. Existing runs still refresh live access
+    # before checking whether their snapshot revision remains valid.
+    set has_snapshot to history_collect_one(checkpoint_prepare(database and "SELECT 1 FROM echo_runs r JOIN echo_events e ON e.session=r.session AND e.kind='memory_context_snapshot' WHERE r.run=?1 AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?1 LIMIT 1;" and [run]))
+    if archive_list_text(has_snapshot and 0) equals "found":
+        if discord_memory_prepare_snapshot(database and run and access_snapshot) is not equal to 0:
+            return 1
+        set early_revision to memory_context_revision(database and run)
+        set context_snapshot_arguments_3 to create_list()
+        set rooted_argument_value to concat(run and concat(":memory-context:" and early_revision))
+        set rooted_argument_added to append_list(context_snapshot_arguments_3 and rooted_argument_value)
+        set early to history_collect_one(checkpoint_prepare(database and "SELECT CASE WHEN json_valid(payload) THEN json_type(payload,'$.records') ELSE '' END FROM echo_events WHERE event=?1;" and context_snapshot_arguments_3))
+        if archive_list_text(early and 0) equals "found":
+            if archive_list_text(early and 1) equals "array":
+                return 0
+            return 1
     set prepare_started to ep_time_now_ms()
     set prepared to memory_semantic_prepare_query(database and run)
     set prepare_ms to ep_time_now_ms() - prepare_started
@@ -262,23 +267,21 @@ define memory_context_capture_snapshot with database as Int and run as Str and a
 # Recheck permission revisions under the caller's snapshot. A concurrent access
 # change uses freshly filtered recall; it never reuses stale private bytes.
 define memory_context_stable with database as Int and run as Str returning Str:
-    set revision to memory_context_revision(database and run)
+    return memory_context_stable_revision(database and run and memory_context_revision(database and run))
+
+define memory_context_stable_revision with database as Int and run as Str and revision as Str returning Str:
     if string_length(revision) equals 0:
         return ""
     set identity to concat(run and concat(":memory-context:" and revision))
     set context_snapshot_arguments_8 to create_list()
     set rooted_argument_value to identity
     set rooted_argument_added to append_list(context_snapshot_arguments_8 and rooted_argument_value)
-    set saved to history_collect_one(checkpoint_prepare(database and "SELECT payload FROM echo_events WHERE event=?1;" and context_snapshot_arguments_8))
+    set saved to history_collect_one(checkpoint_prepare(database and "SELECT CASE WHEN json_valid(payload) THEN COALESCE(CASE WHEN json_type(payload,'$.base') IS NOT NULL THEN json_extract(payload,'$.base') END,json_extract(payload,'$.content'),'') ELSE '' END FROM echo_events WHERE event=?1;" and context_snapshot_arguments_8))
     if archive_list_text(saved and 0) equals "end":
         return memory_context(database and run)
     if not (archive_list_text(saved and 0) equals "found"):
         return ""
-    set fields to provider_json_tokens(archive_list_text(saved and 1))
-    set base to provider_member(fields and 0 and "base")
-    if base >= 0:
-        return provider_value(fields and base)
-    return provider_value(fields and provider_member(fields and 0 and "content"))
+    return archive_list_text(saved and 1)
 
 # Replay each turn's additions at its original position, only under the current
 # visibility/correction/runtime revision. A rebase drops obsolete additions.

@@ -1,0 +1,350 @@
+import "../security/tool_policy"
+import "../workspace/files"
+import "../rights/proposals"
+
+# Bounded cyclical RSI envelope and compiled-in anti-drift exclusion rails.
+# A cycle binds explicit allowed_paths, max_steps (<=8), expiry (<=12h),
+# target_end_state, and failure policy ("halt" default or "retry_once") as an
+# immutable archive event on the authorized run. Every step still passes full
+# controller build, frozen acceptance, Echo review, Observer audit, and health
+# verification, and must re-read live before_sha256 after each reboot.
+
+define rsi_cycle_excluded_entries returning List:
+    return ["app/lifecycle/","app/security/","app/rights/","app/tools/rsi_request.ep","app/tools/rsi_cycle.ep","app/discord/rsi_followup.ep","app/discord/secret_redaction.ep","app/discord/agent_output.ep","app/discord/background_controller.ep","app/discord/job_dispatch.ep","app/discord_agent.ep","app/rsi_controller.ep","app/agent/run_state.ep","app/agent/generation.ep","app/agent/tool_dispatch.ep","app/agent/run_messages.ep","app/agent/runner.ep","app/context/session_messages.ep","app/context/identity","app/jobs/dispatch.ep","app/jobs/task_checklist.ep"]
+
+define rsi_cycle_starts_with with text as Str and prefix as Str returning Int:
+    set tl to string_length(text)
+    set pl to string_length(prefix)
+    if pl equals 0 or else tl < pl:
+        return 0
+    return ptr_to_str(substring(text and 0 and pl)) equals prefix
+
+define rsi_cycle_ends_with with text as Str and suffix as Str returning Int:
+    set tl to string_length(text)
+    set sl to string_length(suffix)
+    if sl equals 0 or else tl < sl:
+        return 0
+    return ptr_to_str(substring(text and tl - sl and sl)) equals suffix
+
+# Compiled-in exclusion check: returns 1 if path touches or overlaps any
+# gating, security, consent, redaction, cycle, or prompt-assembly path.
+define rsi_cycle_path_excluded with path as Str returning Int:
+    if string_length(path) < 5 or else rsi_cycle_starts_with(path and "app/") equals 0:
+        return 1
+    set excluded to rsi_cycle_excluded_entries()
+    for each entry_ptr in excluded:
+        set entry to ptr_to_str(entry_ptr)
+        if path equals entry:
+            return 1
+        if rsi_cycle_ends_with(entry and "/") equals 1:
+            if rsi_cycle_starts_with(path and entry) equals 1:
+                return 1
+        else if rsi_cycle_ends_with(entry and ".ep") equals 0:
+            if rsi_cycle_starts_with(path and entry) equals 1:
+                return 1
+    return 0
+
+# Validate an allowed_paths entry supplied to rsi_cycle(open). Must be either
+# an exact app/.../*.ep file or a safe subdirectory prefix ending in "/" that
+# is narrower than "app/" and cannot overlap any hard-excluded path.
+define rsi_cycle_prefix_safe with entry as Str returning Int:
+    set n to string_length(entry)
+    if n < 6 or else rsi_cycle_starts_with(entry and "app/") equals 0:
+        return 0
+    if entry equals "app/" or else string_contains(entry and "\\") is not equal to 0:
+        return 0
+    set is_dir to rsi_cycle_ends_with(entry and "/")
+    set is_ep to rsi_cycle_ends_with(entry and ".ep")
+    if is_dir equals 0 and is_ep equals 0:
+        return 0
+    set check_path to entry
+    if is_dir equals 1:
+        set check_path to ptr_to_str(substring(entry and 0 and n - 1))
+    if workspace_path_parts(check_path) equals 0:
+        return 0
+    if rsi_cycle_path_excluded(entry) equals 1:
+        return 1 - 1
+    set excluded to rsi_cycle_excluded_entries()
+    for each ex_ptr in excluded:
+        set ex to ptr_to_str(ex_ptr)
+        if rsi_cycle_starts_with(ex and entry) equals 1:
+            return 0
+        if rsi_cycle_starts_with(entry and ex) equals 1:
+            return 0
+    return 1
+
+define rsi_cycle_path_allowed with envelope_json as Str and path as Str returning Int:
+    if rsi_cycle_path_excluded(path) equals 1:
+        return 0
+    if string_length(path) < 8 or else rsi_cycle_starts_with(path and "app/") equals 0 or else rsi_cycle_ends_with(path and ".ep") equals 0 or else workspace_path_parts(path) equals 0:
+        return 0
+    set tokens to provider_json_tokens(envelope_json)
+    if tokens equals 0:
+        return 0
+    set allowed to provider_items(tokens and provider_member(tokens and 0 and "allowed_paths"))
+    if allowed equals 0:
+        return 0
+    for each item in allowed:
+        if provider_kind(tokens and item) equals "string":
+            set pat to provider_value(tokens and item)
+            if rsi_cycle_ends_with(pat and "/") equals 1:
+                if rsi_cycle_starts_with(path and pat) equals 1:
+                    return 1
+            else if path equals pat:
+                return 1
+    return 0
+
+define rsi_cycle_read_envelope with database as Int and run as Str returning Str:
+    set row to history_collect_one(checkpoint_prepare(database and "SELECT payload FROM echo_events WHERE kind='rsi_cycle_envelope' AND json_extract(payload,'$.run_id')=?1 ORDER BY sequence ASC LIMIT 1;" and [run]))
+    if not (archive_list_text(row and 0) equals "found"):
+        return ""
+    return archive_list_text(row and 1)
+
+define rsi_cycle_is_closed with database as Int and run as Str returning Int:
+    set row to history_collect_one(checkpoint_prepare(database and "SELECT event FROM echo_events WHERE kind='rsi_cycle_closed' AND json_extract(payload,'$.run_id')=?1 LIMIT 1;" and [run]))
+    return archive_list_text(row and 0) equals "found"
+
+define rsi_cycle_closed_reason with database as Int and run as Str returning Str:
+    set row to history_collect_one(checkpoint_prepare(database and "SELECT COALESCE(json_extract(payload,'$.reason'),'') FROM echo_events WHERE kind='rsi_cycle_closed' AND json_extract(payload,'$.run_id')=?1 ORDER BY sequence DESC LIMIT 1;" and [run]))
+    if not (archive_list_text(row and 0) equals "found"):
+        return ""
+    return archive_list_text(row and 1)
+
+define rsi_cycle_steps_activated with database as Int and run as Str returning Int:
+    set row to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_events WHERE kind='rsi_followup_outcome' AND json_extract(payload,'$.run_id')=?1 AND json_extract(payload,'$.rsi_status')='activated-and-verified';" and [run]))
+    if not (archive_list_text(row and 0) equals "found"):
+        return 0
+    return http_decimal(archive_list_text(row and 1))
+
+define rsi_cycle_steps_submitted with database as Int and run as Str returning Int:
+    set row to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_events WHERE kind='rsi_candidate_request' AND json_extract(payload,'$.run_id')=?1;" and [run]))
+    if not (archive_list_text(row and 0) equals "found"):
+        return 0
+    return http_decimal(archive_list_text(row and 1))
+
+define rsi_cycle_retries_since_activation with database as Int and run as Str returning Int:
+    set row to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_events f WHERE f.kind='rsi_failure_feedback' AND json_extract(f.payload,'$.run_id')=?1 AND f.sequence>COALESCE((SELECT MAX(o.sequence) FROM echo_events o WHERE o.kind='rsi_followup_outcome' AND json_extract(o.payload,'$.run_id')=?1 AND json_extract(o.payload,'$.rsi_status')='activated-and-verified'),0);" and [run]))
+    if not (archive_list_text(row and 0) equals "found"):
+        return 0
+    return http_decimal(archive_list_text(row and 1))
+
+define rsi_cycle_close_record with database as Int and session as Str and run as Str and event_id as Str and reason as Str returning Int:
+    if archive_read_event(database and event_id) is not equal to 0:
+        return 0
+    set payload to concat("{\"run_id\":" and provider_quote(run))
+    set payload to concat(payload and concat(",\"reason\":" and provider_quote(reason)))
+    set payload to concat(payload and concat(",\"closed_unix_ms\":" and concat(int_to_string(ep_time_now_ms()) and "}")))
+    return archive_append(database and session and event_id and "rsi_cycle_closed" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms())))
+
+# Read integer field from JSON envelope safely.
+define rsi_cycle_int_field with envelope_json as Str and key as Str returning Int:
+    set tokens to provider_json_tokens(envelope_json)
+    if tokens equals 0:
+        return -1
+    set field to provider_member(tokens and 0 and key)
+    if not (provider_kind(tokens and field) equals "number"):
+        return -1
+    return http_decimal(provider_value(tokens and field))
+
+define rsi_cycle_str_field with envelope_json as Str and key as Str returning Str:
+    set tokens to provider_json_tokens(envelope_json)
+    if tokens equals 0:
+        return ""
+    set field to provider_member(tokens and 0 and key)
+    if not (provider_kind(tokens and field) equals "string"):
+        return ""
+    return provider_value(tokens and field)
+
+# Determine whether a failed RSI step inside an active cycle should retry (1)
+# or halt the cycle immediately (0). Non-cyclical runs return 2 (normal auto-heal).
+define rsi_cycle_failure_policy with database as Int and run as Str returning Int:
+    set env_json to rsi_cycle_read_envelope(database and run)
+    if string_length(env_json) equals 0:
+        return 2
+    if rsi_cycle_is_closed(database and run) equals 1:
+        return 0
+    set on_fail to rsi_cycle_str_field(env_json and "on_failure")
+    if on_fail equals "retry_once":
+        set retries to rsi_cycle_retries_since_activation(database and run)
+        if retries equals 0:
+            return 1
+    return 0
+
+# Enforce active cycle envelope inside self_improve BEFORE queuing.
+# Returns ["allow"] when no cycle is open (single-shot RSI unchanged) or when
+# all envelope bounds and compiled-in exclusions pass; otherwise ["deny", json].
+define rsi_cycle_check_submission with database as Int and run as Str and resolved_request as Str returning List:
+    set env_json to rsi_cycle_read_envelope(database and run)
+    if string_length(env_json) equals 0:
+        return ["allow"]
+    if rsi_cycle_is_closed(database and run) equals 1:
+        set cmsg to concat("{\"reason\":\"cycle-closed\",\"closed_reason\":" and concat(provider_quote(rsi_cycle_closed_reason(database and run)) and ",\"direction\":\"This RSI cycle is already closed. Do not submit additional self_improve candidates in this run; report final status to the user.\"}"))
+        return ["deny",cmsg]
+    set now_ms to ep_time_now_ms()
+    set expires_ms to rsi_cycle_int_field(env_json and "expires_unix_ms")
+    if expires_ms <= 0 or else now_ms > expires_ms:
+        return ["deny","{\"reason\":\"cycle-expired\",\"direction\":\"This RSI cycle has passed its expiry timestamp. Stop submitting candidates and report completed vs remaining steps to the user.\"}"]
+    set max_steps to rsi_cycle_int_field(env_json and "max_steps")
+    if max_steps < 1 or else max_steps > 8:
+        return ["deny","{\"reason\":\"invalid-cycle-envelope\"}"]
+    set activated to rsi_cycle_steps_activated(database and run)
+    if activated >= max_steps:
+        return ["deny","{\"reason\":\"cycle-max-steps-reached\",\"direction\":\"All budgeted steps in this RSI cycle have already activated. Close out and report to the user.\"}"]
+    set submitted to rsi_cycle_steps_submitted(database and run)
+    set on_fail to rsi_cycle_str_field(env_json and "on_failure")
+    set max_submissions to max_steps
+    if on_fail equals "retry_once":
+        set max_submissions to max_steps * 2
+    if submitted >= max_submissions:
+        return ["deny","{\"reason\":\"cycle-submission-cap-reached\",\"direction\":\"Cycle submission budget is exhausted. Stop submitting candidates and report to the user.\"}"]
+    set req_tokens to provider_json_tokens(resolved_request)
+    if req_tokens equals 0:
+        return ["deny","{\"reason\":\"invalid-request\"}"]
+    set changes to provider_items(req_tokens and provider_member(req_tokens and 0 and "changes"))
+    if changes equals 0 or else length_list(changes) equals 0:
+        return ["deny","{\"reason\":\"invalid-request\"}"]
+    for each change in changes:
+        set path to provider_value(req_tokens and provider_member(req_tokens and change and "path"))
+        if rsi_cycle_path_excluded(path) equals 1:
+            set emsg to concat("{\"reason\":\"path-excluded-from-cycles\",\"path\":" and concat(provider_quote(path) and ",\"direction\":\"This path is in the compiled-in cycle exclusion list (gating/security/rights/redaction/core-loop/prompt-assembly). It can only be changed via a standalone single-approval self_improve run outside any cycle.\"}"))
+            return ["deny",emsg]
+        if rsi_cycle_path_allowed(env_json and path) equals 0:
+            set amsg to concat("{\"reason\":\"path-not-in-cycle-envelope\",\"path\":" and concat(provider_quote(path) and ",\"direction\":\"This path is outside allowed_paths declared when the cycle opened. Cycles cannot expand scope mid-run.\"}"))
+            return ["deny",amsg]
+    return ["allow"]
+
+define rsi_cycle_status_json with database as Int and run as Str returning Str:
+    set env_json to rsi_cycle_read_envelope(database and run)
+    if string_length(env_json) equals 0:
+        return "{\"status\":\"no-active-cycle\",\"audience\":\"public-system\"}"
+    set closed to rsi_cycle_is_closed(database and run)
+    set closed_reason to rsi_cycle_closed_reason(database and run)
+    set max_steps to rsi_cycle_int_field(env_json and "max_steps")
+    set expires_ms to rsi_cycle_int_field(env_json and "expires_unix_ms")
+    set activated to rsi_cycle_steps_activated(database and run)
+    set submitted to rsi_cycle_steps_submitted(database and run)
+    set remaining to max_steps - activated
+    if remaining < 0:
+        set remaining to 0
+    set expired to 0
+    if expires_ms <= 0 or else ep_time_now_ms() > expires_ms:
+        set expired to 1
+    set build_sha to ptr_to_str(get_env("ECHO_RUNTIME_BUILD_SHA256"))
+    set out to "{\"status\":\"ok\",\"audience\":\"public-system\",\"active\":"
+    if closed equals 0 and expired equals 0 and remaining > 0:
+        set out to concat(out and "true")
+    else:
+        set out to concat(out and "false")
+    set closed_bool to "false"
+    if closed equals 1:
+        set closed_bool to "true"
+    set exp_bool to "false"
+    if expired equals 1:
+        set exp_bool to "true"
+    set out to concat(out and concat(",\"closed\":" and closed_bool))
+    set out to concat(out and concat(",\"closed_reason\":" and provider_quote(closed_reason)))
+    set out to concat(out and concat(",\"expired\":" and exp_bool))
+    set out to concat(out and concat(",\"steps_activated\":" and int_to_string(activated)))
+    set out to concat(out and concat(",\"steps_submitted\":" and int_to_string(submitted)))
+    set out to concat(out and concat(",\"max_steps\":" and int_to_string(max_steps)))
+    set out to concat(out and concat(",\"steps_remaining\":" and int_to_string(remaining)))
+    set out to concat(out and concat(",\"live_runtime_build_sha256\":" and provider_quote(build_sha)))
+    set out to concat(out and concat(",\"envelope\":" and concat(env_json and "}")))
+    return out
+
+define rsi_cycle_execute with database as Int and run as Str and call_id as Str and arguments as Str returning Str:
+    if tool_policy_allows(database and run and call_id and "rsi_cycle") equals 0:
+        return "{\"audience\":\"public-system\",\"status\":\"not-authorized\",\"effects\":\"none\"}"
+    if not (ptr_to_str(get_env("ECHO_RSI_ENABLED")) equals "1"):
+        return "{\"audience\":\"public-system\",\"status\":\"controller-not-installed\",\"effects\":\"none\"}"
+    set tokens to provider_json_tokens(arguments)
+    if tokens equals 0 or else provider_unique_objects(tokens) equals 0 or else not (provider_kind(tokens and 0) equals "{"):
+        return "{\"audience\":\"public-system\",\"status\":\"invalid-arguments\",\"effects\":\"none\"}"
+    set op_field to provider_member(tokens and 0 and "operation")
+    if not (provider_kind(tokens and op_field) equals "string"):
+        return "{\"audience\":\"public-system\",\"status\":\"invalid-arguments\",\"effects\":\"none\"}"
+    set op to provider_value(tokens and op_field)
+    if op equals "status":
+        return rsi_cycle_status_json(database and run)
+    set row to agent_run_read(database and run)
+    if row equals 0:
+        return "{\"audience\":\"public-system\",\"status\":\"run-unavailable\",\"effects\":\"none\"}"
+    set session to archive_list_text(row and 0)
+    if op equals "close":
+        set env_json to rsi_cycle_read_envelope(database and run)
+        if string_length(env_json) equals 0:
+            return "{\"audience\":\"public-system\",\"status\":\"no-active-cycle\",\"effects\":\"none\"}"
+        set reason to "closed-by-agent"
+        set r_field to provider_member(tokens and 0 and "reason")
+        if provider_kind(tokens and r_field) equals "string" and string_length(string_trim(provider_value(tokens and r_field))) > 0:
+            set reason to provider_value(tokens and r_field)
+        set ev_id to concat(run and concat(":rsi_cycle:close:" and call_id))
+        if rsi_cycle_close_record(database and session and run and ev_id and reason) is not equal to 0:
+            return "{\"audience\":\"public-system\",\"status\":\"archive-error\",\"effects\":\"none\"}"
+        return concat("{\"audience\":\"public-system\",\"status\":\"cycle-closed\",\"reason\":" and concat(provider_quote(reason) and "}"))
+    if not (op equals "open"):
+        return "{\"audience\":\"public-system\",\"status\":\"invalid-operation\",\"effects\":\"none\"}"
+    set existing to rsi_cycle_read_envelope(database and run)
+    if string_length(existing) > 0:
+        return "{\"audience\":\"public-system\",\"status\":\"cycle-already-open\",\"effects\":\"none\",\"direction\":\"A cycle envelope is already bound to this run and cannot be widened or replaced.\"}"
+    set goal_field to provider_member(tokens and 0 and "target_end_state")
+    if not (provider_kind(tokens and goal_field) equals "string") or else string_length(string_trim(provider_value(tokens and goal_field))) equals 0:
+        return "{\"audience\":\"public-system\",\"status\":\"invalid-target-end-state\",\"effects\":\"none\"}"
+    set goal to provider_value(tokens and goal_field)
+    set steps_field to provider_member(tokens and 0 and "max_steps")
+    if not (provider_kind(tokens and steps_field) equals "number"):
+        return "{\"audience\":\"public-system\",\"status\":\"invalid-max-steps\",\"effects\":\"none\"}"
+    set max_steps to http_decimal(provider_value(tokens and steps_field))
+    if max_steps < 1 or else max_steps > 8:
+        return "{\"audience\":\"public-system\",\"status\":\"invalid-max-steps\",\"effects\":\"none\",\"direction\":\"max_steps must be an integer between 1 and 8.\"}"
+    set ttl_min to 360
+    set ttl_field to provider_member(tokens and 0 and "ttl_minutes")
+    if ttl_field >= 0:
+        if not (provider_kind(tokens and ttl_field) equals "number"):
+            return "{\"audience\":\"public-system\",\"status\":\"invalid-ttl\",\"effects\":\"none\"}"
+        set ttl_min to http_decimal(provider_value(tokens and ttl_field))
+        if ttl_min < 5 or else ttl_min > 720:
+            return "{\"audience\":\"public-system\",\"status\":\"invalid-ttl\",\"effects\":\"none\",\"direction\":\"ttl_minutes must be between 5 and 720 (12 hours max).\"}"
+    set on_fail to "halt"
+    set fail_field to provider_member(tokens and 0 and "on_failure")
+    if fail_field >= 0:
+        if not (provider_kind(tokens and fail_field) equals "string"):
+            return "{\"audience\":\"public-system\",\"status\":\"invalid-on-failure\",\"effects\":\"none\"}"
+        set on_fail to provider_value(tokens and fail_field)
+        if not (on_fail equals "halt" or else on_fail equals "retry_once"):
+            return "{\"audience\":\"public-system\",\"status\":\"invalid-on-failure\",\"effects\":\"none\",\"direction\":\"on_failure must be halt or retry_once.\"}"
+    set paths to provider_items(tokens and provider_member(tokens and 0 and "allowed_paths"))
+    if paths equals 0 or else length_list(paths) equals 0 or else length_list(paths) > 32:
+        return "{\"audience\":\"public-system\",\"status\":\"invalid-allowed-paths\",\"effects\":\"none\"}"
+    set paths_json to create_builder()
+    set added to builder_append(paths_json and "[")
+    set p_idx to 0
+    for each p_tok in paths:
+        if not (provider_kind(tokens and p_tok) equals "string"):
+            return "{\"audience\":\"public-system\",\"status\":\"invalid-allowed-paths\",\"effects\":\"none\"}"
+        set entry to provider_value(tokens and p_tok)
+        if rsi_cycle_prefix_safe(entry) equals 0:
+            return concat("{\"audience\":\"public-system\",\"status\":\"unsafe-or-excluded-path\",\"effects\":\"none\",\"path\":" and concat(provider_quote(entry) and ",\"direction\":\"allowed_paths entries must be exact app/.../*.ep files or safe app/<subdir>/ prefixes that do not overlap compiled-in excluded security/gating/prompt-assembly paths (for example use app/context/qol_config.ep or app/audit/, not app/ or app/context/).\"}"))
+        if p_idx > 0:
+            set added to builder_append(paths_json and ",")
+        set added to builder_append(paths_json and provider_quote(entry))
+        set p_idx to p_idx + 1
+    set added to builder_append(paths_json and "]")
+    set now_ms to ep_time_now_ms()
+    set expires_ms to now_ms + (ttl_min * 60000)
+    set env_payload to concat("{\"run_id\":" and provider_quote(run))
+    set env_payload to concat(env_payload and concat(",\"target_end_state\":" and provider_quote(goal)))
+    set env_payload to concat(env_payload and concat(",\"allowed_paths\":" and ptr_to_str(builder_to_string(paths_json))))
+    set env_payload to concat(env_payload and concat(",\"max_steps\":" and int_to_string(max_steps)))
+    set env_payload to concat(env_payload and concat(",\"opened_unix_ms\":" and int_to_string(now_ms)))
+    set env_payload to concat(env_payload and concat(",\"expires_unix_ms\":" and int_to_string(expires_ms)))
+    set env_payload to concat(env_payload and concat(",\"on_failure\":" and concat(provider_quote(on_fail) and "}")))
+    set ev_id to concat(run and ":rsi_cycle:envelope")
+    if archive_read_event(database and ev_id) is not equal to 0:
+        return "{\"audience\":\"public-system\",\"status\":\"cycle-already-open\",\"effects\":\"none\"}"
+    if archive_append(database and session and ev_id and "rsi_cycle_envelope" and env_payload and concat("unix-ms:" and int_to_string(now_ms))) is not equal to 0:
+        return "{\"audience\":\"public-system\",\"status\":\"archive-error\",\"effects\":\"none\"}"
+    return concat("{\"audience\":\"public-system\",\"status\":\"cycle-opened\",\"envelope\":" and concat(env_payload and "}"))
+
+define rsi_cycle_schema returning Str:
+    return "{\"type\":\"function\",\"function\":{\"name\":\"rsi_cycle\",\"description\":\"Admin: manage a bounded cyclical RSI plan bound to this authorized run so multiple self_improve steps can chain automatically across reboots. Call operation=open BEFORE submitting step 1 with explicit target_end_state, allowed_paths (exact app/.../*.ep files or safe app/<subdir>/ prefixes; compiled-in security/gating/consent/redaction/prompt-assembly paths are strictly excluded and must remain single-approval outside any cycle), max_steps (1-8), optional ttl_minutes (5-720, default 360), and optional on_failure (halt default, or retry_once). Keep later steps pending in task_checklist when queuing step k so post-reboot continuation wakes you automatically on the newly activated release. After each reboot, re-read live source files for fresh before_sha256 before submitting step k+1. Note: self_improve only accepts app/.../*.ep paths. Call operation=status to inspect progress or operation=close to end a cycle early.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"operation\":{\"type\":\"string\",\"enum\":[\"open\",\"status\",\"close\"]},\"target_end_state\":{\"type\":\"string\"},\"allowed_paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"max_steps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":8},\"ttl_minutes\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":720},\"on_failure\":{\"type\":\"string\",\"enum\":[\"halt\",\"retry_once\"]},\"reason\":{\"type\":\"string\"}},\"required\":[\"operation\"],\"additionalProperties\":false}}}"

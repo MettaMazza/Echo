@@ -5,6 +5,42 @@ import "../feedback"
 import "../retained_text"
 import "run_state"
 import "../providers/local_chat"
+import "../jobs/task_checklist"
+
+# Prevent a plain-text mid-task status update (zero tool calls) from prematurely
+# closing a run while assigned task_checklist items are still pending or an
+# rsi_failure_feedback wake awaits resubmission. Legitimate exits remain open:
+# active delegated children, in-flight rsi_candidate_request awaiting controller
+# admission, explicit user_guidance stops, completed/absent checklists, or >=2
+# consecutive recoveries without intervening progress.
+define agent_pending_checklist_continuation with database as Int and run as Str returning Int:
+    if run_authority_allows(database and run and "user") equals 0 or else task_checklist_child(database and run) equals 1:
+        return 0
+    set cl_state to task_checklist_state(database and run)
+    set enforce to 0
+    if cl_state equals "pending":
+        set enforce to 1
+    else if cl_state equals "revise":
+        set rsi_pending to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_events g WHERE g.kind IN ('rsi_failure_feedback','rsi_cycle_continue') AND json_extract(g.payload,'$.run_id')=?1 AND NOT EXISTS(SELECT 1 FROM echo_events c WHERE c.kind='rsi_candidate_request' AND json_extract(c.payload,'$.run_id')=?1 AND c.sequence>g.sequence) AND NOT EXISTS(SELECT 1 FROM echo_events cl WHERE cl.kind='rsi_cycle_closed' AND json_extract(cl.payload,'$.run_id')=?1 AND cl.sequence>g.sequence) AND NOT EXISTS(SELECT 1 FROM echo_events u WHERE u.kind='user_guidance' AND json_extract(u.payload,'$.run_id')=?1 AND u.sequence>g.sequence);" and [run]))
+        if archive_list_text(rsi_pending and 0) equals "found" and not (archive_list_text(rsi_pending and 1) equals "0"):
+            set enforce to 1
+    if enforce equals 0:
+        return 0
+    set del_schema to history_collect_one(archive_prepare(database and "SELECT name FROM sqlite_master WHERE name='echo_delegations';"))
+    if archive_list_text(del_schema and 0) equals "found":
+        set active_children to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_delegations d JOIN echo_runs r ON r.run=d.child WHERE d.parent=?1 AND r.state NOT IN ('completed','failed','cancelled','waiting');" and [run]))
+        if not (archive_list_text(active_children and 0) equals "found") or else not (archive_list_text(active_children and 1) equals "0"):
+            return 0
+    set inflight_rsi to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_events c WHERE c.kind='rsi_candidate_request' AND json_extract(c.payload,'$.run_id')=?1 AND NOT EXISTS(SELECT 1 FROM echo_events f WHERE f.kind IN ('rsi_failure_feedback','rsi_followup_outcome','rsi_cycle_continue') AND json_extract(f.payload,'$.run_id')=?1 AND f.sequence>c.sequence);" and [run]))
+    if not (archive_list_text(inflight_rsi and 0) equals "found") or else not (archive_list_text(inflight_rsi and 1) equals "0"):
+        return 0
+    set consecutive to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_events e WHERE e.kind='agent_recovered' AND json_extract(e.payload,'$.run_id')=?1 AND json_extract(e.payload,'$.reason')='pending-checklist-continuation' AND e.sequence>COALESCE((SELECT MAX(p.sequence) FROM echo_events p WHERE p.kind IN ('tool_call','task_checklist','user_guidance','delegation_results','rsi_failure_feedback','rsi_cycle_continue') AND json_extract(p.payload,'$.run_id')=?1),0);" and [run]))
+    if not (archive_list_text(consecutive and 0) equals "found"):
+        return 0
+    if string_to_int(archive_list_text(consecutive and 1)) >= 2:
+        return 0
+    return 1
+
 
 define agent_event_envelope with run as Str and parent as Str returning Str:
     return concat("{\"run_id\":" and concat(provider_quote(run) and concat(",\"parent_event\":" and provider_quote(parent))))
@@ -47,6 +83,7 @@ define agent_generation_publish with database as Int and run as Str and session 
         set next_state to "tools"
     set empty_reply to 0
     set protocol_reply to 0
+    set pending_checklist_reply to 0
     set visible to string_trim(archive_list_text(choice and 1))
     if length_list(calls) equals 0 and string_length(visible) >= 11 and ptr_to_str(substring(visible and 0 and 11)) equals "<tool_call>" and string_contains(visible and "<function="):
         set protocol_reply to 1
@@ -70,6 +107,10 @@ define agent_generation_publish with database as Int and run as Str and session 
         if archive_list_text(prior and 0) equals "found":
             set kind to "agent_failure"
             set next_state to "failed"
+    if length_list(calls) equals 0 and empty_reply equals 0 and protocol_reply equals 0 and agent_pending_checklist_continuation(database and run) equals 1:
+        set pending_checklist_reply to 1
+        set kind to "agent_recovered"
+        set next_state to "ready"
     set event to concat(request and ":response")
     set payload to agent_event_envelope(run and request)
     set payload to concat(payload and concat(",\"choice_index\":" and provider_quote(choice_index)))
@@ -80,6 +121,8 @@ define agent_generation_publish with database as Int and run as Str and session 
         set payload to concat(payload and ",\"reason\":\"empty-model-response\",\"recovery\":\"The provider ended without visible text or tool calls. Original traces and completed tool results are retained.\"")
     if protocol_reply equals 1:
         set payload to concat(payload and ",\"reason\":\"unparsed-tool-response\",\"recovery\":\"The provider returned tool protocol as reply text. No calls from that text were executed. Original traces and completed work are retained. Retry with the structured tool channel or return the completed report.\"")
+    if pending_checklist_reply equals 1:
+        set payload to concat(payload and ",\"reason\":\"pending-checklist-continuation\",\"recovery\":\"Checklist items remain pending with no active delegated child or in-flight RSI request. Continue executing pending items with tool calls rather than returning plain-text progress.\"")
     set payload to concat(payload and ",\"tool_calls\":[")
     set events to create_list()
     # Publication is one commit: originals, the complete tool ledger batch and
@@ -137,6 +180,40 @@ define agent_generation_publish with database as Int and run as Str and session 
 # One generation within the persistent ReAct run. No iteration counter or turn
 # cap is imposed here. A tool dispatcher supplies observations before the next
 # generation; the context builder supplies the complete token-budgeted request.
+# Classify transient local loopback transport drops and 5xx reload statuses
+# (e.g., llama-server restarting after Jetsam/maintenance). Never classify
+# cancellation, 4xx semantic rejections, malformed JSON, or archive failures.
+define agent_local_transient_status with database as Int and session as Str and request as Str and status as Str returning Int:
+    if status equals "incomplete" or else status equals "connect-error" or else status equals "eof" or else status equals "error" or else status equals "read-error" or else status equals "write-error":
+        return 1
+    if status equals "http-error":
+        set row to history_collect_one(checkpoint_prepare(database and "SELECT CAST(COALESCE(json_extract(payload,'$.status'),0) AS TEXT) FROM echo_events WHERE session=?1 AND event=?2 AND kind='provider_response_head' AND json_valid(payload) LIMIT 1;" and [session,concat(request and ":http")]))
+        if archive_list_text(row and 0) equals "found":
+            set code to archive_list_text(row and 1)
+            if code equals "500" or else code equals "502" or else code equals "503" or else code equals "504":
+                return 1
+        return 0
+    if status equals "incomplete-response":
+        set row to history_collect_one(checkpoint_prepare(database and "SELECT COALESCE(json_extract(payload,'$.transport'),'') FROM echo_events WHERE session=?1 AND kind='provider_stream_end' AND json_valid(payload) AND json_extract(payload,'$.request_event')=?2 ORDER BY sequence DESC LIMIT 1;" and [session,request]))
+        if archive_list_text(row and 0) equals "found":
+            set tr to archive_list_text(row and 1)
+            if tr equals "eof" or else tr equals "error" or else tr equals "incomplete" or else tr equals "read-error":
+                return 1
+        return 0
+    return 0
+
+define agent_transient_provider_recover with database as Int and run as Str and session as Str and request as Str and status as Str returning Int:
+    set consecutive to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_events e WHERE e.kind='agent_recovered' AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?1 AND json_extract(e.payload,'$.reason')='transient-local-provider-restart' AND e.sequence>COALESCE((SELECT MAX(p.sequence) FROM echo_events p WHERE p.kind IN ('user','assistant_tool_calls','agent_observation','user_guidance','task_checklist','delegation_results','rsi_failure_feedback','rsi_cycle_continue') AND ((json_valid(p.payload) AND json_extract(p.payload,'$.run_id')=?1) OR p.event=(SELECT objective_event FROM echo_runs WHERE run=?1))),0);" and [run]))
+    if not (archive_list_text(consecutive and 0) equals "found"):
+        return 1
+    if string_to_int(archive_list_text(consecutive and 1)) >= 12:
+        return 1
+    set event to concat(request and ":transient-retry")
+    set payload to concat(agent_event_envelope(run and request) and concat(",\"reason\":\"transient-local-provider-restart\",\"status\":" and concat(provider_quote(status) and "}")))
+    if archive_append(database and session and event and "agent_recovered" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0:
+        return 1
+    return agent_run_transition(database and run and "generating" and request and "ready" and event)
+
 define agent_generate_local_at with database as Int and run as Str and expected_parent as Str and request as Str and body as Str and port as Int and path as Str and cancellation_reader as Int and read_size as Int and choice_index as Str returning Int:
     set row to agent_run_read(database and run)
     if row equals 0:
@@ -157,6 +234,8 @@ define agent_generate_local_at with database as Int and run as Str and expected_
     if status equals "guidance-interrupted":
         return agent_guidance_recover(database and run and session and request)
     if not (status equals "complete"):
+        if agent_local_transient_status(database and session and request and status) equals 1 and agent_transient_provider_recover(database and run and session and request and status) equals 0:
+            return 2
         set failed to agent_generation_fail(database and run and session and request and status)
         return 1
     set published to agent_generation_publish(database and run and session and request and get_list(response and 1) and choice_index)

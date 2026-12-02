@@ -162,8 +162,13 @@ define memory_semantic_index with database as Int and run as Str returning Int:
 # Derived indexing must never create a recall gap.
 # Rank normalized vectors by cosine similarity. One strongest passage per
 # claim, then admit the high-relevance tail of this query's score distribution
-# (above the configured standard-deviation threshold). This is a relevance criterion, not
-# a fixed top-k/token cap. Equal scores do not bulk-admit the whole collection.
+# (above the configured standard-deviation threshold) that also clears the
+# absolute configured relevance_minimum. The relative threshold alone selected
+# a large tail even when the whole distribution was low-relevance, because
+# every query has its own best scores; the absolute minimum admits relevance
+# instead of only relative peaks, and it leaves standing records and unindexed
+# originals untouched. This is a relevance criterion, not a fixed top-k/token
+# cap. Equal scores do not bulk-admit the whole collection.
 define memory_semantic_select with database as Int and run as Str and claims as Str returning Str:
     # Preserve not-yet-indexed authorized originals during asynchronous indexing.
     set config to memory_semantic_config()
@@ -175,10 +180,22 @@ define memory_semantic_select with database as Int and run as Str and claims as 
     set model to ""
     set vector to "[]"
     set relevance_sigma to "2"
+    set relevance_floor to "0.3"
     if config is not equal to 0:
         set configured_sigma to provider_index(config and provider_member(config and 0 and "relevance_standard_deviations"))
         if string_length(configured_sigma) > 0:
             set relevance_sigma to configured_sigma
+        set configured_floor to provider_index(config and provider_member(config and 0 and "relevance_minimum"))
+        if string_length(configured_floor) > 0:
+            set relevance_floor to configured_floor
+        set tail_cap_records to "0"
+        set configured_tail_records to provider_index(config and provider_member(config and 0 and "recall_tail_max_records"))
+        if string_length(configured_tail_records) > 0:
+            set tail_cap_records to configured_tail_records
+        set tail_cap_characters to "0"
+        set configured_tail_characters to provider_index(config and provider_member(config and 0 and "recall_tail_max_characters"))
+        if string_length(configured_tail_characters) > 0:
+            set tail_cap_characters to configured_tail_characters
         set model to provider_value(config and provider_member(config and 0 and "model_sha256"))
         set owner to agent_run_read(database and run)
         set objective to archive_read_event(database and archive_list_text(owner and 1))
@@ -190,12 +207,26 @@ define memory_semantic_select with database as Int and run as Str and claims as 
             set cached to history_collect_one(checkpoint_prepare(database and "SELECT vector FROM echo_recall_vectors WHERE model=?1 AND digest=?2;" and parameters))
             if archive_list_text(cached and 0) equals "found":
                 set vector to archive_list_text(cached and 1)
+    set active_speaker to ""
+    set has_authority to history_collect_one(archive_prepare(database and "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_run_authority';"))
+    if archive_list_text(has_authority and 0) equals "found":
+        set speaker_row to history_collect_one(checkpoint_prepare(database and "SELECT principal FROM echo_run_authority WHERE run=?1 LIMIT 1;" and [run]))
+        if archive_list_text(speaker_row and 0) equals "found":
+            set active_speaker to archive_list_text(speaker_row and 1)
     set parameters to create_list()
     set added to append_list(parameters and claims)
     set added to append_list(parameters and model)
     set added to append_list(parameters and vector)
     set added to append_list(parameters and relevance_sigma)
-    set row to history_collect_one(checkpoint_prepare(database and "WITH candidates AS MATERIALIZED (SELECT value AS item FROM json_each(?1)), q AS MATERIALIZED (SELECT key,CAST(value AS REAL) AS value FROM json_each(?3)), scored AS MATERIALIZED (SELECT c.item,p.passage,(SELECT SUM(CAST(d.value AS REAL)*q.value) FROM json_each(v.vector) d JOIN q ON q.key=d.key) AS score FROM candidates c JOIN echo_recall_passages p ON p.quotation=json_extract(c.item,'$.quotation') JOIN echo_recall_vectors v ON v.model=?2 AND v.digest=p.digest), ordered AS (SELECT *,row_number() OVER (PARTITION BY json_extract(item,'$.id') ORDER BY score DESC,passage) AS rank FROM scored), best AS MATERIALIZED (SELECT * FROM ordered WHERE rank=1), stats AS (SELECT COUNT(*) AS count,AVG(score) AS mean,AVG(score*score)-AVG(score)*AVG(score) AS variance FROM best), selected AS (SELECT item FROM candidates WHERE NOT EXISTS (SELECT 1 FROM echo_recall_indexed i WHERE i.model=?2 AND i.quotation=json_extract(item,'$.quotation')) UNION SELECT item FROM candidates WHERE json_extract(item,'$.source_kind')='user' AND json_extract(item,'$.category') IN ('preference','correction','relationship') UNION SELECT json_set(item,'$.quotation',passage) FROM best,stats WHERE (count=1 OR (score>mean AND (score-mean)*(score-mean)>=MAX(variance,0)*MIN(CAST(?4 AS REAL)*CAST(?4 AS REAL),count-1))) AND NOT (json_extract(item,'$.source_kind')='user' AND json_extract(item,'$.category') IN ('preference','correction','relationship'))) SELECT COALESCE(json_group_array(json(item)),'[]') FROM (SELECT item FROM selected ORDER BY json_extract(item,'$.source_sequence'),json_extract(item,'$.id'));" and parameters))
+    set added to append_list(parameters and relevance_floor)
+    set added to append_list(parameters and active_speaker)
+    set added to append_list(parameters and tail_cap_records)
+    set added to append_list(parameters and tail_cap_characters)
+    set has_udf to history_collect_one(archive_prepare(database and "SELECT 1 FROM pragma_function_list WHERE name='ep_json_dot' LIMIT 1;"))
+    set select_query to "WITH candidates AS MATERIALIZED (SELECT value AS item FROM json_each(?1)), q AS MATERIALIZED (SELECT key,CAST(value AS REAL) AS value FROM json_each(?3)), scored AS MATERIALIZED (SELECT c.item,p.passage,(SELECT SUM(CAST(d.value AS REAL)*q.value) FROM json_each(v.vector) d JOIN q ON q.key=d.key) AS score FROM candidates c JOIN echo_recall_passages p ON p.quotation=json_extract(c.item,'$.quotation') JOIN echo_recall_vectors v ON v.model=?2 AND v.digest=p.digest), ordered AS (SELECT *,row_number() OVER (PARTITION BY json_extract(item,'$.id') ORDER BY score DESC,passage) AS rank FROM scored), best AS MATERIALIZED (SELECT * FROM ordered WHERE rank=1), stats AS (SELECT COUNT(*) AS count,AVG(score) AS mean,AVG(score*score)-AVG(score)*AVG(score) AS variance FROM best), sem_hits AS (SELECT json_set(item,'$.quotation',passage) AS item,passage,score FROM best,stats WHERE ((count=1 OR (score>mean AND (score-mean)*(score-mean)>=MAX(variance,0)*MIN(CAST(?4 AS REAL)*CAST(?4 AS REAL),count-1))) AND score>=CAST(?5 AS REAL)) AND NOT (json_extract(item,'$.source_kind')='user' AND (json_extract(item,'$.category')='correction' OR (json_extract(item,'$.category') IN ('preference','relationship') AND (?6='' OR COALESCE(json_extract(item,'$.source_speaker'),'')='' OR json_extract(item,'$.source_speaker')=?6))))), sem_dedup AS (SELECT item,row_number() OVER (PARTITION BY COALESCE(json_extract(item,'$.source_event'),''),passage ORDER BY score DESC,json_extract(item,'$.id')) AS drank,score,passage FROM sem_hits), sem_budget AS (SELECT item,arn,cw FROM (SELECT item,score,ROW_NUMBER() OVER (ORDER BY score DESC,json_extract(item,'$.id')) AS arn,SUM(length(passage)) OVER (ORDER BY score DESC,json_extract(item,'$.id') ROWS UNBOUNDED PRECEDING) AS cw FROM sem_dedup WHERE drank=1) WHERE (CAST(?7 AS INTEGER)=0 OR arn<=CAST(?7 AS INTEGER)) AND (CAST(?8 AS INTEGER)=0 OR cw<=CAST(?8 AS INTEGER))), selected AS (SELECT item FROM candidates WHERE NOT EXISTS (SELECT 1 FROM echo_recall_indexed i WHERE i.model=?2 AND i.quotation=json_extract(item,'$.quotation')) UNION SELECT item FROM candidates WHERE json_extract(item,'$.source_kind')='user' AND (json_extract(item,'$.category')='correction' OR (json_extract(item,'$.category') IN ('preference','relationship') AND (?6='' OR COALESCE(json_extract(item,'$.source_speaker'),'')='' OR json_extract(item,'$.source_speaker')=?6))) UNION SELECT item FROM sem_budget) SELECT COALESCE(json_group_array(json(item)),'[]') FROM (SELECT item FROM selected ORDER BY json_extract(item,'$.source_sequence'),json_extract(item,'$.id'));"
+    if archive_list_text(has_udf and 0) equals "found":
+        set select_query to "WITH candidates AS MATERIALIZED (SELECT value AS item FROM json_each(?1)), distinct_digests AS MATERIALIZED (SELECT DISTINCT p.digest FROM candidates c JOIN echo_recall_passages p ON p.quotation=json_extract(c.item,'$.quotation')), vec_scores AS MATERIALIZED (SELECT v.digest,ep_json_dot(v.vector,?3) AS score FROM distinct_digests dd JOIN echo_recall_vectors v ON v.model=?2 AND v.digest=dd.digest), scored AS MATERIALIZED (SELECT c.item,p.passage,vs.score FROM candidates c JOIN echo_recall_passages p ON p.quotation=json_extract(c.item,'$.quotation') JOIN vec_scores vs ON vs.digest=p.digest), ordered AS (SELECT *,row_number() OVER (PARTITION BY json_extract(item,'$.id') ORDER BY score DESC,passage) AS rank FROM scored), best AS MATERIALIZED (SELECT * FROM ordered WHERE rank=1), stats AS (SELECT COUNT(*) AS count,AVG(score) AS mean,AVG(score*score)-AVG(score)*AVG(score) AS variance FROM best), sem_hits AS (SELECT json_set(item,'$.quotation',passage) AS item,passage,score FROM best,stats WHERE ((count=1 OR (score>mean AND (score-mean)*(score-mean)>=MAX(variance,0)*MIN(CAST(?4 AS REAL)*CAST(?4 AS REAL),count-1))) AND score>=CAST(?5 AS REAL)) AND NOT (json_extract(item,'$.source_kind')='user' AND (json_extract(item,'$.category')='correction' OR (json_extract(item,'$.category') IN ('preference','relationship') AND (?6='' OR COALESCE(json_extract(item,'$.source_speaker'),'')='' OR json_extract(item,'$.source_speaker')=?6))))), sem_dedup AS (SELECT item,row_number() OVER (PARTITION BY COALESCE(json_extract(item,'$.source_event'),''),passage ORDER BY score DESC,json_extract(item,'$.id')) AS drank,score,passage FROM sem_hits), sem_budget AS (SELECT item,arn,cw FROM (SELECT item,score,ROW_NUMBER() OVER (ORDER BY score DESC,json_extract(item,'$.id')) AS arn,SUM(length(passage)) OVER (ORDER BY score DESC,json_extract(item,'$.id') ROWS UNBOUNDED PRECEDING) AS cw FROM sem_dedup WHERE drank=1) WHERE (CAST(?7 AS INTEGER)=0 OR arn<=CAST(?7 AS INTEGER)) AND (CAST(?8 AS INTEGER)=0 OR cw<=CAST(?8 AS INTEGER))), selected AS (SELECT item FROM candidates WHERE NOT EXISTS (SELECT 1 FROM echo_recall_indexed i WHERE i.model=?2 AND i.quotation=json_extract(item,'$.quotation')) UNION SELECT item FROM candidates WHERE json_extract(item,'$.source_kind')='user' AND (json_extract(item,'$.category')='correction' OR (json_extract(item,'$.category') IN ('preference','relationship') AND (?6='' OR COALESCE(json_extract(item,'$.source_speaker'),'')='' OR json_extract(item,'$.source_speaker')=?6))) UNION SELECT item FROM sem_budget) SELECT COALESCE(json_group_array(json(item)),'[]') FROM (SELECT item FROM selected ORDER BY json_extract(item,'$.source_sequence'),json_extract(item,'$.id'));"
+    set row to history_collect_one(checkpoint_prepare(database and select_query and parameters))
     if archive_list_text(row and 0) equals "found":
         return archive_list_text(row and 1)
     # Service/cache failure does not revert to injecting the full archive.

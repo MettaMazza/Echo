@@ -8,6 +8,7 @@ from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import time
 import sys
 import urllib.request
@@ -56,13 +57,32 @@ def discover(state, archive):
     state.commit()
 
 
+def _optional_port_unloaded(port):
+    if port == 8084:
+        try:
+            probe = subprocess.run(
+                ['/bin/launchctl', 'print', 'system/local.echo.omni'],
+                capture_output=True, timeout=3
+            )
+            return probe.returncode != 0
+        except OSError:
+            return False
+    return False
+
+
 def idle(config):
     # Fail closed on unavailable health/archives. Calls are localhost only.
     if config.get('maintenance') and Path(config['maintenance']).exists():
         return False
+    model_port = config.get('model_port')
     for port in config['ports']:
-        with urllib.request.urlopen(f'http://127.0.0.1:{port}/slots', timeout=1) as response:
-            slots = json.load(response)
+        try:
+            with urllib.request.urlopen(f'http://127.0.0.1:{port}/slots', timeout=1) as response:
+                slots = json.load(response)
+        except OSError:
+            if port != model_port and _optional_port_unloaded(port):
+                continue
+            raise
         if not slots or any(slot['is_processing'] for slot in slots):
             return False
     for archive in config['archives']:

@@ -1,0 +1,498 @@
+import "autonomy_summary"
+import "background_controller"
+import "../agent/generation"
+import "../rights/proposals"
+import "../lifecycle/rsi_preflight"
+import "../tools/rsi_cycle"
+
+# Automatic post-RSI lifecycle handler. When the protected RSI controller
+# writes a fresh terminal receipt in ECHO_RSI_STATUS_ROOT:
+# - On "activated-and-verified": wakes Echo once (tool-free) with the verified
+#   receipt and changed-file evidence, records an immutable assistant_final,
+#   and publishes the reboot & changes report to the originating Discord room.
+# - On failure: runs read-only compiler/preimage diagnostics on the submitted
+#   candidate, attaches exact compiler output, preimage mismatches, file tails,
+#   and status-specific corrective direction, and feeds it back into the
+#   originating run via an immutable rsi_failure_feedback event, transitioning
+#   completed -> ready (with NO artificial retry cap) so Echo re-enters her
+#   full tool loop, fixes every issue, verifies with workspace_build, and
+#   resubmits until activated-and-verified.
+
+define discord_rsi_followup_terminal with status as Str returning Int:
+    if string_length(status) equals 0:
+        return 0
+    if status equals "building-reviewing-qualifying" or else status equals "awaiting-idle" or else status equals "review:review-owner-busy":
+        return 0
+    return 1
+
+define discord_rsi_followup_direction with status as Str returning Str:
+    if status equals "candidate-build-failed":
+        return "The candidate failed compilation in rsi_controller. Inspect preflight_diagnostic.compiler_output and changed_files[].tail right now. If truncated on an escaped quote-colon literal (like \"{\\\"key\\\":\"), replace those literals with provider_quote(\"key\") (concat(\"{\" and concat(provider_quote(\"key\") and \":\"))) so JSON escaping cannot close early. Verify with workspace_build on app/discord_agent.ep and app/server.ep, then resubmit self_improve."
+    if status equals "candidate-preimage-mismatch" or else status equals "new-source-requires-zero-preimage" or else status equals "source-baseline-changed":
+        return "A before_sha256 did not match the currently active release source. Inspect preflight_diagnostic.actual_live_sha256, re-read the live file from the active release, rebase your edit onto its exact current bytes, and resubmit self_improve with the exact live before_sha256."
+    if status equals "qualification-failed" or else status equals "qualification-execution-failed":
+        return "The candidate compiled but failed one of the 5 frozen acceptance tests (test_rsi_request, test_rsi_admission, test_run_state, test_tool_ledger, test_delivery). Inspect how your changed modules interact with those tests, run workspace_build / test checks in your workspace, fix the regression, and resubmit self_improve."
+    if status equals "echo-rejected" or else status equals "echo-counterproposal" or else status equals "echo-consent-required" or else status equals "echo-consultation-required" or else string_index_of(status and "review:") equals 0:
+        return "Echo's independent review stage did not consent to the candidate manifest. Inspect controller_receipt.detail for the exact review rationale, address every issue, verify with workspace_build, and resubmit self_improve (use workspace_path + after_sha256 for large files)."
+    if status equals "observer:invalid-verdict" or else status equals "observer:incomplete-response":
+        return "The independent Observer model returned an unparseable or incomplete audit format (not a policy rejection). Inspect controller_receipt.detail. Verify your diff is clean and concise and resubmit self_improve (use workspace_path + after_sha256)."
+    if string_index_of(status and "observer:") equals 0 or else string_index_of(status and "observer-") equals 0:
+        return "The independent Observer audit blocked or rejected the candidate. Inspect controller_receipt.detail carefully for the Observer's exact reason. Address every concern without weakening security, authority, memory-isolation, or immutability invariants, verify with workspace_build, and resubmit self_improve (use workspace_path + after_sha256)."
+    if string_index_of(status and "health-failed") equals 0:
+        return "The candidate activated briefly, failed live service health verification, and rolled back cleanly to the previous release. Inspect startup and request-handling paths touched by your change, fix the runtime regression, verify with workspace_build, and resubmit self_improve."
+    return "Inspect controller_receipt.status, preflight_diagnostic, and changed_files below. Diagnose the exact cause in your workspace, fix every issue, verify with workspace_build, and resubmit self_improve."
+
+define discord_rsi_followup_read_status with request_event as Str returning List:
+    if string_length(request_event) is not equal to 76 or else not (substring(request_event and 0 and 12) equals "rsi-request:"):
+        return history_status("invalid")
+    set suffix to substring(request_event and 12 and 64)
+    if protected_digest_valid(suffix) equals 0:
+        return history_status("invalid")
+    set root to ptr_to_str(get_env("ECHO_RSI_STATUS_ROOT"))
+    if string_length(root) equals 0:
+        return history_status("unconfigured")
+    set path to concat(root and concat("/" and concat(suffix and ".json")))
+    if not file_exists(path):
+        return history_status("pending")
+    set raw_ptr to read_file(path)
+    if raw_ptr equals 0:
+        return history_status("unreadable")
+    set raw to ptr_to_str(raw_ptr)
+    set tokens to provider_json_tokens(raw)
+    if tokens equals 0 or else provider_unique_objects(tokens) equals 0:
+        return history_status("invalid")
+    set req_id to provider_value(tokens and provider_member(tokens and 0 and "request"))
+    set status to provider_value(tokens and provider_member(tokens and 0 and "status"))
+    set updated_text to provider_value(tokens and provider_member(tokens and 0 and "updated_unix_ms"))
+    if not (req_id equals request_event):
+        return history_status("mismatch")
+    if discord_rsi_followup_terminal(status) equals 0:
+        return history_status("pending")
+    set updated_ms to string_to_int(updated_text)
+    set now_ms to ep_time_now_ms()
+    if updated_ms <= 0 or else (now_ms > updated_ms and now_ms - updated_ms > 3600000):
+        return history_status("stale")
+    set result to history_status("ready")
+    set added to append_list(result and status)
+    set added to append_list(result and updated_text)
+    set added to append_list(result and raw)
+    return result
+
+define discord_rsi_followup_pending with database as Int returning List:
+    set root to ptr_to_str(get_env("ECHO_RSI_STATUS_ROOT"))
+    if string_length(root) equals 0:
+        return history_status("end")
+    set statement to archive_prepare(database and "SELECT e.event,json_extract(e.payload,'$.run_id') FROM echo_events e JOIN echo_runs r ON r.run=json_extract(e.payload,'$.run_id') WHERE e.kind='rsi_candidate_request' AND r.state IN ('completed','cancelled','failed') AND NOT EXISTS(SELECT 1 FROM echo_events done WHERE done.event=e.event||':rsi_followup:done') AND NOT EXISTS(SELECT 1 FROM echo_runs other WHERE other.session=r.session AND other.run<>r.run AND other.state NOT IN ('completed','cancelled','failed')) ORDER BY e.sequence DESC LIMIT 8;")
+    if statement equals 0:
+        return history_status("error")
+    set candidates to create_list()
+    set step to ep_sqlite3_step(statement)
+    repeat while step equals 100:
+        set pair to create_list()
+        set ev to concat(ptr_to_str(ep_sqlite3_column_text(statement and 0)) and "")
+        set rn to concat(ptr_to_str(ep_sqlite3_column_text(statement and 1)) and "")
+        set added to append_list(pair and ev)
+        set added to append_list(pair and rn)
+        set added to append_list(candidates and pair)
+        set step to ep_sqlite3_step(statement)
+    set closed to ep_sqlite3_finalize(statement)
+    if step is not equal to 101 or else closed is not equal to 0:
+        return history_status("error")
+    set index to 0
+    repeat while index < length_list(candidates):
+        set pair to get_list(candidates and index)
+        set req to archive_list_text(pair and 0)
+        set rn to archive_list_text(pair and 1)
+        set st to discord_rsi_followup_read_status(req)
+        if archive_list_text(st and 0) equals "ready":
+            set found to history_status("found")
+            set added to append_list(found and req)
+            set added to append_list(found and rn)
+            return found
+        set index to index + 1
+    return history_status("end")
+
+define discord_rsi_followup_dispatch with database as Int and arguments as List returning Int:
+    set pending to discord_rsi_followup_pending(database)
+    if not (archive_list_text(pending and 0) equals "found"):
+        return 0
+    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
+    if library equals 0:
+        return 0
+    set lock to compaction_lock_acquire(database and concat("rsi-followup:" and archive_list_text(pending and 1)) and library)
+    if lock < 0:
+        set closed to ep_dlclose(library)
+        return 0
+    set closed to net_close(lock)
+    set closed to ep_dlclose(library)
+    set command to create_list()
+    for each argument in arguments:
+        set added to append_list(command and ptr_to_str(argument))
+    set added to append_list(command and "--rsi-followup")
+    set added to append_list(command and archive_list_text(pending and 2))
+    set added to append_list(command and archive_list_text(pending and 1))
+    return discord_process_start(command and -1)
+
+define discord_rsi_followup_evidence with database as Int and request_event as Str and receipt_json as Str and status_text as Str and attempt as Int and retry_note as Str returning Str:
+    set build_sha to ptr_to_str(get_env("ECHO_RUNTIME_BUILD_SHA256"))
+    set diag_json to "null"
+    set direction to ""
+    if not (status_text equals "activated-and-verified"):
+        set direction to discord_rsi_followup_direction(status_text)
+        set req_row to history_collect_one(checkpoint_prepare(database and "SELECT json_extract(payload,'$.request') FROM echo_events WHERE event=?1 AND kind='rsi_candidate_request';" and [request_event]))
+        if archive_list_text(req_row and 0) equals "found" and string_length(archive_list_text(req_row and 1)) > 0:
+            set pf to rsi_preflight_check(archive_list_text(req_row and 1))
+            set pf_st to archive_list_text(pf and 0)
+            if pf_st equals "preimage-mismatch" or else pf_st equals "build-failed":
+                set diag_json to concat("{\"preflight_status\":" and concat(provider_quote(pf_st) and concat(",\"detail\":" and concat(archive_list_text(pf and 1) and "}"))))
+            else:
+                set diag_json to concat("{\"preflight_status\":" and concat(provider_quote(pf_st) and "}"))
+    set row to history_collect_one(checkpoint_prepare(database and "SELECT json_object('request_id',e.event,'run_id',json_extract(e.payload,'$.run_id'),'user_request',COALESCE((SELECT substr(u.payload,1,2000) FROM echo_runs r JOIN echo_events u ON u.event=r.objective_event WHERE r.run=json_extract(e.payload,'$.run_id') LIMIT 1),''),'task_checklist',COALESCE((SELECT substr(cl.payload,1,6000) FROM echo_events cl WHERE cl.kind='task_checklist' AND json_extract(cl.payload,'$.run_id')=json_extract(e.payload,'$.run_id') ORDER BY cl.sequence DESC LIMIT 1),''),'attempt',CAST(?4 AS INTEGER),'automatic_retry_note',?5,'corrective_direction',?6,'preflight_diagnostic',json(?7),'objective',substr(COALESCE(json_extract(e.payload,'$.request.objective'),''),1,2500),'changed_files',json(COALESCE((SELECT json_group_array(json_object('path',json_extract(c.value,'$.path'),'before_sha256',json_extract(c.value,'$.before_sha256'),'source_chars',length(COALESCE(json_extract(c.value,'$.source'),'')),'tail',substr(COALESCE(json_extract(c.value,'$.source'),''),-200))) FROM json_each(e.payload,'$.request.changes') c),'[]')),'controller_receipt',json(?2),'live_runtime_build_sha256',?3) FROM echo_events e WHERE e.event=?1 AND e.kind='rsi_candidate_request';" and [request_event,receipt_json,build_sha,int_to_string(attempt),retry_note,direction,diag_json]))
+    if not (archive_list_text(row and 0) equals "found"):
+        return ""
+    return archive_list_text(row and 1)
+
+define discord_rsi_followup_resume_on_failure with journal as Int and database as Int and run as Str and inbox as Str and request_event as Str and status_text as Str and receipt_json as Str returning Str:
+    set current to agent_run_read(database and run)
+    if current equals 0:
+        return "run-unavailable"
+    set session to archive_list_text(current and 0)
+    if not (archive_list_text(current and 2) equals "completed"):
+        return "run-not-completed"
+    if group_history_allows(database and session) equals 0 or else run_authority_allows(database and run and "user") equals 0 or else run_authority_allows(database and run and "admin") equals 0:
+        return "authority-unavailable"
+    set attempts_row to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_events WHERE kind='rsi_failure_feedback' AND json_extract(payload,'$.run_id')=?1;" and [run]))
+    if not (archive_list_text(attempts_row and 0) equals "found"):
+        return "database-error"
+    set prior_attempts to http_decimal(archive_list_text(attempts_row and 1))
+    set worker_check to history_collect_one(checkpoint_prepare(database and "SELECT status FROM echo_web_workers WHERE run=?1;" and [run]))
+    if archive_list_text(worker_check and 0) equals "error":
+        return "database-error"
+    if archive_list_text(worker_check and 0) equals "found" and not (archive_list_text(worker_check and 1) equals "completed" or else archive_list_text(worker_check and 1) equals "launch-failed"):
+        return "worker-not-resumable"
+    set attempt to prior_attempts + 1
+    set evidence to discord_rsi_followup_evidence(database and request_event and receipt_json and status_text and attempt and "auto-heal-retry")
+    if string_length(evidence) equals 0:
+        return "evidence-unavailable"
+    set checked to discord_redact_text(evidence)
+    if not (archive_list_text(checked and 0) equals "ready"):
+        return "secret-check-failed"
+    set redacted_evidence to archive_list_text(checked and 1)
+    set exclusive to discord_background_exclusive(database and run)
+    if exclusive < 0:
+        return "database-error"
+    set held to discord_background_reserve(journal and run and inbox and exclusive)
+    if held equals "conversation-busy" or else held equals "busy" or else held equals "already-reserved":
+        return "waiting"
+    if not (held equals "reserved"):
+        return held
+    if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
+        set released to discord_background_transition(journal and run and "reserved" and "released" and "" and 0 and "rsi-failure-db-busy")
+        return "waiting"
+    set fresh to agent_run_read(database and run)
+    if fresh equals 0 or else not (archive_list_text(fresh and 2) equals "completed"):
+        set rolled to migration_fail(database and "run-state-changed")
+        set released to discord_background_transition(journal and run and "reserved" and "released" and "" and 0 and "rsi-failure-run-state-changed")
+        return "waiting"
+    set active to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_runs WHERE session=?1 AND run<>?2 AND state NOT IN ('completed','cancelled','failed');" and [archive_list_text(fresh and 0),run]))
+    if not (archive_list_text(active and 0) equals "found") or else not (archive_list_text(active and 1) equals "0"):
+        set rolled to migration_fail(database and "conversation-active")
+        set released to discord_background_transition(journal and run and "reserved" and "released" and "" and 0 and "rsi-failure-conversation-active")
+        return "waiting"
+    set feedback_event to concat(request_event and ":rsi_followup:feedback")
+    if archive_read_event(database and feedback_event) is not equal to 0:
+        set rolled to migration_fail(database and "already-resumed")
+        set released to discord_background_transition(journal and run and "reserved" and "released" and "" and 0 and "rsi-failure-already-resumed")
+        return "resumed-for-fix"
+    set last_event to archive_list_text(fresh and 3)
+    set payload to concat(agent_event_envelope(run and last_event) and concat(",\"rsi_request\":" and provider_quote(request_event)))
+    set payload to concat(payload and concat(",\"rsi_status\":" and provider_quote(status_text)))
+    set payload to concat(payload and concat(",\"attempt\":" and int_to_string(attempt)))
+    set payload to concat(payload and concat(",\"evidence_json\":" and concat(provider_quote(redacted_evidence) and "}")))
+    if archive_append_pending(database and archive_list_text(fresh and 0) and feedback_event and "rsi_failure_feedback" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0 or else agent_run_transition(database and run and "completed" and last_event and "ready" and feedback_event) is not equal to 0:
+        set rolled to migration_fail(database and "write-failed")
+        set released to discord_background_transition(journal and run and "reserved" and "released" and "" and 0 and "rsi-failure-write-failed")
+        return "resume-write-failed"
+    if sql_execute(database and "COMMIT;") is not equal to 0:
+        set rolled to migration_fail(database and "commit-failed")
+        set released to discord_background_transition(journal and run and "reserved" and "released" and "" and 0 and "rsi-failure-commit-failed")
+        return "resume-commit-failed"
+    return "resumed-for-fix"
+
+define discord_rsi_followup_continue_cycle with journal as Int and database as Int and run as Str and inbox as Str and request_event as Str and status_text as Str and receipt_json as Str returning Str:
+    set env_json to rsi_cycle_read_envelope(database and run)
+    if string_length(env_json) equals 0:
+        return "no-cycle"
+    if rsi_cycle_is_closed(database and run) equals 1:
+        return "cycle-finished"
+    set current to agent_run_read(database and run)
+    if current equals 0:
+        return "cycle-finished"
+    set session to archive_list_text(current and 0)
+    if not (archive_list_text(current and 2) equals "completed"):
+        return "waiting"
+    if group_history_allows(database and session) equals 0 or else run_authority_allows(database and run and "user") equals 0 or else run_authority_allows(database and run and "admin") equals 0:
+        set closed to rsi_cycle_close_record(database and session and run and concat(request_event and ":rsi_cycle:close") and "authority-unavailable")
+        return "cycle-finished"
+    set stopped to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_events u WHERE u.kind IN ('user_guidance','agent_cancelled') AND json_extract(u.payload,'$.run_id')=?1 AND u.sequence>(SELECT sequence FROM echo_events WHERE event=?2);" and [run,request_event]))
+    if archive_list_text(stopped and 0) equals "found" and not (archive_list_text(stopped and 1) equals "0"):
+        set closed to rsi_cycle_close_record(database and session and run and concat(request_event and ":rsi_cycle:close") and "stopped-by-user")
+        return "cycle-finished"
+    set now_ms to ep_time_now_ms()
+    set expires_ms to rsi_cycle_int_field(env_json and "expires_unix_ms")
+    if expires_ms <= 0 or else now_ms > expires_ms:
+        set closed to rsi_cycle_close_record(database and session and run and concat(request_event and ":rsi_cycle:close") and "expired")
+        return "cycle-finished"
+    set max_steps to rsi_cycle_int_field(env_json and "max_steps")
+    set prior_activated to rsi_cycle_steps_activated(database and run)
+    set steps_done to prior_activated + 1
+    if max_steps < 1 or else steps_done >= max_steps:
+        set closed to rsi_cycle_close_record(database and session and run and concat(request_event and ":rsi_cycle:close") and "max-steps-reached")
+        return "cycle-finished"
+    set cl_state to task_checklist_state(database and run)
+    if not (cl_state equals "pending"):
+        set closed to rsi_cycle_close_record(database and session and run and concat(request_event and ":rsi_cycle:close") and "checklist-complete")
+        return "cycle-finished"
+    set worker_check to history_collect_one(checkpoint_prepare(database and "SELECT status FROM echo_web_workers WHERE run=?1;" and [run]))
+    if archive_list_text(worker_check and 0) equals "error":
+        return "waiting"
+    if archive_list_text(worker_check and 0) equals "found" and not (archive_list_text(worker_check and 1) equals "completed" or else archive_list_text(worker_check and 1) equals "launch-failed"):
+        return "waiting"
+    set steps_remaining to max_steps - steps_done
+    set build_sha to ptr_to_str(get_env("ECHO_RUNTIME_BUILD_SHA256"))
+    set ev_base to discord_rsi_followup_evidence(database and request_event and receipt_json and status_text and steps_done and "rsi-cycle-continue")
+    if string_length(ev_base) equals 0:
+        return "cycle-finished"
+    set cycle_ev to concat("{\"step_completed\":" and int_to_string(steps_done))
+    set cycle_ev to concat(cycle_ev and concat(",\"max_steps\":" and int_to_string(max_steps)))
+    set cycle_ev to concat(cycle_ev and concat(",\"steps_remaining\":" and int_to_string(steps_remaining)))
+    set cycle_ev to concat(cycle_ev and concat(",\"live_runtime_build_sha256\":" and provider_quote(build_sha)))
+    set cycle_ev to concat(cycle_ev and concat(",\"cycle_envelope\":" and env_json))
+    set cycle_ev to concat(cycle_ev and concat(",\"step_receipt\":" and concat(ev_base and "}")))
+    set checked to discord_redact_text(cycle_ev)
+    if not (archive_list_text(checked and 0) equals "ready"):
+        set closed to rsi_cycle_close_record(database and session and run and concat(request_event and ":rsi_cycle:close") and "secret-check-failed")
+        return "cycle-finished"
+    set redacted_evidence to archive_list_text(checked and 1)
+    set exclusive to discord_background_exclusive(database and run)
+    if exclusive < 0:
+        return "waiting"
+    set held to discord_background_reserve(journal and run and inbox and exclusive)
+    if held equals "conversation-busy" or else held equals "busy" or else held equals "already-reserved":
+        return "waiting"
+    if not (held equals "reserved"):
+        return "waiting"
+    if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
+        set released to discord_background_transition(journal and run and "reserved" and "released" and "" and 0 and "rsi-cycle-db-busy")
+        return "waiting"
+    set fresh to agent_run_read(database and run)
+    if fresh equals 0 or else not (archive_list_text(fresh and 2) equals "completed"):
+        set rolled to migration_fail(database and "run-state-changed")
+        set released to discord_background_transition(journal and run and "reserved" and "released" and "" and 0 and "rsi-cycle-run-state-changed")
+        return "waiting"
+    set active to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_runs WHERE session=?1 AND run<>?2 AND state NOT IN ('completed','cancelled','failed');" and [archive_list_text(fresh and 0),run]))
+    if not (archive_list_text(active and 0) equals "found") or else not (archive_list_text(active and 1) equals "0"):
+        set rolled to migration_fail(database and "conversation-active")
+        set released to discord_background_transition(journal and run and "reserved" and "released" and "" and 0 and "rsi-cycle-conversation-active")
+        return "waiting"
+    set continue_event to concat(request_event and ":rsi_followup:continue")
+    if archive_read_event(database and continue_event) is not equal to 0:
+        set rolled to migration_fail(database and "already-continued")
+        set released to discord_background_transition(journal and run and "reserved" and "released" and "" and 0 and "rsi-cycle-already-continued")
+        return "continued-next-step"
+    set last_event to archive_list_text(fresh and 3)
+    set payload to concat(agent_event_envelope(run and last_event) and concat(",\"rsi_request\":" and provider_quote(request_event)))
+    set payload to concat(payload and concat(",\"rsi_status\":" and provider_quote(status_text)))
+    set payload to concat(payload and concat(",\"step_completed\":" and int_to_string(steps_done)))
+    set payload to concat(payload and concat(",\"max_steps\":" and int_to_string(max_steps)))
+    set payload to concat(payload and concat(",\"steps_remaining\":" and int_to_string(steps_remaining)))
+    set payload to concat(payload and concat(",\"evidence_json\":" and concat(provider_quote(redacted_evidence) and "}")))
+    if archive_append_pending(database and archive_list_text(fresh and 0) and continue_event and "rsi_cycle_continue" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0 or else agent_run_transition(database and run and "completed" and last_event and "ready" and continue_event) is not equal to 0:
+        set rolled to migration_fail(database and "write-failed")
+        set released to discord_background_transition(journal and run and "reserved" and "released" and "" and 0 and "rsi-cycle-write-failed")
+        return "waiting"
+    if sql_execute(database and "COMMIT;") is not equal to 0:
+        set rolled to migration_fail(database and "commit-failed")
+        set released to discord_background_transition(journal and run and "reserved" and "released" and "" and 0 and "rsi-cycle-commit-failed")
+        return "waiting"
+    set short_sha to build_sha
+    if string_length(short_sha) > 12:
+        set short_sha to ptr_to_str(substring(short_sha and 0 and 12))
+    set notice_event to concat(request_event and ":rsi_followup:step_notice")
+    if archive_read_event(database and notice_event) equals 0:
+        set notice_text to concat("RSI cycle step " and concat(int_to_string(steps_done) and concat("/" and concat(int_to_string(max_steps) and concat(" activated-and-verified (request `" and concat(request_event and concat("`, live build `" and concat(short_sha and concat("`). Automatically continuing to step " and concat(int_to_string(steps_done + 1) and concat("/" and concat(int_to_string(max_steps) and "..."))))))))))))
+        set notice_payload to concat("{\"run_id\":" and provider_quote(run))
+        set notice_payload to concat(notice_payload and concat(",\"parent_event\":" and provider_quote(request_event)))
+        set notice_payload to concat(notice_payload and ",\"purpose\":\"rsi-cycle-step-notice\"")
+        set notice_payload to concat(notice_payload and concat(",\"rsi_request\":" and provider_quote(request_event)))
+        set notice_payload to concat(notice_payload and concat(",\"rsi_status\":" and provider_quote(status_text)))
+        set notice_payload to concat(notice_payload and concat(",\"content\":" and concat(provider_quote(notice_text) and "}")))
+        if archive_append(database and session and notice_event and "assistant_final" and notice_payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) equals 0:
+            set ignored to discord_agent_output_final(journal and database and inbox and run and notice_event)
+    return "continued-next-step"
+
+define discord_rsi_followup_body with model as Str and evidence as Str returning Str:
+    set identity_text to ""
+    set identity_path to ptr_to_str(get_env("ECHO_IDENTITY_FILE"))
+    if string_length(identity_path) > 0 and file_exists(identity_path):
+        set id_ptr to read_file(identity_path)
+        if id_ptr is not equal to 0:
+            set identity_text to ptr_to_str(id_ptr)
+    set instruction to concat(identity_text and "\n\n[AUTOMATIC POST-RSI COMPLETION REPORT]\nThe RSI controller has completed processing your self_improve submission and written a verified status receipt. Write a direct, clear report to the user in your own voice, honoring any reporting depth or style requested in user_request (for example, extensive narrative prose if the user asked for it, or concise otherwise). This is a tool-free post-reboot report — do not pretend to call tools.\n- If controller_receipt.status is exactly \"activated-and-verified\": clearly state that you have automatically rebooted onto the newly activated release, give the exact request_id, the live_runtime_build_sha256 (shortened or full), and describe your process and the exact files and changes applied based strictly on the supplied objective, task_checklist, and changed_files.\n- If controller_receipt.status is anything other than \"activated-and-verified\": do NOT claim deployment or reboot; clearly report the exact status, request_id, diagnostic detail if supplied, and that the previous release remains active.\n- Never invent facts, metrics, or changes not present in the supplied evidence. Do not disclose secrets or internal paths.")
+    set body to concat("{\"model\":" and concat(provider_quote(model) and concat(",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":" and concat(provider_quote(instruction) and concat("},{\"role\":\"user\",\"content\":" and concat(provider_quote(evidence) and "}]}"))))))
+    return body
+
+define discord_rsi_followup_generate with database as Int and run as Str and request_event as Str and receipt_json as Str and status_text as Str and retry_note as Str and profile as Str and cancellation as Int returning List:
+    set current to agent_run_read(database and run)
+    if current equals 0:
+        return history_status("run-unavailable")
+    set session to archive_list_text(current and 0)
+    if group_history_allows(database and session) equals 0 or else run_authority_allows(database and run and "user") equals 0:
+        return history_status("authority-or-history-unavailable")
+    set final_event to concat(request_event and ":rsi_followup:final")
+    set existing to archive_read_event(database and final_event)
+    if existing is not equal to 0:
+        set result to history_status("ready")
+        set added to append_list(result and final_event)
+        return result
+    set prior_attempts to 0
+    set attempts_row to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_events WHERE kind='rsi_failure_feedback' AND json_extract(payload,'$.run_id')=?1;" and [run]))
+    if archive_list_text(attempts_row and 0) equals "found":
+        set prior_attempts to http_decimal(archive_list_text(attempts_row and 1))
+    set evidence to discord_rsi_followup_evidence(database and request_event and receipt_json and status_text and prior_attempts and retry_note)
+    if string_length(evidence) equals 0:
+        return history_status("evidence-unavailable")
+    set checked to discord_redact_text(evidence)
+    if not (archive_list_text(checked and 0) equals "ready"):
+        return history_status("secret-check-failed")
+    set fields to provider_json_tokens(profile)
+    set model to provider_value(fields and provider_member(fields and 0 and "model"))
+    set port to http_decimal(provider_index(fields and provider_member(fields and 0 and "port")))
+    set body to discord_rsi_followup_body(model and archive_list_text(checked and 1))
+    if provider_value(fields and provider_member(fields and 0 and "adapter")) equals "llama.cpp":
+        set body to concat(substring(body and 0 and string_length(body) - 1) and ",\"chat_template_kwargs\":{\"enable_thinking\":true,\"reasoning_effort\":\"low\"}}")
+    set attempt to concat(request_event and concat(":rsi_followup:gen:" and agent_identity()))
+    set fitted to provider_prepare(database and session and concat(attempt and ":preflight") and profile and body and 4096 and cancellation and 65536)
+    if not (archive_list_text(fitted and 0) equals "ready"):
+        return history_status(archive_list_text(fitted and 0))
+    set body to archive_list_text(fitted and 5)
+    set req_payload to concat("{\"purpose\":\"rsi-reboot-followup\",\"run_id\":" and concat(provider_quote(run) and concat(",\"request_body\":" and concat(provider_quote(body) and "}"))))
+    if archive_append(database and session and attempt and "model_request" and req_payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0:
+        return history_status("archive-error")
+    set response to local_chat_generate(database and session and attempt and port and "/v1/chat/completions" and body and cancellation and 65536)
+    if not (archive_list_text(response and 0) equals "complete"):
+        return history_status(archive_list_text(response and 0))
+    set state to get_list(response and 1)
+    if get_list(state and 2) is not equal to 2:
+        return history_status("incomplete-response")
+    set choice to chat_find(get_list(state and 0) and "0")
+    if choice equals 0 or else length_list(get_list(choice and 3)) is not equal to 0 or else string_length(archive_list_text(choice and 1)) equals 0:
+        return history_status("invalid-followup")
+    set checked_out to discord_redact_text(archive_list_text(choice and 1))
+    if not (archive_list_text(checked_out and 0) equals "ready"):
+        return history_status("secret-check-failed")
+    set content to archive_list_text(checked_out and 1)
+    set final_payload to concat("{\"run_id\":" and provider_quote(run))
+    set final_payload to concat(final_payload and concat(",\"parent_event\":" and provider_quote(request_event)))
+    set final_payload to concat(final_payload and ",\"purpose\":\"rsi-reboot-followup\"")
+    set final_payload to concat(final_payload and concat(",\"rsi_request\":" and provider_quote(request_event)))
+    set final_payload to concat(final_payload and concat(",\"rsi_status\":" and provider_quote(status_text)))
+    set final_payload to concat(final_payload and concat(",\"content\":" and concat(provider_quote(content) and "}")))
+    if archive_append(database and session and final_event and "assistant_final" and final_payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0:
+        return history_status("archive-error")
+    set result to history_status("ready")
+    set added to append_list(result and final_event)
+    return result
+
+define discord_rsi_followup_execute with journal as Int and database as Int and run as Str and request_event as Str and profile as Str returning Str:
+    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
+    if library equals 0:
+        return "platform-error"
+    set lock to compaction_lock_acquire(database and concat("rsi-followup:" and request_event) and library)
+    if lock < 0:
+        set closed to ep_dlclose(library)
+        return "followup-already-running"
+    if archive_read_event(database and concat(request_event and ":rsi_followup:done")) is not equal to 0:
+        set closed to net_close(lock)
+        set closed to ep_dlclose(library)
+        return "already-settled"
+    set st to discord_rsi_followup_read_status(request_event)
+    if not (archive_list_text(st and 0) equals "ready"):
+        set closed to net_close(lock)
+        set closed to ep_dlclose(library)
+        return archive_list_text(st and 0)
+    set status_text to archive_list_text(st and 1)
+    set receipt_json to archive_list_text(st and 3)
+    set cancellation to socket_cancellation_create(library)
+    set stop to socket_cancellation_create(library)
+    if cancellation equals 0 or else stop equals 0:
+        if cancellation is not equal to 0:
+            set closed to socket_cancellation_close(cancellation)
+        if stop is not equal to 0:
+            set closed to socket_cancellation_close(stop)
+        set closed to net_close(lock)
+        set closed to ep_dlclose(library)
+        return "cancellation-unavailable"
+    set finished to channel
+    set stop_file to concat(get_argument(6) and "")
+    spawn discord_autonomy_summary_monitor(stop_file and get_list(stop and 0) and get_list(cancellation and 1) and finished)
+    set record to archive_read_event(database and request_event)
+    set outcome to "rsi-request-invalid"
+    set done_outcome to "rsi-request-invalid"
+    if record is not equal to 0 and archive_list_text(record and 2) equals "rsi_candidate_request":
+        set inbox to discord_job_origin(journal and database and run)
+        if string_length(inbox) > 0:
+            if status_text equals "activated-and-verified":
+                set cont to discord_rsi_followup_continue_cycle(journal and database and run and inbox and request_event and status_text and receipt_json)
+                if cont equals "continued-next-step":
+                    set outcome to "completed"
+                    set done_outcome to "continued-next-step"
+                else if cont equals "waiting":
+                    set outcome to "waiting"
+                    set done_outcome to "waiting"
+                else:
+                    set generated to discord_rsi_followup_generate(database and run and request_event and receipt_json and status_text and "" and profile and get_list(cancellation and 0))
+                    set outcome to archive_list_text(generated and 0)
+                    if outcome equals "ready":
+                        set outcome to discord_agent_output_final(journal and database and inbox and run and archive_list_text(generated and 1))
+                    set done_outcome to outcome
+            else:
+                set fail_pol to rsi_cycle_failure_policy(database and run)
+                if fail_pol equals 0:
+                    set closed to rsi_cycle_close_record(database and archive_list_text(record and 0) and run and concat(request_event and ":rsi_cycle:halt") and concat("halted-on-failure:" and status_text))
+                    set generated to discord_rsi_followup_generate(database and run and request_event and receipt_json and status_text and "cycle-halted-on-failure" and profile and get_list(cancellation and 0))
+                    set outcome to archive_list_text(generated and 0)
+                    if outcome equals "ready":
+                        set outcome to discord_agent_output_final(journal and database and inbox and run and archive_list_text(generated and 1))
+                    set done_outcome to concat("cycle-halted:" and outcome)
+                else:
+                    set resumed to discord_rsi_followup_resume_on_failure(journal and database and run and inbox and request_event and status_text and receipt_json)
+                    if resumed equals "resumed-for-fix":
+                        set outcome to "completed"
+                        set done_outcome to "resumed-for-fix"
+                    else if resumed equals "waiting":
+                        set outcome to "waiting"
+                        set done_outcome to "waiting"
+                    else:
+                        set generated to discord_rsi_followup_generate(database and run and request_event and receipt_json and status_text and resumed and profile and get_list(cancellation and 0))
+                        set outcome to archive_list_text(generated and 0)
+                        if outcome equals "ready":
+                            set outcome to discord_agent_output_final(journal and database and inbox and run and archive_list_text(generated and 1))
+                        set done_outcome to concat(resumed and concat(":" and outcome))
+        else:
+            set outcome to "source-unavailable"
+            set done_outcome to outcome
+    if record is not equal to 0 and not (outcome equals "cancelled") and not (outcome equals "waiting"):
+        set done_payload to concat("{\"run_id\":" and provider_quote(run))
+        set done_payload to concat(done_payload and concat(",\"request\":" and provider_quote(request_event)))
+        set done_payload to concat(done_payload and concat(",\"rsi_status\":" and provider_quote(status_text)))
+        set done_payload to concat(done_payload and concat(",\"outcome\":" and concat(provider_quote(done_outcome) and "}")))
+        set saved to archive_read_event(database and concat(request_event and ":rsi_followup:done"))
+        if saved equals 0:
+            set recorded to archive_append(database and archive_list_text(record and 0) and concat(request_event and ":rsi_followup:done") and "rsi_followup_outcome" and done_payload and concat("unix-ms:" and int_to_string(ep_time_now_ms())))
+    set closed to net_close(get_list(stop and 1))
+    set ended to receive from finished
+    set closed to net_close(get_list(cancellation and 0))
+    set closed to net_close(lock)
+    set closed to ep_dlclose(library)
+    return outcome

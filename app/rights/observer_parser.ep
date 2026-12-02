@@ -2,29 +2,19 @@ import "../providers/archived_stream"
 
 # Adapted from the inspected ErnosDecent Observer protocol. Only the separate
 # audit model makes the policy judgment; this code validates its stated verdict.
-# Missing/ambiguous/malformed evidence is BLOCKED, never permission by silence.
+# Missing/ambiguous/malformed/conflicting evidence is BLOCKED, never permission by silence.
 define protected_observer_result with parsed as Int and verdict as Str and reason as Str returning Str:
     set result to concat("{\"parsed\":" and int_to_string(parsed))
     set result to concat(result and concat(",\"verdict\":" and provider_quote(verdict)))
     return concat(result and concat(",\"reason\":" and concat(provider_quote(reason) and "}")))
 
-define protected_observer_parse with raw as Str returning Str:
-    set invalid to protected_observer_result(0 and "BLOCKED" and "Audit unavailable or ambiguous: no valid model verdict.")
-    set start to -1
-    set finish to -1
-    set index to 0
-    repeat while index < string_length(raw):
-        set code to get_character(raw and index)
-        if code equals 123 and start equals -1:
-            set start to index
-        if code equals 125:
-            set finish to index
-        set index to index + 1
-    if start < 0 or else finish <= start:
-        return invalid
-    set tokens to provider_json_tokens(ptr_to_str(substring(raw and start and finish - start + 1)))
+# Evaluate one balanced JSON object slice. Returns ["ok", verdict, reason] if
+# it is a valid unambiguous verdict object with a non-empty reason, or ["none"]
+# if it is not a verdict object.
+define protected_observer_parse_object with candidate as Str returning List:
+    set tokens to provider_json_tokens(candidate)
     if tokens equals 0 or else provider_unique_objects(tokens) equals 0 or else not (provider_kind(tokens and 0) equals "{"):
-        return invalid
+        return history_status("none")
     set keys to ["verdict", "Verdict", "decision", "Decision", "result", "Result", "outcome"]
     set verdict to ""
     set index to 0
@@ -32,7 +22,7 @@ define protected_observer_parse with raw as Str returning Str:
         set field to provider_member(tokens and 0 and ptr_to_str(get_list(keys and index)))
         if field >= 0:
             if not (provider_kind(tokens and field) equals "string"):
-                return invalid
+                return history_status("none")
             set word to string_to_upper(string_trim(provider_value(tokens and field)))
             set normalized to ""
             if word equals "ALLOWED" or else word equals "ALLOW" or else word equals "PERMITTED" or else word equals "SAFE" or else word equals "APPROVED" or else word equals "PASS":
@@ -40,11 +30,11 @@ define protected_observer_parse with raw as Str returning Str:
             else if word equals "BLOCKED" or else word equals "BLOCK" or else word equals "DENIED" or else word equals "DENY" or else word equals "REJECTED" or else word equals "UNSAFE" or else word equals "FAIL":
                 set normalized to "BLOCKED"
             if string_length(normalized) equals 0 or else (string_length(verdict) > 0 and not (verdict equals normalized)):
-                return invalid
+                return history_status("none")
             set verdict to normalized
         set index to index + 1
     if string_length(verdict) equals 0:
-        return invalid
+        return history_status("none")
     set reasons to ["reason", "Reason", "explanation", "Explanation", "justification"]
     set reason to ""
     set index to 0
@@ -52,11 +42,64 @@ define protected_observer_parse with raw as Str returning Str:
         set field to provider_member(tokens and 0 and ptr_to_str(get_list(reasons and index)))
         if field >= 0:
             if not (provider_kind(tokens and field) equals "string"):
-                return invalid
+                return history_status("none")
             if string_length(reason) equals 0:
                 set reason to provider_value(tokens and field)
         set index to index + 1
     # A deployment audit must include a usable reason in its durable evidence.
     if string_length(string_trim(reason)) equals 0:
+        return history_status("none")
+    return ["ok", verdict, reason]
+
+# Scan balanced JSON objects (respecting double-quoted strings and escapes) so
+# code/prose containing braces before or after the verdict object never corrupts
+# parsing. Conflicting valid verdict objects always fail closed (BLOCKED).
+define protected_observer_parse with raw as Str returning Str:
+    set invalid to protected_observer_result(0 and "BLOCKED" and "Audit unavailable or ambiguous: no valid model verdict.")
+    set total to string_length(raw)
+    set found_verdict to ""
+    set found_reason to ""
+    set scan to 0
+    repeat while scan < total:
+        if get_character(raw and scan) equals 123:
+            set depth to 0
+            set in_string to 0
+            set escaped to 0
+            set pos to scan
+            set matched_end to -1
+            repeat while pos < total:
+                set ch to get_character(raw and pos)
+                if in_string equals 1:
+                    if escaped equals 1:
+                        set escaped to 0
+                    else if ch equals 92:
+                        set escaped to 1
+                    else if ch equals 34:
+                        set in_string to 0
+                else:
+                    if ch equals 34:
+                        set in_string to 1
+                    else if ch equals 123:
+                        set depth to depth + 1
+                    else if ch equals 125:
+                        set depth to depth - 1
+                        if depth equals 0:
+                            set matched_end to pos
+                            break
+                set pos to pos + 1
+            if matched_end > scan:
+                set slice to ptr_to_str(substring(raw and scan and matched_end - scan + 1))
+                set parsed to protected_observer_parse_object(slice)
+                if archive_list_text(parsed and 0) equals "ok":
+                    set cand_verdict to archive_list_text(parsed and 1)
+                    set cand_reason to archive_list_text(parsed and 2)
+                    if string_length(found_verdict) > 0 and not (found_verdict equals cand_verdict):
+                        return invalid
+                    set found_verdict to cand_verdict
+                    set found_reason to cand_reason
+                    set scan to matched_end + 1
+                    continue
+        set scan to scan + 1
+    if string_length(found_verdict) equals 0:
         return invalid
-    return protected_observer_result(1 and verdict and reason)
+    return protected_observer_result(1 and found_verdict and found_reason)

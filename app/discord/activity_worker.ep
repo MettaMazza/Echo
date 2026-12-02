@@ -21,6 +21,9 @@ define discord_activity_after_delivery with journal as Int and stream as Str and
 # One source-bound activity worker tick. This never submits a model prompt,
 # invokes speech, or handles ordinary conversation output.
 define discord_activity_worker_tick with library as Str and token as Str and journal as Int and database as Int and inbox as Str and run as Str and bot as Str and admins as List and directory_path as Str and stop_file as Str returning Str:
+    return discord_activity_worker_tick_pooled(library and token and journal and database and inbox and run and bot and admins and directory_path and stop_file and 0 and 0)
+
+define discord_activity_worker_tick_pooled with library as Str and token as Str and journal as Int and database as Int and inbox as Str and run as Str and bot as Str and admins as List and directory_path as Str and stop_file as Str and pooled_connection as Int and known_secrets as List returning Str:
     if file_exists(stop_file):
         return "stopped"
     if discord_worker_schema(journal) is not equal to 0 or else discord_delivery_schema(journal) is not equal to 0:
@@ -42,28 +45,36 @@ define discord_activity_worker_tick with library as Str and token as Str and jou
     set stream to discord_activity_stream_open(journal and inbox and run and archive_list_text(binding and 1) and 1)
     if string_length(stream) equals 0:
         return "stream-unavailable"
-    return discord_activity_stream_deliver_tick(library and token and journal and database and stream and bot and admins and directory_path and stop_file)
+    return discord_activity_stream_deliver_tick_pooled(library and token and journal and database and stream and bot and admins and directory_path and stop_file and pooled_connection and known_secrets)
 
 # Both public thread and explicitly requested restricted streams use the same
 # receipt-driven transport path. Delivery rechecks the stream audience.
 define discord_activity_stream_deliver_tick with library as Str and token as Str and journal as Int and database as Int and stream as Str and bot as Str and admins as List and directory_path as Str and stop_file as Str returning Str:
+    return discord_activity_stream_deliver_tick_pooled(library and token and journal and database and stream and bot and admins and directory_path and stop_file and 0 and 0)
+
+define discord_activity_stream_deliver_tick_pooled with library as Str and token as Str and journal as Int and database as Int and stream as Str and bot as Str and admins as List and directory_path as Str and stop_file as Str and pooled_connection as Int and known_secrets as List returning Str:
     if file_exists(stop_file):
         return "stopped"
     if discord_worker_reconcile(journal) is not equal to 0:
         return "reconcile-held"
-    set stepped to discord_activity_stream_step(journal and database and stream)
+    set stepped to discord_activity_stream_step_known(journal and database and stream and known_secrets)
     if not (stepped equals "waiting"):
         return stepped
     set page to discord_activity_stream_pending(journal and stream)
     if not (archive_list_text(page and 0) equals "found"):
         return "page-unavailable"
+    # Yield REST capacity whenever a main-channel user reply is waiting to send
+    # so activity posts never trigger GET:member 429s ahead of user replies.
+    set reply_waiting to history_collect_one(archive_prepare(journal and "SELECT 1 FROM discord_outbox WHERE state IN ('pending','sending') AND substr(identity,1,10)<>'tool-post:' AND substr(identity,1,14)<>'activity-page:' AND substr(identity,1,13)<>'queue-status:' AND substr(identity,1,14)<>'question-page:' LIMIT 1;"))
+    if archive_list_text(reply_waiting and 0) equals "found":
+        return "yielded-to-reply"
     set keys to create_list()
     set added to append_list(keys and archive_list_text(page and 1))
     set added to append_list(keys and int_to_string(ep_time_now_ms()))
-    set pending to history_collect_one(checkpoint_prepare(journal and "SELECT o.identity FROM discord_outbox o LEFT JOIN discord_delivery_retry_clock c ON c.identity=o.identity WHERE substr(o.identity,1,length(?1)+1)=?1||':' AND o.state='pending' AND COALESCE(c.next_ms,0)<=CAST(?2 AS INTEGER) ORDER BY o.rowid LIMIT 1;" and keys))
+    set pending to history_collect_one(checkpoint_prepare(journal and "SELECT o.identity FROM discord_outbox o LEFT JOIN discord_delivery_retry_clock c ON c.identity=o.identity WHERE o.identity>=?1||':' AND o.identity<?1||';' AND o.state='pending' AND COALESCE(c.next_ms,0)<=CAST(?2 AS INTEGER) ORDER BY o.rowid LIMIT 1;" and keys))
     if archive_list_text(pending and 0) equals "end":
         return "waiting"
     if not (archive_list_text(pending and 0) equals "found"):
         return "delivery-read-failed"
-    set delivered to discord_activity_deliver(library and token and journal and database and archive_list_text(pending and 1) and bot and admins and directory_path and stop_file)
+    set delivered to discord_activity_deliver_pooled(library and token and journal and database and archive_list_text(pending and 1) and bot and admins and directory_path and stop_file and pooled_connection and known_secrets)
     return discord_activity_after_delivery(journal and stream and archive_list_text(pending and 1) and delivered)

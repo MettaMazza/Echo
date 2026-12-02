@@ -25,6 +25,9 @@ define recap_cached_body_mode with model as Str and sources as Str and operation
             set index_guide to concat(index_guide and concat(int_to_string(position) and concat(": " and concat(identity and "\n"))))
             set position to position + 1
         set operation to concat(index_guide and concat("\n" and operation))
+    # Keep original event IDs, digests and coverage boundaries intact. Compact
+    # only the authorized tool payloads in the model's copy of a frozen manifest.
+    set sources to recap_pack_tool_evidence(sources and source_tokens and source_records)
     set body to concat("{\"model\":" and provider_quote(model))
     set body to concat(body and concat(",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":" and provider_quote(policy)))
     set body to concat(body and concat("},{\"role\":\"user\",\"content\":" and provider_quote(sources)))
@@ -40,6 +43,9 @@ define recap_schema_instruction with body as Str and schema as Str returning Str
 # Local provider grammar constrains the transport format, not the recap's facts.
 # Original-source, coverage, semantic review and activation validation still run.
 define recap_structured_body with body as Str and profile as Str and review as Int returning Str:
+    return recap_structured_body_digest(body and profile and review and "")
+
+define recap_structured_body_digest with body as Str and profile as Str and review as Int and expected_source_digest as Str returning Str:
     set config to provider_json_tokens(profile)
     if not (provider_value(config and provider_member(config and 0 and "adapter")) equals "llama.cpp"):
         return body
@@ -91,9 +97,128 @@ define recap_structured_body with body as Str and profile as Str and review as I
                 set ordinal to concat("{\"type\":\"integer\",\"minimum\":0,\"maximum\":" and concat(int_to_string(length_list(records) - 1) and "}"))
                 set schema to ptr_to_str(string_replace(schema and "\"index\":{\"type\":\"integer\",\"minimum\":0}" and concat("\"index\":" and ordinal)))
     if review equals 2:
-        set digest_schema to concat("\"source_digest\":{\"type\":\"string\",\"enum\":[" and concat(provider_quote(ep_sha256(source_text)) and "]}"))
+        set digest_value to expected_source_digest
+        if string_length(digest_value) equals 0:
+            set digest_value to ep_sha256(source_text)
+        set digest_schema to concat("\"source_digest\":{\"type\":\"string\",\"enum\":[" and concat(provider_quote(digest_value) and "]}"))
         set schema to ptr_to_str(string_replace(schema and "\"source_digest\":{\"type\":\"string\"}" and digest_schema))
     set body to recap_schema_instruction(body and schema)
     set format to concat(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"echo_recap\",\"strict\":true,\"schema\":" and concat(schema and "}}"))
-    # Preserve reasoning for compaction as for foreground inference.
-    return concat(substring(body and 0 and string_length(body) - 1) and concat(format and ",\"echo_background\":false,\"reasoning_effort\":\"high\",\"chat_template_kwargs\":{\"enable_thinking\":true}}"))
+    # Keep focused reasoning enabled for compaction without xhigh latency spikes.
+    return concat(substring(body and 0 and string_length(body) - 1) and concat(format and ",\"echo_background\":false,\"reasoning_effort\":\"low\",\"chat_template_kwargs\":{\"enable_thinking\":true,\"reasoning_effort\":\"low\"}}"))
+
+define recap_utf8_head with text as Str and limit as Int returning Str:
+    set n to string_length(text)
+    if n <= limit:
+        return text
+    set cut to limit
+    set raw to str_to_ptr(text)
+    repeat while cut > 0:
+        set b to peek_byte(raw and cut)
+        if b >= 128 and b < 192:
+            set cut to cut - 1
+        else:
+            break
+    return ptr_to_str(substring(text and 0 and cut))
+
+define recap_utf8_tail with text as Str and limit as Int returning Str:
+    set n to string_length(text)
+    if n <= limit:
+        return text
+    set start to n - limit
+    set raw to str_to_ptr(text)
+    repeat while start < n:
+        set b to peek_byte(raw and start)
+        if b >= 128 and b < 192:
+            set start to start + 1
+        else:
+            break
+    return ptr_to_str(substring(text and start and n - start))
+
+# Compact individual oversized JSON string values (such as full-file source
+# edits, file reads, or large diffs) in the model's copy of a frozen manifest.
+# Keys, numbers, booleans, event IDs, digests, paths, hashes, and small strings
+# stay verbatim. Originals remain untouched in the immutable SQLite archive.
+define recap_compact_json_strings with text as Str and threshold as Int and head_max as Int and tail_max as Int and label as Str returning Str:
+    set total_len to string_length(text)
+    if total_len < threshold:
+        return text
+    set tokens to provider_json_tokens(text)
+    if tokens equals 0:
+        return text
+    set root_kind to provider_kind(tokens and 0)
+    if not (root_kind equals "{" or else root_kind equals "["):
+        return text
+    set result to create_builder()
+    set cursor to 0
+    set changed to 0
+    set count to length_list(tokens)
+    set index to 0
+    repeat while index < count:
+        set is_key to 0
+        if index + 1 < count and provider_kind(tokens and index + 1) equals ":":
+            set is_key to 1
+        if provider_kind(tokens and index) equals "string" and is_key equals 0:
+            set token to get_list(tokens and index)
+            set start to get_list(token and 1)
+            set end_offset to get_list(token and 2)
+            if end_offset - start >= threshold:
+                set val to provider_value(tokens and index)
+                set vlen to string_length(val)
+                if vlen >= threshold:
+                    set head to recap_utf8_head(val and head_max)
+                    set tail to recap_utf8_tail(val and tail_max)
+                    set digest to ep_sha256(val)
+                    set short_sha to ptr_to_str(substring(digest and 0 and 16))
+                    set summary to concat("[compacted " and concat(label and concat(": " and concat(int_to_string(vlen) and concat(" chars, sha256=" and concat(short_sha and concat(", full original preserved in archive event; head: " and concat(head and concat(" ... tail: " and concat(tail and "]"))))))))))
+                    set quoted to provider_quote(summary)
+                    if string_length(quoted) < end_offset - start:
+                        set added to builder_append(result and substring(text and cursor and start - cursor))
+                        set added to builder_append(result and quoted)
+                        set cursor to end_offset
+                        set changed to 1
+        set index to index + 1
+    if changed equals 0:
+        set discarded to builder_to_string(result)
+        return text
+    set added to builder_append(result and substring(text and cursor and total_len - cursor))
+    return ptr_to_str(builder_to_string(result))
+
+define recap_pack_tool_evidence with sources as Str and tokens as List and records as List returning Str:
+    if records equals 0:
+        return sources
+    set result to create_builder()
+    set cursor to 0
+    for each record in records:
+        set kind to provider_value(tokens and provider_member(tokens and record and "kind"))
+        if kind equals "tool_result":
+            set payload to provider_member(tokens and record and "original_payload")
+            set field to provider_member(tokens and payload and "result")
+            if provider_kind(tokens and field) equals "{":
+                set after to provider_after(tokens and field)
+                set start to get_list(get_list(tokens and field) and 1)
+                set end_offset to get_list(get_list(tokens and after - 1) and 2)
+                set original to ptr_to_str(substring(sources and start and end_offset - start))
+                set shrunk to recap_compact_json_strings(original and 1024 and 256 and 128 and "tool output")
+                set packed to archive_pack_strings(shrunk)
+                if string_length(packed) < string_length(original):
+                    set added to builder_append(result and substring(sources and cursor and start - cursor))
+                    set added to builder_append(result and packed)
+                    set cursor to end_offset
+        else if kind equals "tool_call":
+            set payload to provider_member(tokens and record and "original_payload")
+            set args_field to provider_member(tokens and payload and "arguments")
+            if provider_kind(tokens and args_field) equals "string":
+                set token to get_list(tokens and args_field)
+                set start to get_list(token and 1)
+                set end_offset to get_list(token and 2)
+                if end_offset - start >= 1024:
+                    set raw_args to provider_value(tokens and args_field)
+                    set shrunk_args to recap_compact_json_strings(raw_args and 1024 and 200 and 100 and "tool argument")
+                    set quoted_args to provider_quote(shrunk_args)
+                    if string_length(quoted_args) < end_offset - start:
+                        set added to builder_append(result and substring(sources and cursor and start - cursor))
+                        set added to builder_append(result and quoted_args)
+                        set cursor to end_offset
+    set added to builder_append(result and substring(sources and cursor and string_length(sources) - cursor))
+    return ptr_to_str(builder_to_string(result))

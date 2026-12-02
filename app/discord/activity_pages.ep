@@ -15,6 +15,8 @@ define discord_activity_heading with kind as Str returning Str:
         return "Tool result"
     if kind equals "assistant_final":
         return "Reply"
+    if kind equals "run_attempt_result":
+        return "Run status"
     return "Activity"
 
 # Full traces require a destination approved for their complete audience.
@@ -41,6 +43,8 @@ define discord_activity_render with page as Str and full_trace as Int returning 
                 set text to "Tool result recorded."
             else if kind equals "assistant_final":
                 set text to "Reply completed; main-channel delivery is tracked separately."
+            else if kind equals "run_attempt_result":
+                set text to "Run stopped before completing; inspect run status."
             # Token deltas have no public payload. Publishing one withheld
             # notice per page floods the thread as reasoning streams in.
             # Full restricted rendering below retains every original delta.
@@ -57,12 +61,15 @@ define discord_activity_render with page as Str and full_trace as Int returning 
     return ptr_to_str(builder_to_string(builder))
 
 define discord_activity_pages_schema with journal as Int returning Int:
-    return sql_execute(journal and "CREATE TABLE IF NOT EXISTS discord_activity_pages(identity TEXT PRIMARY KEY,inbox TEXT NOT NULL REFERENCES discord_inbox(identity),run TEXT NOT NULL,destination TEXT NOT NULL,after_cursor INTEGER NOT NULL,next_cursor INTEGER NOT NULL,full_trace INTEGER NOT NULL CHECK(full_trace IN (0,1)),content TEXT NOT NULL,parts INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('planned','queued'))); CREATE TRIGGER IF NOT EXISTS discord_activity_page_immutable BEFORE UPDATE OF identity,inbox,run,destination,after_cursor,next_cursor,full_trace,content,parts ON discord_activity_pages BEGIN SELECT RAISE(ABORT,'Activity pages are immutable'); END; CREATE TRIGGER IF NOT EXISTS discord_activity_page_no_delete BEFORE DELETE ON discord_activity_pages BEGIN SELECT RAISE(ABORT,'Activity pages persist'); END; CREATE TRIGGER IF NOT EXISTS discord_activity_intent_binding BEFORE UPDATE OF identity,inbox,channel,body,nonce ON discord_outbox WHEN substr(OLD.identity,1,14)='activity-page:' BEGIN SELECT RAISE(ABORT,'Activity intent binding is immutable'); END; CREATE TRIGGER IF NOT EXISTS discord_activity_intent_no_delete BEFORE DELETE ON discord_outbox WHEN substr(OLD.identity,1,14)='activity-page:' BEGIN SELECT RAISE(ABORT,'Activity intents persist'); END;")
+    return sql_execute(journal and "CREATE TABLE IF NOT EXISTS discord_activity_pages(identity TEXT PRIMARY KEY,inbox TEXT NOT NULL REFERENCES discord_inbox(identity),run TEXT NOT NULL,destination TEXT NOT NULL,after_cursor INTEGER NOT NULL,next_cursor INTEGER NOT NULL,full_trace INTEGER NOT NULL CHECK(full_trace IN (0,1)),content TEXT NOT NULL,parts INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('planned','queued'))); CREATE INDEX IF NOT EXISTS discord_activity_pages_lookup ON discord_activity_pages(inbox,run,destination,full_trace,after_cursor); CREATE TRIGGER IF NOT EXISTS discord_activity_page_immutable BEFORE UPDATE OF identity,inbox,run,destination,after_cursor,next_cursor,full_trace,content,parts ON discord_activity_pages BEGIN SELECT RAISE(ABORT,'Activity pages are immutable'); END; CREATE TRIGGER IF NOT EXISTS discord_activity_page_no_delete BEFORE DELETE ON discord_activity_pages BEGIN SELECT RAISE(ABORT,'Activity pages persist'); END; CREATE TRIGGER IF NOT EXISTS discord_activity_intent_binding BEFORE UPDATE OF identity,inbox,channel,body,nonce ON discord_outbox WHEN substr(OLD.identity,1,14)='activity-page:' BEGIN SELECT RAISE(ABORT,'Activity intent binding is immutable'); END; CREATE TRIGGER IF NOT EXISTS discord_activity_intent_no_delete BEFORE DELETE ON discord_outbox WHEN substr(OLD.identity,1,14)='activity-page:' BEGIN SELECT RAISE(ABORT,'Activity intents persist'); END;")
 
 # Stage a page's exact rendered bytes before producing transport intents.
 # The supplied destination is host-authorized; final delivery rechecks it.
 # Re-running the same page reuses its immutable text, never a newer model run.
 define discord_activity_page_plan with journal as Int and inbox as Str and run as Str and destination as Str and after as Int and page as Str and full_trace as Int returning Str:
+    return discord_activity_page_plan_known(journal and inbox and run and destination and after and page and full_trace and 0)
+
+define discord_activity_page_plan_known with journal as Int and inbox as Str and run as Str and destination as Str and after as Int and page as Str and full_trace as Int and known_secrets as List returning Str:
     if discord_activity_pages_schema(journal) is not equal to 0 or else discord_snowflake(destination) equals 0 or else after < 0 or else (full_trace is not equal to 0 and full_trace is not equal to 1):
         return "invalid-page"
     set tokens to provider_json_tokens(page)
@@ -72,7 +79,11 @@ define discord_activity_page_plan with journal as Int and inbox as Str and run a
     if next_cursor < after:
         return "invalid-cursor"
     set text to discord_activity_render(page and full_trace)
-    set redacted to discord_redact_text(text)
+    set redacted to create_list()
+    if known_secrets is not equal to 0:
+        set redacted to discord_redact_text_known(text and known_secrets)
+    else:
+        set redacted to discord_redact_text(text)
     if not (archive_list_text(redacted and 0) equals "ready"):
         return "secret-check-failed"
     set text to archive_list_text(redacted and 1)
@@ -108,6 +119,9 @@ define discord_activity_page_plan with journal as Int and inbox as Str and run a
     return identity
 
 define discord_activity_page_enqueue with journal as Int and identity as Str returning Str:
+    return discord_activity_page_enqueue_known(journal and identity and 0)
+
+define discord_activity_page_enqueue_known with journal as Int and identity as Str and known_secrets as List returning Str:
     set values to create_list()
     set added to append_list(values and identity)
     # Queued means all immutable intents were durably inserted. Transport may
@@ -131,7 +145,7 @@ define discord_activity_page_enqueue with journal as Int and identity as Str ret
             return "invalid-utf8"
         set body to concat("{\"content\":" and concat(provider_quote(chunk) and ",\"allowed_mentions\":{\"parse\":[],\"replied_user\":false}}"))
         set output to concat(identity and concat(":" and int_to_string(part)))
-        set result to discord_outbox_enqueue(journal and output and archive_list_text(page and 1) and archive_list_text(page and 2) and body)
+        set result to discord_outbox_enqueue_known(journal and output and archive_list_text(page and 1) and archive_list_text(page and 2) and body and known_secrets)
         if not (result equals "enqueued" or else result equals "already-enqueued"):
             return result
         set offset to offset + string_length(chunk)

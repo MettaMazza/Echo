@@ -1,28 +1,29 @@
-# Current deployed build — 16 November 2026
+# Current deployed build — 2 December 2026
 
-The installed release is **`echo-self-monitor-20261116-findings`**. This publication reconciles application source with that release; it does not rebuild or restart Echo. The [runtime source manifest](releases/1.9/runtime-source-manifest.json) records exact hashes and installed-to-repository mappings, including the monitor Python helpers installed under `app/monitor` from `tools/monitor`.
+The installed release is **`echo-rsi-autoheal-v3n-20261202`** (paired with the live self-monitor worker `echo-self-monitor-fix-20261130`). This publication reconciles the public repository's `app/` source tree and `tools/monitor/` helpers byte-for-byte with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
 
 ## What is deployed
 
-- Browser and Discord conversations, public community recall, explicitly linked private DM/web continuity, source-linked memory, tasks, tools, search and local media.
-- Restored optional native OpenAI Responses/Anthropic integration, private Gmail/Contacts workflows, generated-tool qualification and lifecycle, and the private research HUD. Credentials, personal authorization and account-specific live checks remain installation-specific, not missing source implementations.
-- Callback-safe SQLite handling, durable journal-backed permissions/message reads, stable memory prefixes, foreground completion ordering, bounded storage retention and scoped unattended administration.
-- Persistent primary/multimodal inference caching across server restarts, with bounded storage and compatibility checks. Full context capacity is retained.
-- All four Echo-requested QoL features: scoped working note, recall awareness, change notices and disclaimer awareness.
-- Findings-only self-monitor: a separate idle-time model call reviews scoped settled-run evidence. Echo can act on its findings through existing tools; the monitor does not submit RSI changes or deploy automatically.
+- **Core Echo 1.9 runtime:** Browser and Discord conversations, public community recall, explicitly linked private DM/web continuity, source-linked memory, projects, schedules, delegated tasks, sandboxed workspace/code/Git tools, local media/speech, optional external Anthropic/OpenAI adapters, private Gmail/Contacts workflows, persistent inference caching, QoL context features, private research HUD, and findings-only background self-monitor.
+- **Read-only behavioural auditor (`app/audit/behaviour_audit.ep`, `app/context/qol_context.ep`):** Implemented and landed end-to-end through Echo's own RSI pipeline (`activated-and-verified`). Provides read-only `audit_report`, `audit_text`, `audit_prompt_attestation`, and `audit_notice` gated on the operator `claim_audit` QoL flag (inert and byte-identical when unset).
+- **Compaction throughput improvements (`app/context/recap_prompt.ep`, `recap_contract.ep`, `recap_batch_review.ep`, `recap_fragment.ep`, `recap_patch.ep`):**
+  - Passes `"reasoning_effort": "low"` inside `chat_template_kwargs` so `Qwen3.8` templates honor low-effort compaction reasoning instead of silently inheriting server-level `xhigh` (remaining compatible with `Qwen3.5` templates).
+  - Packs oversized `tool_call` and `tool_result` file/diff payloads in `recap_pack_tool_evidence` into UTF-8-boundary-safe head/tail/SHA-256 summaries while keeping original immutable archive records, event IDs, digests, and cross-stage KV prefix byte-identical (`-59%` prompt bytes on a real 373 KB compaction manifest).
+- **End-to-end RSI preflight, post-reboot reporting, auto-heal, and workspace-ref submissions (`app/lifecycle/rsi_preflight.ep`, `app/tools/rsi_request.ep`, `app/lifecycle/rsi_admission.ep`, `app/discord/rsi_followup.ep`):**
+  - `self_improve` accepts cryptographically pinned workspace file references (`path`, `before_sha256`, `workspace_path`, `after_sha256`) alongside inline source, verified before queueing via live `before_sha256` and whole-app `epc` preflight.
+  - Post-reboot `discord_rsi_followup_execute` publishes verified `activated-and-verified` reports to Discord and feeds structured compiler/preimage/Observer failure diagnostics back into single-shot runs (`rsi_failure_feedback`).
+- **Bounded cyclical RSI pipeline (`app/tools/rsi_cycle.ep`, `app/discord/rsi_followup.ep`, `app/tools/rsi_request.ep`, `app/agent/run_state.ep`, `app/agent/generation.ep`, `app/agent/run_messages.ep`, `app/context/session_messages.ep`, `app/context/recap_sources.ep`, `app/jobs/dispatch.ep`, `app/discord/job_dispatch.ep`, `app/discord/background_controller.ep`):**
+  - Adds admin-only `rsi_cycle` (`open`, `status`, `close`) binding one immutable `rsi_cycle_envelope` per authorized run (`allowed_paths`, `max_steps` `1–8`, `ttl_minutes` `5–720`, `target_end_state`, `on_failure`: `"halt"` default or `"retry_once"`).
+  - Enforces a compiled-in hard exclusion list forbidding cycles from modifying gating, admission, security, rights/consent, secret redaction, cycle machinery, core agent loop, or prompt-assembly files (all remain single-approval outside any cycle).
+  - On `activated-and-verified`, automatically posts a Discord step notice, records immutable `rsi_cycle_continue`, transitions `completed -> ready`, and wakes Echo on the newly activated release to re-read fresh `before_sha256` hashes and execute the next pending checklist step; halts cleanly on failure or exhaustion.
 
-See [features](releases/1.9/FEATURES.md), [restoration](feature-restoration-20261116.md), [persistent cache](persistent-session-cache-20261116.md), [QoL](echo-qol-20261116.md), and [self-monitor](self-monitor.md).
+See [minimum model & memory requirements](MODEL-QUALIFICATION.md), [features](releases/1.9/FEATURES.md), [QoL](echo-qol-20261116.md), [persistent cache](persistent-session-cache-20261116.md), and [self-monitor](self-monitor.md).
 
-## Recorded deployment verification
+## Recorded deployment verification (2 December 2026)
 
-The 16 November deployment check recorded **14 services running and idle**, ready web service, healthy primary/multimodal/embedding endpoints, no active inference slots, tools, claimed Discord jobs, sending messages or speech connections. Three deliberately held Discord requests stayed held; they were not replayed. The monitor had no pending reviews. These are dated observations, not a perpetual health guarantee.
+- **Cyclical RSI & frozen acceptance (`v3n`):** All 11 runtime executables compiled cleanly on `epc`; `test_v3n_unit` (exclusion rails, prefix-overlap rejection, envelope enforcement, `completed -> ready` continuation, `halt` & `retry_once` policies, `archive_verify == 0`) and all five frozen acceptance tests (`test_rsi_request`, `test_rsi_admission`, `test_run_state`, `test_tool_ledger`, `test_delivery`) passed (`exit 0`).
+- **Live activation:** Deployed via `local.echo.admin deploy-owner` (`fixed_acceptance_passed: true`, `integrity_passed: true`, `/health == {"status":"ready"}`, all 8 persistent services running: `web`, `agent`, `activity`, `queue_controls`, `gateway`, `actions`, `interaction_ack`, `rsi-controller`).
+- **Compaction live check (`v3m`, preserved in `v3n`):** Unit-verified on a real 373 KB compaction manifest (`373,290 -> 153,162` bytes, all 137 records/digests preserved, byte-identical KV prefix) and live-verified via `qualify_compaction` (`Compaction: activated`, `Status: completed`, 100% post-compaction fact accuracy).
+- **Small-model floor qualification:** Tested `Qwen3.5-4B-Q4_K_M`, `Qwen3.5-4B-Q8_0`, `Qwen3.5-9B-Q4_K_M`, and partial `Qwen3.5-9B-Q8_0` on isolated loopback port `18080` against `v3n`'s compiled qualification binaries; see [MODEL-QUALIFICATION.md](MODEL-QUALIFICATION.md) (noting that token speeds were not measured in a clean dedicated compute environment).
 
-Monitor validation included 14 Python tests, native scope/publication/context checks, rejection of invalid citations, revocation and deduplication checks, a clean review and an evidence-linked finding for a synthetic 40.8-second gap. Fixed release acceptance passed. Cache validation included process-restart reuse with a tiny isolated model; QoL acceptance covered scopes, bounds, flags and restart behavior. This is specific acceptance evidence, not a claim that every repository test ran during publication.
-
-The synthetic foreground model control took 1.266 seconds alone and 1.085 seconds during monitor work. These controls are not Discord end-to-end latency measurements. No general latency resolution is claimed.
-
-## Next work
-
-The next sessions focus on **latency reduction and optimisation**. Measure complete real requests and isolate queueing, prompt preparation, prefill/cache restoration, generation, tool-result-to-next-request gaps, compaction and delivery. Preserve reasoning appropriate to the task, useful context, memory/tool behavior and privacy boundaries. Start with the [handoff](phase2/RESUME-HANDOFF.md).
-
-Old October pending-work claims are historical. They do not reopen restored or completed implementations. V1 remains a separately named production release; this update is not a new V1 announcement.
+These are dated release-verification observations, not a claim that every historical test file in `tests/` was re-run during publication. V1 remains a separately named production milestone.

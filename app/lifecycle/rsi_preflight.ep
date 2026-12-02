@@ -1,0 +1,236 @@
+import "../workspace/native_process"
+import "../workspace/directories"
+import "../workspace/files"
+import "../transport/native_open"
+import "../archive/file_stage"
+import "../providers/json_access"
+import "fs"
+
+external define ep_uuid_v4
+
+# Fast read-only preflight for RSI candidates: verifies live preimage hashes
+# against active.json and runs `epc check` on every changed file plus the main
+# application entrypoints (discord_agent.ep, server.ep) inside an isolated /tmp
+# overlay. Returns ["ok", ""], ["skipped", reason], ["preimage-mismatch", json],
+# or ["build-failed", json] with exact compiler output and corrective direction.
+
+define rsi_preflight_active_source_root returning Str:
+    set active_path to "/Library/Application Support/EchoRSI/releases/active.json"
+    if not file_exists(active_path):
+        return ""
+    set raw_ptr to read_file(active_path)
+    if raw_ptr equals 0:
+        return ""
+    set raw to ptr_to_str(raw_ptr)
+    set tokens to provider_json_tokens(raw)
+    if tokens equals 0 or else provider_unique_objects(tokens) equals 0:
+        return ""
+    set root to provider_value(tokens and provider_member(tokens and 0 and "source_root"))
+    if string_length(root) < 2 or else not file_exists(concat(root and "/app/discord_agent.ep")):
+        return ""
+    return root
+
+define rsi_preflight_run_command with library as Int and executable as Str and arguments as List and work_dir_fd as Int and out_fd as Int and timeout_ms as Int returning Int:
+    set env to ["PATH=/usr/bin:/bin"]
+    set proc to workspace_process_start(executable and arguments and env and work_dir_fd and out_fd and out_fd)
+    if proc equals 0:
+        return -1
+    set waited to 0
+    set state to workspace_process_poll(proc)
+    repeat while state equals 0 and waited < timeout_ms:
+        set slept to sleep_ms(20)
+        set waited to waited + 20
+        set state to workspace_process_poll(proc)
+    if state equals 0:
+        set aborted to workspace_process_abort(proc)
+        set closed to workspace_process_close(proc)
+        return -2
+    set wait_status to -1
+    if state equals 1:
+        set wait_status to get_list(proc and 3)
+    set closed to workspace_process_close(proc)
+    return wait_status
+
+define rsi_preflight_file_summary with tokens as List and changes as List returning Str:
+    set builder to create_builder()
+    set added to builder_append(builder and "[")
+    set count to 0
+    for each change in changes:
+        set path to provider_value(tokens and provider_member(tokens and change and "path"))
+        set before to provider_value(tokens and provider_member(tokens and change and "before_sha256"))
+        set source to provider_value(tokens and provider_member(tokens and change and "source"))
+        set slen to string_length(source)
+        set tail_start to 0
+        if slen > 200:
+            set tail_start to slen - 200
+        set tail to ptr_to_str(substring(source and tail_start and slen - tail_start))
+        if count > 0:
+            set added to builder_append(builder and ",")
+        set added to builder_append(builder and concat("{\"path\":" and provider_quote(path)))
+        set added to builder_append(builder and concat(",\"before_sha256\":" and provider_quote(before)))
+        set added to builder_append(builder and concat(",\"source_chars\":" and int_to_string(slen)))
+        set added to builder_append(builder and concat(",\"tail\":" and concat(provider_quote(tail) and "}")))
+        set count to count + 1
+    set added to builder_append(builder and "]")
+    return ptr_to_str(builder_to_string(builder))
+
+define rsi_preflight_write_overlay with library as Int and root_fd as Int and path as Str and content as Str returning Int:
+    set parts to workspace_path_parts(path)
+    if parts equals 0 or else length_list(parts) < 2:
+        return 1
+    set parent to ""
+    set index to 0
+    repeat while index < length_list(parts) - 1:
+        if index > 0:
+            set parent to concat(parent and "/")
+        set parent to concat(parent and archive_list_text(parts and index))
+        set index to index + 1
+    set leaf to archive_list_text(parts and length_list(parts) - 1)
+    set parent_fd to workspace_directory_open(library and root_fd and parent and 1)
+    if parent_fd < 0:
+        return 1
+    set unlink_fn to ep_dlsym(library and "unlinkat")
+    if unlink_fn is not equal to 0:
+        set removed to ep_dlcall3(unlink_fn and parent_fd and str_to_ptr(leaf) and 0)
+    set fd to workspace_file_open(library and parent_fd and leaf and 1)
+    set closed_parent to net_close(parent_fd)
+    if fd < 0:
+        return 1
+    set written to file_stage_write(library and fd and str_to_ptr(content) and string_length(content))
+    set finished to file_stage_finish(library and fd)
+    if written is not equal to 0 or else finished is not equal to 0:
+        return 1
+    return 0
+
+define rsi_preflight_cleanup with library as Int and tmp_parent_fd as Int and devnull_fd as Int and tmp_dir as Str returning Int:
+    return rsi_preflight_run_command(library and "/bin/rm" and ["-rf",tmp_dir] and tmp_parent_fd and devnull_fd and 15000)
+
+define rsi_preflight_check with request_json as Str returning List:
+    set tokens to provider_json_tokens(request_json)
+    if tokens equals 0 or else provider_unique_objects(tokens) equals 0:
+        return history_status("skipped")
+    set changes to provider_items(tokens and provider_member(tokens and 0 and "changes"))
+    if changes equals 0 or else length_list(changes) equals 0:
+        return history_status("skipped")
+    set source_root to rsi_preflight_active_source_root()
+    if string_length(source_root) equals 0:
+        return history_status("skipped")
+    # 1. Verify every before_sha256 against the live active release source.
+    for each change in changes:
+        set path to provider_value(tokens and provider_member(tokens and change and "path"))
+        set before to provider_value(tokens and provider_member(tokens and change and "before_sha256"))
+        set live_path to concat(source_root and concat("/" and path))
+        if file_exists(live_path):
+            set live_ptr to read_file(live_path)
+            if live_ptr is not equal to 0:
+                set live_sha to ep_sha256(ptr_to_str(live_ptr))
+                if not (live_sha equals before):
+                    set detail to concat("{\"path\":" and provider_quote(path))
+                    set detail to concat(detail and concat(",\"submitted_before_sha256\":" and provider_quote(before)))
+                    set detail to concat(detail and concat(",\"actual_live_sha256\":" and provider_quote(live_sha)))
+                    set detail to concat(detail and ",\"direction\":\"Your before_sha256 does not match the live active release file. Read the current live release file (or update before_sha256 to actual_live_sha256 after merging against the current file) and resubmit self_improve.\"}")
+                    return ["preimage-mismatch",detail]
+        else:
+            if not (before equals "0000000000000000000000000000000000000000000000000000000000000000"):
+                set detail to concat("{\"path\":" and provider_quote(path))
+                set detail to concat(detail and concat(",\"submitted_before_sha256\":" and provider_quote(before)))
+                set detail to concat(detail and ",\"actual_live_sha256\":\"missing-new-file\",\"direction\":\"This file does not exist in the active release; new app/*.ep files must pass 64 zeroes as before_sha256.\"}")
+                return ["preimage-mismatch",detail]
+    # 2. Run epc check in an isolated /tmp overlay.
+    set compiler to "/Library/Application Support/EchoRSI/runtime/ernos/epc"
+    set stdlib to "/Library/Application Support/EchoRSI/runtime/ernos/stdlib"
+    if not file_exists(compiler) or else not file_exists(stdlib):
+        return history_status("skipped")
+    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
+    if library equals 0:
+        return history_status("skipped")
+    set tmp_parent_fd to workspace_root_open(library and "/private/tmp")
+    set devnull_fd to native_open_mode(library and "/dev/null" and 2 and 0)
+    if tmp_parent_fd < 0 or else devnull_fd < 0:
+        if tmp_parent_fd >= 0:
+            set cl to net_close(tmp_parent_fd)
+        if devnull_fd >= 0:
+            set cl to net_close(devnull_fd)
+        set cl to ep_dlclose(library)
+        return history_status("skipped")
+    set tmp_name to concat("echo-rsi-preflight-" and ptr_to_str(ep_uuid_v4()))
+    set tmp_dir to concat("/private/tmp/" and tmp_name)
+    set tmp_root_fd to workspace_directory_open(library and tmp_parent_fd and tmp_name and 1)
+    if tmp_root_fd < 0:
+        set cl to net_close(devnull_fd)
+        set cl to net_close(tmp_parent_fd)
+        set cl to ep_dlclose(library)
+        return history_status("skipped")
+    set cp_rc to rsi_preflight_run_command(library and "/bin/cp" and ["-R",concat(source_root and "/app"),concat(tmp_dir and "/app")] and tmp_parent_fd and devnull_fd and 30000)
+    set sym_fn to ep_dlsym(library and "symlinkat")
+    set sym_rc to -1
+    if sym_fn is not equal to 0:
+        set sym_rc to ep_dlcall3(sym_fn and str_to_ptr(stdlib) and tmp_root_fd and str_to_ptr("stdlib"))
+    if cp_rc is not equal to 0 or else sym_rc is not equal to 0:
+        set cl to net_close(tmp_root_fd)
+        set rm_rc to rsi_preflight_cleanup(library and tmp_parent_fd and devnull_fd and tmp_dir)
+        set cl to net_close(devnull_fd)
+        set cl to net_close(tmp_parent_fd)
+        set cl to ep_dlclose(library)
+        return history_status("skipped")
+    set write_err to 0
+    for each change in changes:
+        set path to provider_value(tokens and provider_member(tokens and change and "path"))
+        set source to provider_value(tokens and provider_member(tokens and change and "source"))
+        if rsi_preflight_write_overlay(library and tmp_root_fd and path and source) is not equal to 0:
+            set write_err to 1
+            break
+    if write_err is not equal to 0:
+        set cl to net_close(tmp_root_fd)
+        set rm_rc to rsi_preflight_cleanup(library and tmp_parent_fd and devnull_fd and tmp_dir)
+        set cl to net_close(devnull_fd)
+        set cl to net_close(tmp_parent_fd)
+        set cl to ep_dlclose(library)
+        return history_status("skipped")
+    # Build check target list: every changed file first (fast syntax/truncation check),
+    # then whole-app entrypoints app/discord_agent.ep and app/server.ep.
+    set check_targets to create_list()
+    for each change in changes:
+        set added to append_list(check_targets and provider_value(tokens and provider_member(tokens and change and "path")))
+    set added to append_list(check_targets and "app/discord_agent.ep")
+    set added to append_list(check_targets and "app/server.ep")
+    set failed_target to ""
+    set compiler_out to ""
+    set check_index to 0
+    repeat while check_index < length_list(check_targets):
+        set target to archive_list_text(check_targets and check_index)
+        set log_path to concat(tmp_dir and concat("/check-" and concat(int_to_string(check_index) and ".log")))
+        set log_fd to native_open_mode(library and log_path and 1538 and 384)
+        if log_fd < 0:
+            set check_index to check_index + 1
+            continue
+        set rc to rsi_preflight_run_command(library and compiler and ["check",target] and tmp_root_fd and log_fd and 60000)
+        set cl to net_close(log_fd)
+        if rc is not equal to 0:
+            set failed_target to target
+            set out_ptr to read_file(log_path)
+            if out_ptr is not equal to 0:
+                set raw_out to ptr_to_str(out_ptr)
+                if string_length(raw_out) > 2400:
+                    set compiler_out to ptr_to_str(substring(raw_out and 0 and 2400))
+                else:
+                    set compiler_out to raw_out
+            else:
+                set compiler_out to concat("epc check exited with wait_status=" and int_to_string(rc))
+            break
+        set check_index to check_index + 1
+    set cl to net_close(tmp_root_fd)
+    set rm_rc to rsi_preflight_cleanup(library and tmp_parent_fd and devnull_fd and tmp_dir)
+    set cl to net_close(devnull_fd)
+    set cl to net_close(tmp_parent_fd)
+    set cl to ep_dlclose(library)
+    if string_length(failed_target) > 0:
+        set direction to "Fix the exact epc compiler error reported in compiler_output, verify in your workspace with workspace_build (mode check on app/discord_agent.ep and app/server.ep), and call self_improve again."
+        if string_contains(compiler_out and "Unterminated string") or else string_contains(compiler_out and "Lexer Error") or else string_contains(compiler_out and "Parse Error") or else string_contains(compiler_out and "Unexpected"):
+            set direction to "Your submitted source was truncated or syntactically broken (inspect compiler_output and submitted_files[].tail). CRITICAL JSON-ESCAPING RULE FOR self_improve: because changes is a JSON array, Epilog string literals containing an escaped quote followed by a colon immediately before a closing quote (such as concat(\"{\\\"principal\\\": or concat(\"{\\\"content\\\":) trigger a model tokenizer escape bug (\\\\\":\") that closes the JSON string mid-file. Fix this permanently in your edited file by replacing raw \"{\\\"key\\\":\" literals with provider_quote(\"key\") — e.g. concat(\"{\" and concat(provider_quote(\"key\") and \":\")) — which has zero escaped quotes and produces byte-identical JSON. Edit your workspace file, verify with workspace_build, and call self_improve again."
+        set detail to concat("{\"failed_target\":" and provider_quote(failed_target))
+        set detail to concat(detail and concat(",\"compiler_output\":" and provider_quote(compiler_out)))
+        set detail to concat(detail and concat(",\"submitted_files\":" and rsi_preflight_file_summary(tokens and changes)))
+        set detail to concat(detail and concat(",\"direction\":" and concat(provider_quote(direction) and "}")))
+        return ["build-failed",detail]
+    return history_status("ok")

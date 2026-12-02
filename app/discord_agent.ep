@@ -12,6 +12,7 @@ import "discord/typing"
 import "discord/job_worker"
 import "discord/job_dispatch"
 import "discord/autonomy_summary"
+import "discord/rsi_followup"
 import "discord/background_supervisor"
 import "discord/voice_dispatch"
 import "string"
@@ -41,7 +42,7 @@ define discord_agent_main returning Int:
         return 1
     if get_argument_count() equals 15 and not (get_argument(13) equals "--turn"):
         return 1
-    if get_argument_count() equals 16 and not (get_argument(13) equals "--job" or else get_argument(13) equals "--summary"):
+    if get_argument_count() equals 16 and not (get_argument(13) equals "--job" or else get_argument(13) equals "--summary" or else get_argument(13) equals "--rsi-followup"):
         return 1
     set identity_path to ptr_to_str(get_env("ECHO_IDENTITY_FILE"))
     set architecture_path to ptr_to_str(get_env("ECHO_SYSTEM_PROFILE"))
@@ -75,12 +76,17 @@ define discord_agent_main returning Int:
             if string_length(selected) equals 0:
                 set selected to profile
             set outcome to discord_autonomy_summary_execute(journal and database and get_argument(14) and get_argument(15) and selected)
+        else if get_argument(13) equals "--rsi-followup":
+            set selected to agent_provider_read(database and get_argument(14))
+            if string_length(selected) equals 0:
+                set selected to profile
+            set outcome to discord_rsi_followup_execute(journal and database and get_argument(14) and get_argument(15) and selected)
         else:
             set outcome to discord_job_execute(journal and database and token and bot and admins and profile and get_argument(14) and get_argument(15))
         display outcome
         set closed to sql_close(database)
         set closed to sql_close(journal)
-        if outcome equals "completed" or else outcome equals "waiting" or else outcome equals "cancelled":
+        if outcome equals "completed" or else outcome equals "waiting" or else outcome equals "cancelled" or else outcome equals "enqueued" or else outcome equals "already-settled":
             return 0
         return 10
     if discord_foreground_release_schema(journal) is not equal to 0:
@@ -113,6 +119,7 @@ define discord_agent_main returning Int:
     set memory_children to create_list()
     set background_children to create_list()
     set summary_process to 0
+    set rsi_followup_process to 0
     set voice_children to create_list()
     set voice_config to discord_voice_launch_config()
     if discord_voice_launch_schema(journal) is not equal to 0 or else discord_voice_launch_recover(journal) is not equal to 0:
@@ -146,12 +153,29 @@ define discord_agent_main returning Int:
     set typing_token to concat("" and token)
     set typing_bot to concat("" and bot)
     spawn discord_typing_worker(get_argument(1) and typing_token and get_argument(3) and get_argument(4) and typing_bot and typing_control and typing_completed)
+    set delivery_lib to discord_library_open(get_argument(1))
+    set delivery_conn to 0
+    if delivery_lib is not equal to 0:
+        set init_fn to ep_dlsym(delivery_lib and "curl_easy_init")
+        if init_fn is not equal to 0:
+            set delivery_conn to ep_dlcall0(init_fn)
+    set cached_secrets to discord_redaction_secrets(token)
+    set secrets_loaded_ms to ep_time_now_ms()
     repeat while not file_exists(get_argument(6)):
+        set loop_now_ms to ep_time_now_ms()
+        if cached_secrets equals 0 or else loop_now_ms - secrets_loaded_ms >= 30000:
+            set cached_secrets to discord_redaction_secrets(token)
+            set secrets_loaded_ms to loop_now_ms
         if summary_process > 0 and discord_process_poll(summary_process) is not equal to 0:
             set summary_process to 0
         set summary_active to 0
         if summary_process > 0:
             set summary_active to 1
+        if rsi_followup_process > 0 and discord_process_poll(rsi_followup_process) is not equal to 0:
+            set rsi_followup_process to 0
+        set rsi_followup_active to 0
+        if rsi_followup_process > 0:
+            set rsi_followup_active to 1
         set remaining_voice to create_list()
         for each voice in voice_children:
             set result to discord_process_poll(get_list(voice and 1))
@@ -179,7 +203,7 @@ define discord_agent_main returning Int:
             set process to get_list(worker and 0)
             set result to discord_process_poll(process)
             if result equals 0:
-                set released to discord_foreground_release(journal and database and archive_list_text(worker and 1))
+                set released to discord_foreground_release_known(journal and database and archive_list_text(worker and 1) and cached_secrets)
                 if released equals 1:
                     set added to append_list(memory_children and process)
                 else:
@@ -198,7 +222,7 @@ define discord_agent_main returning Int:
             if result equals 0:
                 set added to append_list(remaining_jobs and job)
         set background_children to remaining_jobs
-        if discord_maintenance_ack(journal and length_list(children) + length_list(memory_children) + length_list(background_children) + length_list(voice_children) + summary_active) is not equal to 0:
+        if discord_maintenance_ack(journal and length_list(children) + length_list(memory_children) + length_list(background_children) + length_list(voice_children) + summary_active + rsi_followup_active) is not equal to 0:
             display "Maintenance drain receipt unavailable."
             break
         if echo_maintenance_active():
@@ -215,28 +239,47 @@ define discord_agent_main returning Int:
         if discord_worker_reconcile(journal) is not equal to 0:
             display "Delivery observation requires recovery."
             break
-        set pending to discord_reply_due(journal and ep_time_now_ms())
-        if archive_list_text(pending and 0) equals "found":
-            set delivered to discord_worker_deliver(get_argument(1) and token and journal and archive_list_text(pending and 1) and bot and admins and get_argument(5) and get_argument(6))
+        # Drain consecutive ready chunks of a multi-part reply without inserting
+        # a 500ms sleep between parts. Every chunk still performs full live
+        # access, source and barrier checks immediately before POST.
+        set delivery_burst to 0
+        set delivery_failed to 0
+        repeat while delivery_burst < 8 and not file_exists(get_argument(6)):
+            set pending to discord_reply_due(journal and ep_time_now_ms())
+            if not (archive_list_text(pending and 0) equals "found"):
+                break
+            set pending_identity to archive_list_text(pending and 1)
+            set delivered to discord_worker_deliver_pooled(get_argument(1) and token and journal and pending_identity and bot and admins and get_argument(5) and get_argument(6) and delivery_conn and cached_secrets)
             display concat("delivery: " and delivered)
             # Retry only fresh read checks on a held pending intent. Actual POST
             # retry remains governed by delivery.ep's rate/uncertainty rules.
-            set pending_identity to archive_list_text(pending and 1)
             if discord_reply_reschedule(journal and pending_identity and delivered and ep_time_now_ms()) is not equal to 0:
+                set delivery_failed to 1
                 break
+            if not (delivered equals "recorded"):
+                break
+            set delivery_burst to delivery_burst + 1
+        if delivery_failed is not equal to 0:
+            break
         # A ready reply takes priority over ephemeral typing feedback.
         # Typing runs independently of inference and reply delivery.
         # Use the current provider's reported independent inference slots.
         # Different conversations may progress concurrently; a durable claim
         # serializes each user-in-channel/DM conversation.
-        if summary_process equals 0 and length_list(children) + background_active < slots:
+        if summary_process equals 0 and length_list(children) + background_active + rsi_followup_active < slots:
             set summary_process to discord_autonomy_summary_dispatch(database and job_arguments)
             if summary_process < 0:
                 set summary_process to 0
             if summary_process > 0:
                 set summary_active to 1
-        if length_list(children) + background_active + summary_active >= slots:
-            set waited to select(waits and 100)
+        if rsi_followup_process equals 0 and length_list(children) + background_active + summary_active < slots:
+            set rsi_followup_process to discord_rsi_followup_dispatch(database and job_arguments)
+            if rsi_followup_process < 0:
+                set rsi_followup_process to 0
+            if rsi_followup_process > 0:
+                set rsi_followup_active to 1
+        if length_list(children) + background_active + summary_active + rsi_followup_active >= slots:
+            set waited to select(waits and 50)
             continue
         set claimed to discord_worker_claim(journal)
         if archive_list_text(claimed and 0) equals "claimed":
@@ -263,7 +306,16 @@ define discord_agent_main returning Int:
                 set launched to discord_background_launch_one(journal and database and job_arguments)
             if archive_list_text(launched and 0) equals "worker-started":
                 set added to append_list(background_children and launched)
-        set waited to select(waits and 500)
+        if length_list(children) > 0:
+            set waited to select(waits and 50)
+        else:
+            set waited to select(waits and 500)
+    if delivery_conn is not equal to 0 and delivery_lib is not equal to 0:
+        set cleanup_fn to ep_dlsym(delivery_lib and "curl_easy_cleanup")
+        if cleanup_fn is not equal to 0:
+            set cleaned to ep_dlcall1(cleanup_fn and delivery_conn)
+    if delivery_lib is not equal to 0:
+        set closed_lib to ep_dlclose(delivery_lib)
     if file_exists(get_argument(6)):
         set status to 0
     # Retain ownership until every child observes the stop file or finishes.
@@ -286,6 +338,9 @@ define discord_agent_main returning Int:
             set waited to select(waits and 100)
     if summary_process > 0:
         repeat while discord_process_poll(summary_process) equals 0:
+            set waited to select(waits and 100)
+    if rsi_followup_process > 0:
+        repeat while discord_process_poll(rsi_followup_process) equals 0:
             set waited to select(waits and 100)
     if jobs_enabled:
         set settled to discord_background_settle(journal and database)

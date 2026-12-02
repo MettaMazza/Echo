@@ -226,14 +226,15 @@ def review(bridge, archive, run, after, port, secret_files, report_dir):
     page['previous_findings_in_same_scope'] = recent_findings(archive, scope['scope'])
     clean = redact(page, secrets)
     prompt = Path(__file__).with_name('monitor_prompt.txt').read_text()
-    body = dict(stream=False, echo_background=True, cache_prompt=False, max_tokens=4096,
+    body = dict(stream=False, echo_background=True, cache_prompt=False, max_tokens=8192,
+                reasoning_effort='low',
                 response_format={"type": "json_object"},
                 messages=[dict(role='system', content=prompt),
                           dict(role='user', content=json.dumps(clean, ensure_ascii=False))])
     request = urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions',
                                      data=json.dumps(body).encode(),
                                      headers={'Content-Type': 'application/json'})
-    with urllib.request.urlopen(request, timeout=180) as response:
+    with urllib.request.urlopen(request, timeout=300) as response:
         data = response.read(262145)
     if len(data) > 262144:
         raise ValueError('oversize model response')

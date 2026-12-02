@@ -1,9 +1,16 @@
 import "event_store"
 import "fs"
+import "location"
 import "runtime_lock"
+import "../lifecycle/maintenance"
 
 # Verify the database structure and every session without loading all events.
 define archive_verify_all with database as Int returning Int:
+    return archive_verify_all_mode(database and 0)
+
+define archive_verify_all_mode with database as Int and background as Int returning Int:
+    if background is not equal to 0 and echo_maintenance_active() is not equal to 0:
+        return 2
     set statement to archive_prepare(database and "PRAGMA integrity_check;")
     if statement equals 0:
         return 1
@@ -17,6 +24,8 @@ define archive_verify_all with database as Int returning Int:
     set finished to ep_sqlite3_finalize(statement)
     if healthy equals 0 or else next_result is not equal to 101 or else finished is not equal to 0:
         return 1
+    if background is not equal to 0 and echo_maintenance_active() is not equal to 0:
+        return 2
     set statement to archive_prepare(database and "PRAGMA foreign_key_check;")
     if statement equals 0:
         return 1
@@ -29,6 +38,9 @@ define archive_verify_all with database as Int returning Int:
         return 1
     set result to ep_sqlite3_step(statement)
     repeat while result equals 100:
+        if background is not equal to 0 and echo_maintenance_active() is not equal to 0:
+            set finished to ep_sqlite3_finalize(statement)
+            return 2
         set session to ptr_to_str(ep_sqlite3_column_text(statement and 0))
         if archive_verify(database and session) is not equal to 0:
             set finished to ep_sqlite3_finalize(statement)
@@ -64,13 +76,21 @@ define archive_snapshot_mode with database as Int and destination as Str and bac
     set snapshot to sql_open(destination)
     if snapshot equals 0:
         return 1
+    # Destination is an exclusive, unverified candidate until archive_verify_all
+    # and the FULL-synchronous echo_snapshot_receipt transaction succeed below.
+    # Avoid per-step rollback-journal fsyncs on external media during bulk copy.
+    set tuned to sql_execute(snapshot and "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA locking_mode=EXCLUSIVE; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;")
     set copied to archive_snapshot_copy(database and snapshot and background)
     if copied is not equal to 0:
         set closed to sql_close(snapshot)
         return copied
-    if archive_verify_all(snapshot) is not equal to 0:
+    if sql_execute(snapshot and "PRAGMA locking_mode=NORMAL; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;") is not equal to 0:
         set closed to sql_close(snapshot)
         return 1
+    set verified to archive_verify_all_mode(snapshot and background)
+    if verified is not equal to 0:
+        set closed to sql_close(snapshot)
+        return verified
     set receipt to "PRAGMA synchronous=FULL; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS echo_snapshot_receipt (identity INTEGER PRIMARY KEY CHECK(identity=1), event_count INTEGER NOT NULL, last_sequence INTEGER NOT NULL); INSERT OR REPLACE INTO echo_snapshot_receipt SELECT 1,COUNT(*),COALESCE(MAX(sequence),0) FROM echo_events; COMMIT;"
     if sql_execute(snapshot and receipt) is not equal to 0:
         set closed to sql_close(snapshot)
@@ -145,6 +165,9 @@ define archive_snapshot_copy with source as Int and destination as Int and backg
     set waits to [idle]
     repeat while 1 equals 1:
         if background:
+            if echo_maintenance_active() is not equal to 0:
+                set result to 2
+                break
             if get_argument_count() equals 15 and also get_argument(13) equals "--turn" and also file_exists(get_argument(6)):
                 set result to 2
                 break
@@ -160,7 +183,7 @@ define archive_snapshot_copy with source as Int and destination as Int and backg
             if archive_list_text(claimed and 1) equals "1":
                 set result to 2
                 break
-        set status to ep_dlcall2(step and backup and 64)
+        set status to ep_dlcall2(step and backup and 4096)
         if status equals 101:
             set result to 0
             break

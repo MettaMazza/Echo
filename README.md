@@ -1,4 +1,4 @@
-> Current implementation and measured verification: [16 November runtime status](docs/CURRENT-BUILD.md). Historical release evidence below is not a fresh full-suite claim.
+> Current implementation and measured verification: [2 December runtime status](docs/CURRENT-BUILD.md) · [Minimum model & memory requirements](docs/MODEL-QUALIFICATION.md). Historical release evidence below is not a fresh full-suite claim.
 
 # Echo — a local AI with lasting context and a community home
 
@@ -45,12 +45,14 @@ The deployed [QoL features](docs/echo-qol-20261116.md) add a scoped working note
 
 A separate background [runtime self-monitor](docs/self-monitor.md) reviews scoped execution evidence and produces actionable findings for Echo. It preserves evidence references and privacy boundaries, yields to foreground inference, and does not automatically submit RSI changes or deploy them.
 
-The configured host uses a local primary reasoning model through llama.cpp, with separate configured media services. Normal agent reasoning retains its configured setting. Substantive compaction generation, review and repair retain explicit high reasoning with thinking enabled. Persistent inference caching reuses compatible state without shrinking the useful context window. Exact model choice and runtime settings are host configuration, not bundled dependencies.
+The configured host uses a local primary reasoning model through llama.cpp, with separate configured media services. Normal agent reasoning retains its configured setting. Substantive compaction generation, review and repair request low-effort reasoning with thinking enabled (`chat_template_kwargs.reasoning_effort = "low"`, honored by Qwen3.8 templates and safely ignored by Qwen3.5) and pack oversized tool payloads while keeping archive originals intact. Persistent inference caching reuses compatible state without shrinking the useful context window. Exact model choice and runtime settings are host configuration, not bundled dependencies; see [minimum model & memory requirements](docs/MODEL-QUALIFICATION.md) for measured RAM floors at Echo's mandatory full context (`n_ctx == n_ctx_train`).
 
 ## Start exploring
 
 | I want to… | Start here |
 |---|---|
+| Check minimum model & RAM requirements | [Model & memory qualification](docs/MODEL-QUALIFICATION.md) |
+| Check what is deployed right now | [Current deployed build (2 December 2026)](docs/CURRENT-BUILD.md) |
 | Talk with Echo | [Discord invitation](https://discord.gg/9QU2rXwGVF) |
 | Understand every feature and its status | [Feature matrix](docs/releases/1.9/FEATURES.md) |
 | Set up the source on a compatible Mac | [Build](docs/BUILD-AND-TEST.md) and [operations](docs/OPERATIONS.md) |

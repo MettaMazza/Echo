@@ -21,6 +21,68 @@ define rsi_request_admit with database as Int and event as Str and allowed_princ
         return history_status("source-read-failed")
     return result
 
+# Verify that a resolved rsi_candidate_request payload matches a workspace-ref
+# tool_call: exact run_id, call_id, objective, ordered paths, before_sha256,
+# inline source equality, and ep_sha256(resolved.source) == tool_call.after_sha256.
+define rsi_admission_verify_resolved with run as Str and call_id as Str and arguments as Str and recorded_payload as Str returning Str:
+    set env_toks to provider_json_tokens(recorded_payload)
+    if env_toks equals 0 or else provider_unique_objects(env_toks) equals 0 or else not (provider_kind(env_toks and 0) equals "{"):
+        return ""
+    set idx to 1
+    set fields to 0
+    repeat while not (provider_kind(env_toks and idx) equals "}"):
+        set k to provider_value(env_toks and idx)
+        if not (k equals "run_id" or else k equals "call_id" or else k equals "request"):
+            return ""
+        set fields to fields + 1
+        set idx to provider_after(env_toks and idx + 2)
+        if provider_kind(env_toks and idx) equals ",":
+            set idx to idx + 1
+    if fields is not equal to 3:
+        return ""
+    if not (provider_value(env_toks and provider_member(env_toks and 0 and "run_id")) equals run) or else not (provider_value(env_toks and provider_member(env_toks and 0 and "call_id")) equals call_id):
+        return ""
+    set req_field to provider_member(env_toks and 0 and "request")
+    if not (provider_kind(env_toks and req_field) equals "{"):
+        return ""
+    set req_after to provider_after(env_toks and req_field)
+    if req_after < 1:
+        return ""
+    set req_start to get_list(get_list(env_toks and req_field) and 1)
+    set req_finish to get_list(get_list(env_toks and req_after - 1) and 2)
+    set resolved to ptr_to_str(substring(recorded_payload and req_start and req_finish - req_start))
+    if rsi_request_valid(resolved) equals 0:
+        return ""
+    set arg_toks to provider_json_tokens(arguments)
+    set rec_toks to provider_json_tokens(resolved)
+    if arg_toks equals 0 or else rec_toks equals 0:
+        return ""
+    if not (provider_value(arg_toks and provider_member(arg_toks and 0 and "objective")) equals provider_value(rec_toks and provider_member(rec_toks and 0 and "objective"))):
+        return ""
+    set arg_changes to provider_items(arg_toks and provider_member(arg_toks and 0 and "changes"))
+    set rec_changes to provider_items(rec_toks and provider_member(rec_toks and 0 and "changes"))
+    if arg_changes equals 0 or else rec_changes equals 0 or else length_list(arg_changes) is not equal to length_list(rec_changes):
+        return ""
+    set i to 0
+    repeat while i < length_list(arg_changes):
+        set a_item to get_list(arg_changes and i)
+        set r_item to get_list(rec_changes and i)
+        if not (provider_value(arg_toks and provider_member(arg_toks and a_item and "path")) equals provider_value(rec_toks and provider_member(rec_toks and r_item and "path"))):
+            return ""
+        if not (provider_value(arg_toks and provider_member(arg_toks and a_item and "before_sha256")) equals provider_value(rec_toks and provider_member(rec_toks and r_item and "before_sha256"))):
+            return ""
+        set r_source to provider_value(rec_toks and provider_member(rec_toks and r_item and "source"))
+        set a_src_field to provider_member(arg_toks and a_item and "source")
+        if a_src_field >= 0:
+            if not (provider_value(arg_toks and a_src_field) equals r_source):
+                return ""
+        else:
+            set expected_after to provider_value(arg_toks and provider_member(arg_toks and a_item and "after_sha256"))
+            if not (ep_sha256(r_source) equals expected_after):
+                return ""
+        set i to i + 1
+    return resolved
+
 define rsi_admission_bind with database as Int and event as Str and row as List and allowed_principals as Str returning List:
     set session to archive_list_text(row and 1)
     set run to archive_list_text(row and 3)
@@ -35,15 +97,22 @@ define rsi_admission_bind with database as Int and event as Str and row as List 
         return history_status("request-identity-mismatch")
     set original to provider_json_tokens(archive_list_text(row and 8))
     set arguments to provider_value(original and provider_member(original and 0 and "arguments"))
-    if rsi_request_valid(arguments) equals 0:
+    set bound_request to ""
+    if rsi_request_valid(arguments) equals 1:
+        set payload to concat("{\"run_id\":" and provider_quote(run))
+        set payload to concat(payload and concat(",\"call_id\":" and provider_quote(call_id)))
+        set payload to concat(payload and concat(",\"request\":" and concat(arguments and "}")))
+        if not (payload equals archive_list_text(row and 2)):
+            return history_status("request-source-mismatch")
+        set bound_request to arguments
+    else if rsi_request_valid_call(arguments) equals 1:
+        set bound_request to rsi_admission_verify_resolved(run and call_id and arguments and archive_list_text(row and 2))
+        if string_length(bound_request) equals 0:
+            return history_status("request-source-mismatch")
+    else:
         return history_status("request-invalid")
-    set payload to concat("{\"run_id\":" and provider_quote(run))
-    set payload to concat(payload and concat(",\"call_id\":" and provider_quote(call_id)))
-    set payload to concat(payload and concat(",\"request\":" and concat(arguments and "}")))
-    if not (payload equals archive_list_text(row and 2)):
-        return history_status("request-source-mismatch")
     set result to history_status("authorized")
-    set added to append_list(result and arguments)
+    set added to append_list(result and bound_request)
     set added to append_list(result and archive_list_text(row and 7))
     set added to append_list(result and run)
     return result
