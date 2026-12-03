@@ -1,0 +1,405 @@
+import "../context/qol_config"
+import "../security/tool_policy"
+import "../archive/file_stage"
+import "../workspace/native_process"
+import "../workspace/directories"
+import "../transport/native_open"
+import "fs"
+
+# Admin-authorized runtime QoL flag management tool (qol_flags).
+# Persists non-protected boolean flags and non-negative integer thresholds to
+# Echo's runtime flag store (qol_overrides_path()), records an immutable
+# qol_flag_change audit event in echo_events, and best-effort publishes a
+# durable policy notice. Host-pinned settings in root qol.json remain read-only.
+
+define qol_flags_name_valid with name as Str returning Int:
+    set n to string_length(name)
+    if n < 1 or else n > 64:
+        return 0
+    set first_ch to get_character(name and 0)
+    if first_ch < 97 or else first_ch > 122:
+        return 0
+    set i to 1
+    repeat while i < n:
+        set ch to get_character(name and i)
+        set ok_lower to 0
+        if ch >= 97 and ch <= 122:
+            set ok_lower to 1
+        set ok_digit to 0
+        if ch >= 48 and ch <= 57:
+            set ok_digit to 1
+        set ok_under to 0
+        if ch equals 95:
+            set ok_under to 1
+        if ok_lower equals 0 and ok_digit equals 0 and ok_under equals 0:
+            return 0
+        set i to i + 1
+    return 1
+
+define qol_flags_str_less with a as Str and b as Str returning Int:
+    set na to string_length(a)
+    set nb to string_length(b)
+    set limit to na
+    if nb < limit:
+        set limit to nb
+    set i to 0
+    repeat while i < limit:
+        set ca to get_character(a and i)
+        set cb to get_character(b and i)
+        if ca < cb:
+            return 1
+        if ca > cb:
+            return 0
+        set i to i + 1
+    if na < nb:
+        return 1
+    return 0
+
+# Parse a flat JSON object into parallel [keys, raw_values] lists containing
+# only boolean ("true"/"false") and non-negative decimal integer entries.
+# String values (such as host filesystem paths) are never included.
+define qol_flags_parse_object with raw as Str and skip_protected as Int returning List:
+    set keys to create_list()
+    set vals to create_list()
+    set tokens to provider_json_tokens(raw)
+    if tokens equals 0 or else provider_unique_objects(tokens) equals 0 or else not (provider_kind(tokens and 0) equals "{"):
+        return [keys,vals]
+    set index to 1
+    repeat while not (provider_kind(tokens and index) equals "}"):
+        if not (provider_kind(tokens and index) equals "string"):
+            break
+        set k to provider_value(tokens and index)
+        set val_idx to index + 2
+        set vkind to provider_kind(tokens and val_idx)
+        set allow to 1
+        if skip_protected equals 1 and qol_protected_key(k) equals 1:
+            set allow to 0
+        if allow equals 1 and qol_flags_name_valid(k) equals 1:
+            if vkind equals "true":
+                set added to append_list(keys and k)
+                set added to append_list(vals and "true")
+            else if vkind equals "false":
+                set added to append_list(keys and k)
+                set added to append_list(vals and "false")
+            else if vkind equals "number":
+                set num to provider_index(tokens and val_idx)
+                if string_length(num) > 0:
+                    set added to append_list(keys and k)
+                    set added to append_list(vals and num)
+        set next_idx to provider_after(tokens and val_idx)
+        if next_idx < 0:
+            break
+        set index to next_idx
+        if provider_kind(tokens and index) equals ",":
+            set index to index + 1
+    return [keys,vals]
+
+define qol_flags_set_entry with keys as List and vals as List and target_key as Str and raw_val as Str returning Int:
+    set i to 0
+    repeat while i < length_list(keys):
+        if archive_list_text(keys and i) equals target_key:
+            set changed to set_list(vals and i and raw_val)
+            return 1
+        set i to i + 1
+    set added to append_list(keys and target_key)
+    set added to append_list(vals and raw_val)
+    return 0
+
+define qol_flags_remove_entry with keys as List and vals as List and target_key as Str returning List:
+    set nkeys to create_list()
+    set nvals to create_list()
+    set removed to 0
+    set i to 0
+    repeat while i < length_list(keys):
+        set k to archive_list_text(keys and i)
+        set v to archive_list_text(vals and i)
+        if k equals target_key:
+            set removed to 1
+        else:
+            set added to append_list(nkeys and k)
+            set added to append_list(nvals and v)
+        set i to i + 1
+    return [nkeys,nvals,removed]
+
+# Canonical sorted JSON object serialization for deterministic SHA-256 digests.
+define qol_flags_serialize with keys as List and vals as List returning Str:
+    set count to length_list(keys)
+    if count equals 0:
+        return "{}"
+    set order to create_list()
+    set i to 0
+    repeat while i < count:
+        set added to append_list(order and i)
+        set i to i + 1
+    set a to 1
+    repeat while a < count:
+        set cur_idx to get_list(order and a)
+        set cur_key to archive_list_text(keys and cur_idx)
+        set b to a - 1
+        repeat while b >= 0:
+            set prev_idx to get_list(order and b)
+            set prev_key to archive_list_text(keys and prev_idx)
+            if qol_flags_str_less(cur_key and prev_key) equals 1:
+                set moved to set_list(order and b + 1 and prev_idx)
+                set b to b - 1
+            else:
+                break
+        set placed to set_list(order and b + 1 and cur_idx)
+        set a to a + 1
+    set builder to create_builder()
+    set added to builder_append(builder and "{")
+    set pos to 0
+    repeat while pos < count:
+        set idx to get_list(order and pos)
+        set k to archive_list_text(keys and idx)
+        set v to archive_list_text(vals and idx)
+        if pos > 0:
+            set added to builder_append(builder and ",")
+        set added to builder_append(builder and provider_quote(k))
+        set added to builder_append(builder and ":")
+        set added to builder_append(builder and v)
+        set pos to pos + 1
+    set added to builder_append(builder and "}")
+    return ptr_to_str(builder_to_string(builder))
+
+define qol_flags_parent_dir with path as Str returning Str:
+    set n to string_length(path)
+    set last_slash to -1
+    set i to 0
+    repeat while i < n:
+        if get_character(path and i) equals 47:
+            set last_slash to i
+        set i to i + 1
+    if last_slash <= 0:
+        return ""
+    return ptr_to_str(substring(path and 0 and last_slash))
+
+# Atomic durable 0600 write via temp file, fsync, rename, and parent dir fsync.
+define qol_flags_atomic_write with target_path as Str and content as Str returning Int:
+    set parent to qol_flags_parent_dir(target_path)
+    if string_length(parent) equals 0:
+        return 1
+    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
+    if library equals 0:
+        return 1
+    set tmp_path to concat(parent and concat("/.qol_flags." and concat(agent_identity() and ".tmp")))
+    set fd to file_stage_open(library and tmp_path)
+    if fd < 0:
+        set cl to ep_dlclose(library)
+        return 1
+    set wr to file_stage_write(library and fd and str_to_ptr(content) and string_length(content))
+    set fin to file_stage_finish(library and fd)
+    if wr is not equal to 0 or else fin is not equal to 0:
+        set unlink_fn to ep_dlsym(library and "unlink")
+        if unlink_fn is not equal to 0:
+            set ign to ep_dlcall1(unlink_fn and str_to_ptr(tmp_path))
+        set cl to ep_dlclose(library)
+        return 1
+    set rename_fn to ep_dlsym(library and "rename")
+    if rename_fn equals 0:
+        set cl to ep_dlclose(library)
+        return 1
+    set ren to socket_signed_result(ep_dlcall2(rename_fn and str_to_ptr(tmp_path) and str_to_ptr(target_path)))
+    if ren is not equal to 0:
+        set unlink_fn to ep_dlsym(library and "unlink")
+        if unlink_fn is not equal to 0:
+            set ign to ep_dlcall1(unlink_fn and str_to_ptr(tmp_path))
+        set cl to ep_dlclose(library)
+        return 1
+    set dir_fd to workspace_root_open(library and parent)
+    if dir_fd >= 0:
+        set fsync_fn to ep_dlsym(library and "fsync")
+        if fsync_fn is not equal to 0:
+            set ign to ep_dlcall1(fsync_fn and dir_fd)
+        set cl_dir to net_close(dir_fd)
+    set cl to ep_dlclose(library)
+    return 0
+
+# Best-effort durable policy notice via direct argv (no shell). Skipped when
+# ECHO_QOL_OVERRIDES is set (isolated tests).
+define qol_flags_emit_notice with summary as Str and digest as Str returning Int:
+    if string_length(ptr_to_str(get_env("ECHO_QOL_OVERRIDES"))) > 0:
+        return 0
+    if not file_exists("/Library/PrivilegedHelperTools/local.echo.admin"):
+        return 0
+    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
+    if library equals 0:
+        return 0
+    set root_fd to workspace_root_open(library and "/")
+    set null_fd to native_open_mode(library and "/dev/null" and 2 and 0)
+    if root_fd < 0 or else null_fd < 0:
+        if root_fd >= 0:
+            set cl to net_close(root_fd)
+        if null_fd >= 0:
+            set cl to net_close(null_fd)
+        set cl to ep_dlclose(library)
+        return 0
+    set args to ["-n","/Library/PrivilegedHelperTools/local.echo.admin","notice","--kind","policy","--summary",summary,"--version",digest,"--actor","echo"]
+    set env to ["PATH=/usr/bin:/bin"]
+    set proc to workspace_process_start("/usr/bin/sudo" and args and env and root_fd and null_fd and null_fd)
+    if proc is not equal to 0:
+        set waited to 0
+        set st to workspace_process_poll(proc)
+        repeat while st equals 0 and waited < 1500:
+            set sl to sleep_ms(25)
+            set waited to waited + 25
+            set st to workspace_process_poll(proc)
+        if st equals 0:
+            set ab to workspace_process_abort(proc)
+        set cl_p to workspace_process_close(proc)
+    set cl1 to net_close(null_fd)
+    set cl2 to net_close(root_fd)
+    set cl3 to ep_dlclose(library)
+    return 0
+
+define qol_flags_base_raw returning Str:
+    set path to ptr_to_str(get_env("ECHO_QOL_CONFIG"))
+    if string_length(path) equals 0 or else not file_exists(path):
+        return "{}"
+    set raw to read_file(path)
+    if raw equals 0:
+        return "{}"
+    return ptr_to_str(raw)
+
+define qol_flags_view_json with status as Str and extra_fields as Str returning Str:
+    set base_parsed to qol_flags_parse_object(qol_flags_base_raw() and 0)
+    set base_keys to get_list(base_parsed and 0)
+    set base_vals to get_list(base_parsed and 1)
+    set ov_raw to qol_overrides_text()
+    set ov_parsed to qol_flags_parse_object(ov_raw and 1)
+    set ov_keys to get_list(ov_parsed and 0)
+    set ov_vals to get_list(ov_parsed and 1)
+    set eff_keys to create_list()
+    set eff_vals to create_list()
+    set i to 0
+    repeat while i < length_list(base_keys):
+        set added to append_list(eff_keys and archive_list_text(base_keys and i))
+        set added to append_list(eff_vals and archive_list_text(base_vals and i))
+        set i to i + 1
+    set j to 0
+    repeat while j < length_list(ov_keys):
+        set upd to qol_flags_set_entry(eff_keys and eff_vals and archive_list_text(ov_keys and j) and archive_list_text(ov_vals and j))
+        set j to j + 1
+    set base_json to qol_flags_serialize(base_keys and base_vals)
+    set ov_json to qol_flags_serialize(ov_keys and ov_vals)
+    set eff_json to qol_flags_serialize(eff_keys and eff_vals)
+    set builder to create_builder()
+    set added to builder_append(builder and "{\"audience\":\"public-system\",\"status\":")
+    set added to builder_append(builder and provider_quote(status))
+    if string_length(extra_fields) > 0:
+        set added to builder_append(builder and ",")
+        set added to builder_append(builder and extra_fields)
+    set added to builder_append(builder and ",\"base\":")
+    set added to builder_append(builder and base_json)
+    set added to builder_append(builder and ",\"overrides\":")
+    set added to builder_append(builder and ov_json)
+    set added to builder_append(builder and ",\"effective\":")
+    set added to builder_append(builder and eff_json)
+    set added to builder_append(builder and ",\"overrides_sha256\":")
+    set added to builder_append(builder and provider_quote(ep_sha256(ov_json)))
+    set added to builder_append(builder and ",\"protected_keys\":[\"notices_file\",\"tokenizer_port\",\"notice_lines\",\"refresh_controller_notices\"]}")
+    return ptr_to_str(builder_to_string(builder))
+
+define qol_flags_record_audit with database as Int and run as Str and call_id as Str and op as Str and flag as Str and raw_val as Str and digest as Str returning Int:
+    set row to agent_run_read(database and run)
+    if row equals 0:
+        return 1
+    set session to archive_list_text(row and 0)
+    set ev_id to concat(run and concat(":qol_flag:" and call_id))
+    if archive_read_event(database and ev_id) is not equal to 0:
+        return 0
+    set payload to concat("{\"run_id\":" and provider_quote(run))
+    set payload to concat(payload and concat(",\"call_id\":" and provider_quote(call_id)))
+    set payload to concat(payload and concat(",\"operation\":" and provider_quote(op)))
+    set payload to concat(payload and concat(",\"flag\":" and provider_quote(flag)))
+    set payload to concat(payload and concat(",\"value\":" and provider_quote(raw_val)))
+    set payload to concat(payload and concat(",\"overrides_sha256\":" and concat(provider_quote(digest) and "}")))
+    return archive_append(database and session and ev_id and "qol_flag_change" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms())))
+
+define qol_flags_execute with database as Int and run as Str and call_id as Str and arguments as Str returning Str:
+    if tool_policy_allows(database and run and call_id and "qol_flags") equals 0:
+        return "{\"audience\":\"public-system\",\"status\":\"not-authorized\",\"effects\":\"none\"}"
+    set target_path to qol_overrides_path()
+    if string_length(target_path) equals 0:
+        return "{\"audience\":\"public-system\",\"status\":\"qol-not-configured\",\"effects\":\"none\"}"
+    set tokens to provider_json_tokens(arguments)
+    if tokens equals 0 or else provider_unique_objects(tokens) equals 0 or else not (provider_kind(tokens and 0) equals "{"):
+        return "{\"audience\":\"public-system\",\"status\":\"invalid-arguments\",\"effects\":\"none\"}"
+    set idx to 1
+    repeat while not (provider_kind(tokens and idx) equals "}"):
+        set k to provider_value(tokens and idx)
+        if not (k equals "operation" or else k equals "flag" or else k equals "enabled" or else k equals "number_value"):
+            return "{\"audience\":\"public-system\",\"status\":\"invalid-arguments\",\"effects\":\"none\"}"
+        set idx to provider_after(tokens and idx + 2)
+        if idx < 0:
+            return "{\"audience\":\"public-system\",\"status\":\"invalid-arguments\",\"effects\":\"none\"}"
+        if provider_kind(tokens and idx) equals ",":
+            set idx to idx + 1
+    set op_field to provider_member(tokens and 0 and "operation")
+    if not (provider_kind(tokens and op_field) equals "string"):
+        return "{\"audience\":\"public-system\",\"status\":\"invalid-arguments\",\"effects\":\"none\"}"
+    set op to provider_value(tokens and op_field)
+    if op equals "list":
+        return qol_flags_view_json("ok" and "")
+    if not (op equals "set" or else op equals "unset"):
+        return "{\"audience\":\"public-system\",\"status\":\"invalid-operation\",\"effects\":\"none\"}"
+    set flag_field to provider_member(tokens and 0 and "flag")
+    if not (provider_kind(tokens and flag_field) equals "string"):
+        return "{\"audience\":\"public-system\",\"status\":\"invalid-flag\",\"effects\":\"none\"}"
+    set flag to provider_value(tokens and flag_field)
+    if qol_protected_key(flag) equals 1:
+        return concat("{\"audience\":\"public-system\",\"status\":\"protected-key\",\"flag\":" and concat(provider_quote(flag) and ",\"effects\":\"none\",\"explanation\":\"Host-pinned settings in root qol.json cannot be overridden from runtime flags.\"}"))
+    if qol_flags_name_valid(flag) equals 0:
+        return concat("{\"audience\":\"public-system\",\"status\":\"invalid-flag-name\",\"flag\":" and concat(provider_quote(flag) and ",\"effects\":\"none\",\"direction\":\"Flag names must match ^[a-z][a-z0-9_]{0,63}$.\"}"))
+    set ov_parsed to qol_flags_parse_object(qol_overrides_text() and 1)
+    set ov_keys to get_list(ov_parsed and 0)
+    set ov_vals to get_list(ov_parsed and 1)
+    if op equals "unset":
+        set removed_res to qol_flags_remove_entry(ov_keys and ov_vals and flag)
+        set next_keys to get_list(removed_res and 0)
+        set next_vals to get_list(removed_res and 1)
+        set serialized to qol_flags_serialize(next_keys and next_vals)
+        if qol_flags_atomic_write(target_path and serialized) is not equal to 0:
+            return "{\"audience\":\"public-system\",\"status\":\"write-failed\",\"effects\":\"none\"}"
+        set digest to ep_sha256(serialized)
+        set aud to qol_flags_record_audit(database and run and call_id and "unset" and flag and "unset" and digest)
+        set notic to qol_flags_emit_notice(concat("QoL runtime override unset for " and flag) and digest)
+        set extra to concat("\"flag\":" and concat(provider_quote(flag) and ",\"value\":\"unset\""))
+        return qol_flags_view_json("unset" and extra)
+    # operation == "set"
+    set en_field to provider_member(tokens and 0 and "enabled")
+    set num_field to provider_member(tokens and 0 and "number_value")
+    set has_en to 0
+    if en_field >= 0:
+        set has_en to 1
+    set has_num to 0
+    if num_field >= 0:
+        set has_num to 1
+    if (has_en equals 1 and has_num equals 1) or else (has_en equals 0 and has_num equals 0):
+        return "{\"audience\":\"public-system\",\"status\":\"invalid-value\",\"effects\":\"none\",\"direction\":\"Supply either boolean enabled or non-negative integer number_value, not both.\"}"
+    set raw_val to ""
+    if has_en:
+        set ek to provider_kind(tokens and en_field)
+        if ek equals "true":
+            set raw_val to "true"
+        else if ek equals "false":
+            set raw_val to "false"
+        else:
+            return "{\"audience\":\"public-system\",\"status\":\"invalid-value\",\"effects\":\"none\",\"direction\":\"enabled must be a JSON boolean (true or false).\"}"
+    else:
+        set num_str to provider_index(tokens and num_field)
+        if string_length(num_str) equals 0:
+            return "{\"audience\":\"public-system\",\"status\":\"invalid-value\",\"effects\":\"none\",\"direction\":\"number_value must be a non-negative integer.\"}"
+        set raw_val to num_str
+    set upd to qol_flags_set_entry(ov_keys and ov_vals and flag and raw_val)
+    set serialized to qol_flags_serialize(ov_keys and ov_vals)
+    if qol_flags_atomic_write(target_path and serialized) is not equal to 0:
+        return "{\"audience\":\"public-system\",\"status\":\"write-failed\",\"effects\":\"none\"}"
+    set digest to ep_sha256(serialized)
+    set aud to qol_flags_record_audit(database and run and call_id and "set" and flag and raw_val and digest)
+    set notic to qol_flags_emit_notice(concat("QoL flag " and concat(flag and concat(" set to " and raw_val))) and digest)
+    set extra to concat("\"flag\":" and concat(provider_quote(flag) and concat(",\"value\":" and raw_val)))
+    return qol_flags_view_json("updated" and extra)
+
+define qol_flags_schema returning Str:
+    return "{\"type\":\"function\",\"function\":{\"name\":\"qol_flags\",\"description\":\"Admin: inspect, enable, disable, tune, or unset runtime QoL feature flags and numeric thresholds (such as claim_audit, recall_budget, sleep_consolidation, hedge_flood_min, greeting_reply_max, or any new flag you introduce via RSI). Changes persist atomically to Echo's runtime flag store, record an immutable archive audit event, and take effect immediately on the next wake or idle tick without manual edits to root qol.json. Host-pinned settings (notices_file, tokenizer_port, notice_lines, refresh_controller_notices) remain read-only. Works in both private and public admin conversations.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"operation\":{\"type\":\"string\",\"enum\":[\"list\",\"set\",\"unset\"]},\"flag\":{\"type\":\"string\"},\"enabled\":{\"type\":\"boolean\"},\"number_value\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"operation\"],\"additionalProperties\":false}}}"

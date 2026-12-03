@@ -3,6 +3,7 @@ import "../archive/history"
 import "../agent/run_state"
 import "../context/checkpoint"
 import "../context/qol_config"
+import "../lifecycle/maintenance"
 import "../security/group_history"
 import "../tools/scratchpad"
 import "sql"
@@ -288,3 +289,35 @@ define sleep_consolidation_status with database as Int and run as Str returning 
     set text to concat(text and concat(",\"settled_to\":" and int_to_string(upper)))
     set text to concat(text and concat(",\"pending_turns\":" and int_to_string(pending)))
     return concat(text and ",\"write_effects\":\"none\"}")
+
+# Native idle-only scheduler pass for Discord and Web services. Zero model
+# calls, zero network, strictly idle (no maintenance marker, no active run or
+# tool call), bounded to at most one consolidation write per idle tick.
+define sleep_consolidation_idle_tick with database as Int returning Str:
+    if qol_enabled("sleep_consolidation") equals 0:
+        return "{\"status\":\"flag-off\",\"effects\":\"none\"}"
+    if echo_maintenance_active() is not equal to 0:
+        return "{\"status\":\"maintenance\",\"effects\":\"none\"}"
+    set busy_runs to history_collect_one(archive_prepare(database and "SELECT 1 FROM echo_runs WHERE state NOT IN ('completed','cancelled','failed') LIMIT 1;"))
+    if archive_list_text(busy_runs and 0) equals "found":
+        return "{\"status\":\"busy\",\"effects\":\"none\"}"
+    set busy_tools to history_collect_one(archive_prepare(database and "SELECT 1 FROM echo_tool_calls WHERE state IN ('queued','running','uncertain') LIMIT 1;"))
+    if archive_list_text(busy_tools and 0) equals "found":
+        return "{\"status\":\"busy\",\"effects\":\"none\"}"
+    set rows to history_collect_one(archive_prepare(database and "SELECT COALESCE(json_group_array(run),'[]') FROM (SELECT r.run FROM echo_runs r JOIN echo_events e ON e.event=r.last_event WHERE r.state='completed' GROUP BY r.session HAVING MAX(e.sequence) IS NOT NULL ORDER BY MAX(e.sequence) DESC LIMIT 24);"))
+    if not (archive_list_text(rows and 0) equals "found"):
+        return "{\"status\":\"idle\",\"effects\":\"none\"}"
+    set tokens to provider_json_tokens(archive_list_text(rows and 1))
+    set items to provider_items(tokens and 0)
+    if items equals 0:
+        return "{\"status\":\"idle\",\"effects\":\"none\"}"
+    set idx to 0
+    repeat while idx < length_list(items):
+        set item to get_list(items and idx)
+        set idx to idx + 1
+        set run_id to provider_value(tokens and item)
+        if string_length(run_id) > 0:
+            set res to sleep_consolidation_run(database and run_id)
+            if string_contains(res and "\"status\":\"consolidated\"") equals 1:
+                return res
+    return "{\"status\":\"idle\",\"effects\":\"none\"}"
