@@ -1,0 +1,290 @@
+import "../archive/event_store"
+import "../archive/history"
+import "../agent/run_state"
+import "../context/checkpoint"
+import "../context/qol_config"
+import "../security/group_history"
+import "../tools/scratchpad"
+import "sql"
+import "fs"
+
+# Idle-time sleep consolidation, disabled until the operator sets the
+# sleep_consolidation flag. A pass reads a bounded window of conversation turns
+# whose runs reached the completed state and appends one new scratchpad note
+# carrying the cited original events, their archive digests, the scan window and
+# a checksum. This module never updates, deletes or rewrites an archived event;
+# the archive schema rejects those operations at the storage layer, so every
+# consolidation is re-derivable from the untouched originals and removing the
+# feature loses nothing. The summary text is produced here, deterministically,
+# with no model call and no network.
+#
+# This module defines no entry point. It is reached only through the trusted
+# self-monitor bridge (app/self_monitor_bridge.ep), which the host invokes at
+# idle time with scope and sleep operations; the runtime itself only uses the
+# bridge's existing scope and publish operations, so this file changes nothing
+# until the operator schedules the sleep operation. Scope, session and audience
+# come from the authenticated run record, never from arguments. Placeholder
+# convention matches the archive: checkpoint_prepare binds list slot N to ?N.
+
+define sleep_consolidation_version returning Str:
+    return "echo-sleep-consolidation-v1"
+
+define sleep_note_prefix returning Str:
+    return "sleep-consolidation:"
+
+define sleep_scan_cap returning Int:
+    return 200
+
+define sleep_list_cap returning Int:
+    return 100
+
+define sleep_note_name with watermark as Int returning Str:
+    return concat(sleep_note_prefix() and int_to_string(watermark))
+
+# Count the top-level objects of a machine-produced JSON array: one per item
+# whose opening brace lifts the depth to one. The only inputs are this
+# module's own row-by-row array assembly and "[]", whose generated identifiers,
+# kinds and hex digests contain no braces, so a depth scan needs no string
+# lexer and allocates nothing. A malformed value reads as empty or partial.
+define sleep_json_length with text as Str returning Int:
+    set length to string_length(text)
+    set cursor to 0
+    set depth to 0
+    set items to 0
+    repeat while cursor < length:
+        set character to substring(text and cursor and 1)
+        if character equals "{":
+            set depth to depth + 1
+            if depth equals 1:
+                set items to items + 1
+        else if character equals "}":
+            set depth to depth - 1
+        set cursor to cursor + 1
+    return items
+
+# Non-overlapping occurrences of a literal needle. Positions stay absolute:
+# string_index_of answers relative to the slice it was given, so the next
+# search advances from offset + 1 + inner, never from a slice-relative index
+# alone. Pure and deterministic; a zero-length needle counts as none.
+define sleep_count_occurrences with text as Str and needle as Str returning Int:
+    set needle_length to string_length(needle)
+    if needle_length equals 0:
+        return 0
+    set length to string_length(text)
+    set seen to 0
+    set offset to string_index_of(text and needle)
+    while not (offset < 0):
+        set seen to seen + 1
+        set rest to substring(text and offset + 1 and length - offset - 1)
+        set inner to string_index_of(rest and needle)
+        if inner < 0:
+            set offset to -1
+        else:
+            set offset to offset + 1 + inner
+    return seen
+
+# Split a machine-produced array of flat objects into item strings in order.
+# The array comes from this module's own assembly, so a depth scan is enough
+# and no JSON parser allocation is needed for a bounded window.
+define sleep_json_items with text as Str returning List:
+    set items to create_list()
+    set length to string_length(text)
+    set cursor to 0
+    set depth to 0
+    set current to ""
+    set in_item to 0
+    repeat while cursor < length:
+        set character to substring(text and cursor and 1)
+        if in_item equals 1:
+            set current to concat(current and character)
+        if character equals "[":
+            set depth to depth + 1
+        else if character equals "{":
+            set depth to depth + 1
+            if depth equals 2:
+                set current to character
+                set in_item to 1
+        else if character equals "}":
+            set depth to depth - 1
+            if depth equals 1:
+                set current to concat(current and character)
+                set added to append_list(items and current)
+                set current to ""
+                set in_item to 0
+        else if character equals "]":
+            set depth to depth - 1
+        set cursor to cursor + 1
+    return items
+
+# Pure, model-free consolidation record. The same inputs always produce the
+# same text and the same checksum, so a re-run after rollback reproduces it.
+# source_events are the archive identities and digests, not copied message
+# text: the originals stay the single authority and can be opened by name.
+define sleep_consolidation_summary with session as Str and watermark as Int and upper as Int and events as Str returning Str:
+    set head to concat("{\"status\":\"consolidated\",\"version\":" and provider_quote(sleep_consolidation_version()))
+    set head to concat(head and concat(",\"session\":" and provider_quote(session)))
+    set head to concat(head and concat(",\"consolidated_from\":" and int_to_string(watermark)))
+    set head to concat(head and concat(",\"consolidated_to\":" and int_to_string(upper)))
+    set total to sleep_json_length(events)
+    if total equals 0:
+        set empty to concat(head and ",\"events\":0,\"user_events\":0,\"final_events\":0,\"source_events\":[],\"truncated\":false")
+        return concat(empty and ",\"note\":\"Sleep consolidation found no completed-run conversation turns in this window. No derived assertion was written.\"}")
+    set users to sleep_count_occurrences(events and "\"kind\":\"user\",")
+    set finals to sleep_count_occurrences(events and "\"kind\":\"assistant_final\"")
+    set items to sleep_json_items(events)
+    set listed to total
+    if listed > sleep_list_cap():
+        set listed to sleep_list_cap()
+    set joined to "["
+    set separator to ""
+    set position to 0
+    repeat while position < listed:
+        set joined to concat(joined and concat(separator and archive_list_text(items and position)))
+        set separator to ","
+        set position to position + 1
+    set joined to concat(joined and "]")
+    set checksum to ep_sha256(concat(concat(concat(sleep_consolidation_version() and provider_quote(session)) and concat(":" and int_to_string(watermark))) and concat(concat(":" and int_to_string(upper)) and joined)))
+    set text to concat(head and concat(",\"events\":" and int_to_string(total)))
+    set text to concat(text and concat(",\"user_events\":" and int_to_string(users)))
+    set text to concat(text and concat(",\"final_events\":" and int_to_string(finals)))
+    set text to concat(text and concat(",\"source_events\":" and joined))
+    if total > sleep_list_cap():
+        set text to concat(text and ",\"truncated\":true")
+    else:
+        set text to concat(text and ",\"truncated\":false")
+    set text to concat(text and concat(",\"checksum\":\"" and concat(checksum and "\"")))
+    return concat(text and ",\"note\":\"Derived sleep summary of original archived turns. It cites source events with their archive digests; the originals remain the authority. This text is a consolidation record, not a verified interpretation or permission to change anything.\"}")
+
+define sleep_scalar with database as Int and query as Str and values as List returning Str:
+    set row to history_collect_one(checkpoint_prepare(database and query and values))
+    if not (archive_list_text(row and 0) equals "found"):
+        return ""
+    return archive_list_text(row and 1)
+
+# The watermark is the largest archived sequence already covered by a
+# consolidation note in this exact scope. Notes are append-only revisions, so
+# recovery is a reread; nothing else has to be tracked.
+define sleep_watermark with database as Int and scope as Str returning Int:
+    set text to sleep_scalar(database and "SELECT CAST(COALESCE(MAX(CAST(substr(json_extract(payload,'$.name'),1 + LENGTH(?1)) AS INTEGER)),-1) AS TEXT) FROM echo_events WHERE kind='scratchpad_revision' AND json_extract(payload,'$.principal')=?2 AND substr(json_extract(payload,'$.name'),1,LENGTH(?1))=?1 AND json_extract(payload,'$.deleted')=0;" and [sleep_note_prefix(),scope])
+    if string_length(text) equals 0:
+        return -1
+    return string_to_int(text)
+
+# Only turns belonging to runs that reached the completed state are eligible:
+# a completed run writes no further events, so its turns are settled. The
+# current run is excluded by identity and an unfinished run is excluded by
+# state, so a pass never consolidates its own live conversation.
+define sleep_settled_condition returning Str:
+    return "e.session=?1 AND e.kind IN ('user','assistant_final') AND substr(e.event,1,LENGTH(?2))<>?2 AND EXISTS(SELECT 1 FROM echo_runs r WHERE r.run=CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$.run_id') END AND r.session=e.session AND r.state='completed' AND r.run<>?3)"
+
+define sleep_upper_bound with database as Int and session as Str and run as Str returning Int:
+    set text to sleep_scalar(database and concat("SELECT CAST(COALESCE(MAX(e.sequence),-1) AS TEXT) FROM echo_events e WHERE " and sleep_settled_condition()) and [session,run,run])
+    if string_length(text) equals 0:
+        return -1
+    return string_to_int(text)
+
+# One bounded page of settled turns as a JSON array. The array is assembled
+# row by row from the stepped statement and every field is escaped through
+# SQLite json_quote, so the note stays valid JSON whatever an identifier
+# contains and no aggregate JSON function is required at prepare time. The
+# scan cap is a module constant inlined as an integer literal; the bound
+# values themselves stay parameterised.
+define sleep_batch with database as Int and session as Str and run as Str and watermark as Int returning Str:
+    set query to "SELECT json_quote(e.event),json_quote(e.kind),json_quote(COALESCE(e.digest,'')),json_quote(e.occurred),CAST(e.sequence AS TEXT) FROM echo_events e WHERE "
+    set query to concat(query and sleep_settled_condition())
+    set query to concat(query and concat(" AND e.sequence>?4 ORDER BY e.sequence ASC LIMIT ", int_to_string(sleep_scan_cap())))
+    set statement to checkpoint_prepare(database and query and [session,run,run,int_to_string(watermark)])
+    if statement equals 0:
+        return "[]"
+    set step to ep_sqlite3_step(statement)
+    set joined to "["
+    set separator to ""
+    while step equals 100:
+        set joined to concat(joined and separator)
+        set joined to concat(joined and "{\"event\":")
+        set joined to concat(joined and ptr_to_str(ep_sqlite3_column_text(statement and 0)))
+        set joined to concat(joined and ",\"kind\":")
+        set joined to concat(joined and ptr_to_str(ep_sqlite3_column_text(statement and 1)))
+        set joined to concat(joined and ",\"digest\":")
+        set joined to concat(joined and ptr_to_str(ep_sqlite3_column_text(statement and 2)))
+        set joined to concat(joined and ",\"occurred\":")
+        set joined to concat(joined and ptr_to_str(ep_sqlite3_column_text(statement and 3)))
+        set joined to concat(joined and ",\"sequence\":")
+        set joined to concat(joined and ptr_to_str(ep_sqlite3_column_text(statement and 4)))
+        set joined to concat(joined and "}")
+        set separator to ","
+        set step to ep_sqlite3_step(statement)
+    set joined to concat(joined and "]")
+    if ep_sqlite3_finalize(statement) is not equal to 0:
+        return "[]"
+    if not (step equals 101):
+        return "[]"
+    return joined
+
+# Trusted flow for one authenticated run. Scope and session are derived from
+# the run record; consolidation only ever covers turns of other runs that
+# already completed. The single write is one new scratchpad note; no original
+# event is touched and a failure to write leaves the archive exactly as found.
+define sleep_consolidation_run with database as Int and run as Str returning Str:
+    if qol_enabled("sleep_consolidation") equals 0:
+        return "{\"status\":\"flag-off\",\"effects\":\"none\"}"
+    set owner to agent_run_read(database and run)
+    if owner equals 0:
+        return "{\"status\":\"unknown-run\",\"effects\":\"none\"}"
+    set scope to scratchpad_scope(database and run)
+    if string_length(scope) equals 0:
+        return "{\"status\":\"not-authorized\",\"effects\":\"none\"}"
+    set session to archive_list_text(owner and 0)
+    if group_history_allows(database and session) equals 0:
+        return "{\"status\":\"audience-unavailable\",\"effects\":\"none\"}"
+    set watermark to sleep_watermark(database and scope)
+    set upper to sleep_upper_bound(database and session and run)
+    if upper < 0 or else upper <= watermark:
+        return concat("{\"status\":\"no-data\",\"consolidated_to\":" and concat(int_to_string(watermark) and ",\"effects\":\"none\"}"))
+    set events to sleep_batch(database and session and run and watermark)
+    set total to sleep_json_length(events)
+    if total equals 0:
+        return concat("{\"status\":\"no-data\",\"consolidated_to\":" and concat(int_to_string(watermark) and ",\"effects\":\"none\"}"))
+    set summary to sleep_consolidation_summary(session and watermark and upper and events)
+    set saved to provider_json_tokens(scratchpad_execute(database and run and concat("{\"operation\":\"write\",\"name\":" and concat(provider_quote(sleep_note_name(upper)) and concat(",\"text\":" and concat(provider_quote(summary) and "}"))))))
+    set status to provider_value(saved and provider_member(saved and 0 and "status"))
+    if status equals "saved":
+        set revision to provider_value(saved and provider_member(saved and 0 and "revision"))
+        set receipt to "{\"status\":\"consolidated\""
+        set receipt to concat(receipt and concat(",\"note\":" and provider_quote(sleep_note_name(upper))))
+        set receipt to concat(receipt and concat(",\"revision\":" and provider_quote(revision)))
+        set receipt to concat(receipt and concat(",\"events\":" and int_to_string(total)))
+        set receipt to concat(receipt and concat(",\"consolidated_from\":" and int_to_string(watermark)))
+        set receipt to concat(receipt and concat(",\"consolidated_to\":" and int_to_string(upper)))
+        set receipt to concat(receipt and ",\"originals_touched\":0}")
+        return receipt
+    if status equals "revision-conflict":
+        return "{\"status\":\"already-consolidated\",\"effects\":\"none\"}"
+    return concat("{\"status\":\"write-failed\",\"scratchpad_status\":" and concat(provider_quote(status) and ",\"effects\":\"none; originals untouched\"}"))
+
+# Read-only report for the operator or a reviewing run: watermark, window and
+# how many settled turns await consolidation. Writes nothing.
+define sleep_consolidation_status with database as Int and run as Str returning Str:
+    if qol_enabled("sleep_consolidation") equals 0:
+        return "{\"status\":\"flag-off\",\"effects\":\"none\"}"
+    set owner to agent_run_read(database and run)
+    if owner equals 0:
+        return "{\"status\":\"unknown-run\",\"effects\":\"none\"}"
+    set scope to scratchpad_scope(database and run)
+    if string_length(scope) equals 0:
+        return "{\"status\":\"not-authorized\",\"effects\":\"none\"}"
+    set session to archive_list_text(owner and 0)
+    if group_history_allows(database and session) equals 0:
+        return "{\"status\":\"audience-unavailable\",\"effects\":\"none\"}"
+    set watermark to sleep_watermark(database and scope)
+    set upper to sleep_upper_bound(database and session and run)
+    set pending to 0
+    if upper > watermark:
+        set events to sleep_batch(database and session and run and watermark)
+        set pending to sleep_json_length(events)
+    set text to concat("{\"status\":\"observed\",\"version\":" and provider_quote(sleep_consolidation_version()))
+    set text to concat(text and concat(",\"session\":" and provider_quote(session)))
+    set text to concat(text and concat(",\"consolidated_to\":" and int_to_string(watermark)))
+    set text to concat(text and concat(",\"settled_to\":" and int_to_string(upper)))
+    set text to concat(text and concat(",\"pending_turns\":" and int_to_string(pending)))
+    return concat(text and ",\"write_effects\":\"none\"}")
