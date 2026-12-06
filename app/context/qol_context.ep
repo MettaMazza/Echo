@@ -68,7 +68,7 @@ define qol_recall_manifest with database as Int and run as Str and eligible as S
     return concat(output and "\nCoverage: relevance-selected claims, not all archive messages; no token-budget truncation in this selector unless operator-configured caps below are active. Zero selected is not proof of nonexistence. Retained earlier recall remains above. Search originals for omitted topics; an unavailable semantic index can restrict this selection to standing records.")
 
 define qol_default_me returning Str:
-    return "CURRENT PROJECTS\nEcho Runtime Quality-of-Life Spec — echo-qol-spec-v1.0.0. Acceptance: (1) a me-file marker appears in a new conversation without search; stale/oversized state degrades gracefully; (2) recall omissions are distinguished from absent history; (3) changes appear on the next wake; (4) unsolicited disclaimers are inspected without manufactured admissions.\nPOSITIONS HELD\n\nOPEN QUESTIONS\n\nFOR THIS CONVERSATION\nInitialized by the operator from Echo's signed QoL request and its requested dogfood entry. This is an initial visible revision, not a claim that the acceptance tests have passed.\nLAST UPDATED / SPEC VERSION\necho-qol-spec-v1.0.0; the runtime supplies the revision timestamp below."
+    return "CURRENT PROJECTS\n(None recorded yet — self-authored working notes only; update with scratchpad name=me whenever you want.)\nPOSITIONS HELD\n\nOPEN QUESTIONS\n\nFOR THIS CONVERSATION\nFresh conversation working state (background notes only, not an assigned task).\nLAST UPDATED / SPEC VERSION\necho-qol-spec-v1.0.0; the runtime supplies the revision timestamp below."
 
 define qol_note_row with database as Int and scope as Str returning List:
     return history_collect_one(checkpoint_prepare(database and "SELECT event,json_extract(payload,'$.text'),occurred,COALESCE(json_extract(payload,'$.open_threads_expire_at'),''),COALESCE(json_extract(payload,'$.token_count'),-1),COALESCE(json_extract(payload,'$.deleted'),0) FROM echo_events WHERE kind='scratchpad_revision' AND json_extract(payload,'$.principal')=?1 AND json_extract(payload,'$.name')='me' ORDER BY sequence DESC LIMIT 1;" and [scope]))
@@ -92,7 +92,7 @@ define qol_working_state with database as Int and scope as Str returning Str:
         if begin >= 0 and finish > begin:
             set text to concat(substring(text and 0 and begin) and concat("OPEN QUESTIONS\n[Expired open threads are archived in the original revision; renew explicitly to resume them.]\n" and substring(text and finish and string_length(text) - finish)))
     set output to concat(qol_note_header() and text)
-    set output to concat(output and concat("\nRevision: " and archive_list_text(row and 1)))
+    set output to concat(output and concat("\nRevision (pass exact quoted string as previous_revision with name=\"me\"): " and provider_quote(archive_list_text(row and 1))))
     set output to concat(output and concat("; last updated: " and archive_list_text(row and 3)))
     return concat(output and concat("; open-thread expiry: " and expiry))
 
@@ -192,8 +192,44 @@ define qol_prepare_snapshot with database as Int and session as Str and run as S
     set effective_config_text to concat(config_text and concat("\n" and qol_overrides_text()))
     set runtime to concat(echo_runtime_binding(database and run) and concat(tools_digest and ep_sha256(effective_config_text)))
     set access_revision to memory_context_revision(database and run)
-    set binding to concat(access_revision and concat(runtime and concat(scope and concat(archive_list_text(note and 1) and concat(archive_list_text(recalled and 1) and concat(raw_notices and effective_config_text))))))
+    # Pin one QoL working-context snapshot per run under the same authorized
+    # scope, access_revision and runtime fingerprint. Mid-run scratchpad(me)
+    # writes are already visible in this run's tail tool observations; replacing
+    # the start-of-run snapshot mid-run would invalidate 98% of the KV cache.
+    set pinned_params to create_list()
+    set added to append_list(pinned_params and session)
+    set added to append_list(pinned_params and run)
+    set added to append_list(pinned_params and scope)
+    set added to append_list(pinned_params and access_revision)
+    set added to append_list(pinned_params and runtime)
+    set pinned_existing to history_collect_one(checkpoint_prepare(database and "SELECT event FROM echo_events WHERE session=?1 AND kind='qol_context_snapshot' AND json_extract(payload,'$.run_id')=?2 AND json_extract(payload,'$.scope')=?3 AND json_extract(payload,'$.access_revision')=?4 AND json_extract(payload,'$.runtime')=?5 LIMIT 1;" and pinned_params))
+    if archive_list_text(pinned_existing and 0) equals "found":
+        return 0
     set expired to history_collect_one(checkpoint_prepare(database and "SELECT CASE WHEN ?1='' OR julianday(?1) IS NULL OR julianday(?1)<=julianday('now') THEN 'expired' ELSE 'fresh' END;" and [archive_list_text(note and 4)]))
+    set stable_raw to concat(access_revision and concat(runtime and concat(scope and concat(archive_list_text(note and 1) and concat(raw_notices and concat(effective_config_text and archive_list_text(expired and 1)))))))
+    set stable_binding to ep_sha256(stable_raw)
+    # Also pin across interactive chat runs in the same uncompacted session
+    # window whenever substantive state (me-note, notices, runtime, access) is
+    # unchanged — avoiding 7KB per-message prompt bloat while keeping 100% KV
+    # prefix stability and immediately emitting a fresh snapshot if anything
+    # substantive changes or after compaction.
+    set win_boundary to "0"
+    set win_cp to checkpoint_read_active(database and session)
+    if win_cp is not equal to 0:
+        set win_ep to archive_read_event(database and archive_list_text(win_cp and 1))
+        if win_ep is not equal to 0:
+            set win_boundary to archive_list_text(win_ep and 7)
+    set session_pin_params to create_list()
+    set added to append_list(session_pin_params and session)
+    set added to append_list(session_pin_params and win_boundary)
+    set added to append_list(session_pin_params and scope)
+    set added to append_list(session_pin_params and access_revision)
+    set added to append_list(session_pin_params and runtime)
+    set added to append_list(session_pin_params and stable_binding)
+    set session_pinned to history_collect_one(checkpoint_prepare(database and "SELECT event FROM echo_events WHERE session=?1 AND sequence>CAST(?2 AS INTEGER) AND kind='qol_context_snapshot' AND json_valid(payload) AND json_extract(payload,'$.scope')=?3 AND json_extract(payload,'$.access_revision')=?4 AND json_extract(payload,'$.runtime')=?5 AND json_extract(payload,'$.stable_binding')=?6 ORDER BY sequence DESC LIMIT 1;" and session_pin_params))
+    if archive_list_text(session_pinned and 0) equals "found":
+        return 0
+    set binding to concat(access_revision and concat(runtime and concat(scope and concat(archive_list_text(note and 1) and concat(archive_list_text(recalled and 1) and concat(raw_notices and effective_config_text))))))
     set binding to concat(binding and archive_list_text(expired and 1))
     set identity to concat(run and concat(":qol:" and ep_sha256(binding)))
     set exists to history_collect_one(checkpoint_prepare(database and "SELECT event FROM echo_events WHERE event=?1;" and [identity]))
@@ -252,6 +288,7 @@ define qol_prepare_snapshot with database as Int and session as Str and run as S
     set payload to concat(payload and concat(",\"runtime\":" and provider_quote(runtime)))
     set payload to concat(payload and concat(",\"runtime_notice\":" and provider_quote(observed)))
     set payload to concat(payload and concat(",\"binding\":" and provider_quote(ep_sha256(binding))))
+    set payload to concat(payload and concat(",\"stable_binding\":" and provider_quote(stable_binding)))
     set through_value to archive_list_text(through and 1)
     if notices_delivered equals 0:
         set through_value to "0"
@@ -269,9 +306,22 @@ define qol_context_revision with database as Int and run as Str and revision as 
     if string_length(scope) equals 0:
         return ""
     set owner to agent_run_read(database and run)
-    set row to history_collect_one(checkpoint_prepare(database and "SELECT json_extract(payload,'$.content'),json_extract(payload,'$.access_revision') FROM echo_events WHERE session=?3 AND kind='qol_context_snapshot' AND json_extract(payload,'$.run_id')=?1 AND json_extract(payload,'$.scope')=?2 ORDER BY sequence DESC LIMIT 1;" and [run,scope,archive_list_text(owner and 0)]))
+    set sess to archive_list_text(owner and 0)
+    set row to history_collect_one(checkpoint_prepare(database and "SELECT json_extract(payload,'$.content'),json_extract(payload,'$.access_revision') FROM echo_events WHERE session=?3 AND kind='qol_context_snapshot' AND json_extract(payload,'$.run_id')=?1 AND json_extract(payload,'$.scope')=?2 ORDER BY sequence DESC LIMIT 1;" and [run,scope,sess]))
     if archive_list_text(row and 0) equals "found" and archive_list_text(row and 2) equals revision:
         return archive_list_text(row and 1)
+    # If this run skipped creating a redundant snapshot because an earlier run
+    # in the same uncompacted session window already emitted an authorized one,
+    # return empty so session_messages keeps the prefix clean and cache-pinned.
+    set win_boundary to "0"
+    set win_cp to checkpoint_read_active(database and sess)
+    if win_cp is not equal to 0:
+        set win_ep to archive_read_event(database and archive_list_text(win_cp and 1))
+        if win_ep is not equal to 0:
+            set win_boundary to archive_list_text(win_ep and 7)
+    set prior_row to history_collect_one(checkpoint_prepare(database and "SELECT 1 FROM echo_events WHERE session=?1 AND sequence>CAST(?2 AS INTEGER) AND kind='qol_context_snapshot' AND json_valid(payload) AND json_extract(payload,'$.scope')=?3 AND json_extract(payload,'$.access_revision')=?4 ORDER BY sequence DESC LIMIT 1;" and [sess,win_boundary,scope,revision]))
+    if archive_list_text(prior_row and 0) equals "found":
+        return ""
     return "QoL context unavailable; notes and earlier history have not been deleted."
 
 # Replay existing frozen working context at its original run boundary. Current

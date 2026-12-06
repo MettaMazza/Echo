@@ -46,6 +46,7 @@ import "../tools/knowledge_tools"
 import "../tools/protected_tools"
 import "../tools/rsi_request"
 import "../tools/qol_flags"
+import "../tools/host_notify"
 import "../tools/attachment_tools"
 import "../tools/execution_tool"
 import "../media/image_tool"
@@ -159,6 +160,75 @@ define agent_checklist_reply_pending with database as Int and run as Str and ses
         return 1
     return 0
 
+define agent_readonly_loop_tool with name as Str and arguments as Str returning Int:
+    if name equals "host_read_text" or else name equals "workspace_read_text" or else name equals "workspace_list" or else name equals "workspace_search" or else name equals "workspace_read_json" or else name equals "workspace_read_table" or else name equals "workspace_read_workbook" or else name equals "workspace_archive_list" or else name equals "attachment_read_text" or else name equals "discord_channels" or else name equals "discord_message_read" or else name equals "history_read" or else name equals "history_search" or else name equals "memory_sessions" or else name equals "memory_messages" or else name equals "memory_search" or else name equals "memory_read" or else name equals "trace_search" or else name equals "trace_read" or else name equals "system_inspect" or else name equals "state_inspect":
+        return 1
+    if name equals "scratchpad":
+        set fields to provider_json_tokens(arguments)
+        set op to provider_value(fields and provider_member(fields and 0 and "operation"))
+        if op equals "read" or else op equals "list":
+            return 1
+    return 0
+
+define agent_duplicate_host_hint with base as Str and arguments as Str returning Str:
+    set toks to provider_json_tokens(arguments)
+    if toks equals 0:
+        return base
+    set prog to provider_value(toks and provider_member(toks and 0 and "program"))
+    set arg_items to provider_items(toks and provider_member(toks and 0 and "arguments"))
+    set arg_list to create_list()
+    if arg_items is not equal to 0:
+        set i to 0
+        repeat while i < length_list(arg_items):
+            set added to append_list(arg_list and provider_value(toks and get_list(arg_items and i)))
+            set i to i + 1
+    return execution_attach_argv_hint(base and prog and arg_list)
+
+# Prevent multi-turn identical tool-call traps (both repeated identical failures
+# like quoted-grep retries AND repeated identical succeeding reads like 26x
+# host_read_text on the same file/offset). Resets immediately on any intervening
+# different call, user_guidance, agent_recovered, or compaction activation.
+define agent_duplicate_tool_guard with database as Int and session as Str and run as Str and name as Str and arguments as Str returning Str:
+    if name equals "autoOff" or else name equals "request_user_input" or else name equals "task_checklist":
+        return ""
+    set params to create_list()
+    set added to append_list(params and run)
+    set added to append_list(params and session)
+    set stmt to checkpoint_prepare(database and "SELECT COALESCE(json_extract(q.payload,'$.name'),''),COALESCE(json_extract(q.payload,'$.arguments'),''),COALESCE(json_extract(o.payload,'$.result.status'),''),COALESCE(CAST(json_extract(o.payload,'$.result.wait_status') AS TEXT),'0') FROM echo_tool_calls t JOIN echo_events q ON q.event=t.request_event JOIN echo_events o ON o.event=t.result_event WHERE t.run=?1 AND t.state='observed' AND q.sequence>COALESCE((SELECT MAX(s.sequence) FROM echo_events s WHERE s.session=?2 AND s.kind IN ('user_guidance','agent_recovered','compaction_attachment_verification','recap_rebuild_completed')),0) ORDER BY q.sequence DESC LIMIT 2;" and params)
+    if stmt equals 0:
+        return ""
+    set matches_fail to 0
+    set matches_read to 0
+    set rows_seen to 0
+    set is_ro to agent_readonly_loop_tool(name and arguments)
+    repeat while ep_sqlite3_step(stmt) equals 100:
+        set rows_seen to rows_seen + 1
+        set pname to concat(ptr_to_str(ep_sqlite3_column_text(stmt and 0)) and "")
+        set pargs to concat(ptr_to_str(ep_sqlite3_column_text(stmt and 1)) and "")
+        set pstatus to concat(ptr_to_str(ep_sqlite3_column_text(stmt and 2)) and "")
+        set pwait to concat(ptr_to_str(ep_sqlite3_column_text(stmt and 3)) and "")
+        if pname equals name and pargs equals arguments:
+            set failed to 0
+            if not feedback_success(pstatus):
+                set failed to 1
+            if string_length(pwait) > 0 and not (pwait equals "0"):
+                set failed to 1
+            if failed equals 1 and not (pstatus equals "duplicate-read-skipped"):
+                set matches_fail to matches_fail + 1
+            if is_ro equals 1 and (pstatus equals "duplicate-read-skipped" or else failed equals 0):
+                set matches_read to matches_read + 1
+    set closed to ep_sqlite3_finalize(stmt)
+    if rows_seen equals 2 and matches_fail equals 2:
+        set msg to concat("Blocked repeated identical failing call to " and concat(name and " (failed with the exact same arguments on the previous 2 turns). Repeating identical failing arguments will not change the result."))
+        set obs to concat("{\"status\":\"duplicate-failed-call-blocked\",\"stage\":\"tool-dispatch\",\"effects\":\"none\",\"explanation\":" and concat(provider_quote(msg) and ",\"recovery\":\"Change your arguments or choose a different tool/strategy. For host_execute: execve has no shell — remove literal quotes around patterns, remove unexpanded globs (*.ep), and do not repeat the program name in arguments.\"}"))
+        if name equals "host_execute":
+            set obs to agent_duplicate_host_hint(obs and arguments)
+        return obs
+    if rows_seen equals 2 and matches_read equals 2 and is_ro equals 1:
+        set msg to concat("Skipped duplicate read-only call to " and concat(name and ": you already executed this exact read with identical arguments on the previous 2 turns, and its output is already in your recent conversation context above."))
+        return concat("{\"status\":\"duplicate-read-skipped\",\"stage\":\"tool-dispatch\",\"effects\":\"none\",\"explanation\":" and concat(provider_quote(msg) and ",\"recovery\":\"Do NOT invoke this exact read again. Use the content already returned above to update your checklist/notes, read a different file or offset, or proceed to your next action.\"}"))
+    return ""
+
 define agent_tool_step_cancellable with database as Int and run as Str and cancellation as Int returning Int:
     set row to agent_run_read(database and run)
     if row equals 0:
@@ -242,6 +312,8 @@ define agent_tool_step_cancellable with database as Int and run as Str and cance
         set observation to "{\"status\":\"not-executed\",\"effects\":\"none\",\"cause\":\"awaiting-user-input\",\"recovery\":\"Reconsider this queued action after the user answers.\"}"
     else if task_checklist_state(database and run) equals "complete":
         set observation to "{\"status\":\"task-complete-return-result\",\"stage\":\"tool-dispatch\",\"effects\":\"none\",\"recovery\":\"All assigned checklist requirements are resolved. Return the final report to your requester now.\"}"
+    else if string_length(agent_duplicate_tool_guard(database and session and run and provider_value(tokens and name_field) and provider_value(tokens and arguments_field))) > 0:
+        set observation to agent_duplicate_tool_guard(database and session and run and provider_value(tokens and name_field) and provider_value(tokens and arguments_field))
     else if provider_value(tokens and name_field) equals "protected_change_inspect" or else provider_value(tokens and name_field) equals "protected_change_review":
         set observation to protected_tool_execute(database and run and call_id and provider_value(tokens and name_field))
     else if provider_value(tokens and name_field) equals "memory_timeline" or else provider_value(tokens and name_field) equals "memory_record" or else provider_value(tokens and name_field) equals "memory_graph" or else provider_value(tokens and name_field) equals "memory_status" or else provider_value(tokens and name_field) equals "memory_set_visibility":
@@ -256,6 +328,8 @@ define agent_tool_step_cancellable with database as Int and run as Str and cance
         set observation to rsi_cycle_execute(database and run and call_id and provider_value(tokens and arguments_field))
     else if provider_value(tokens and name_field) equals "qol_flags":
         set observation to qol_flags_execute(database and run and call_id and provider_value(tokens and arguments_field))
+    else if provider_value(tokens and name_field) equals "host_notify":
+        set observation to host_notify_execute(database and run and call_id and provider_value(tokens and arguments_field))
     else if provider_value(tokens and name_field) equals "self_improve":
         set observation to rsi_request_execute(database and run and call_id)
     else if provider_value(tokens and name_field) equals "tool_library":

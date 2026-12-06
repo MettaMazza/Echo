@@ -37,10 +37,25 @@ define agent_provider_bind with database as Int and run as Str and profile as St
         set closed to ep_sqlite3_finalize(statement)
         if closed is not equal to 0 or else not (saved_session equals archive_list_text(row and 0)) or else not (saved_kind equals "run_provider_profile"):
             return archive_rollback(database)
+        if saved_profile equals profile:
+            if sql_execute(database and "COMMIT;") is not equal to 0:
+                return archive_rollback(database)
+            return 0
+        # If this run has never dispatched a model_request (e.g. preflight failed
+        # with 503 during an operator model swap), allow an auditable rebind to
+        # the current host-configured provider without mutating original events.
+        set req_count to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_events WHERE session=?1 AND kind='model_request' AND json_valid(payload) AND json_extract(payload,'$.run_id')=?2;" and [saved_session,run]))
+        if archive_list_text(row and 2) equals "ready" and archive_list_text(req_count and 0) equals "found" and archive_list_text(req_count and 1) equals "0":
+            set rebind_id to concat(identity and concat(":rebind:" and ep_sha256(profile)))
+            set existing_rebind to archive_read_event(database and rebind_id)
+            if existing_rebind equals 0:
+                if archive_append_pending(database and saved_session and rebind_id and "run_provider_rebound" and profile and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0:
+                    return archive_rollback(database)
+            if sql_execute(database and "COMMIT;") is not equal to 0:
+                return archive_rollback(database)
+            return 0
         if sql_execute(database and "COMMIT;") is not equal to 0:
             return archive_rollback(database)
-        if saved_profile equals profile:
-            return 0
         return 2
     set closed to ep_sqlite3_finalize(statement)
     if step is not equal to 101 or else closed is not equal to 0 or else not (archive_list_text(row and 2) equals "ready") or else not (archive_list_text(row and 1) equals archive_list_text(row and 3)):
@@ -53,9 +68,9 @@ define agent_provider_read with database as Int and run as Str returning Str:
     set row to agent_run_read(database and run)
     if row equals 0:
         return ""
-    set event to archive_read_event(database and concat(run and ":provider-profile"))
-    if event equals 0:
-        return ""
-    if not (archive_list_text(event and 0) equals archive_list_text(row and 0)) or else not (archive_list_text(event and 2) equals "run_provider_profile"):
-        return ""
-    return archive_list_text(event and 3)
+    set sess to archive_list_text(row and 0)
+    set base_id to concat(run and ":provider-profile")
+    set latest to history_collect_one(checkpoint_prepare(database and "SELECT payload FROM echo_events WHERE session=?1 AND kind IN ('run_provider_profile','run_provider_rebound') AND (event=?2 OR event LIKE ?3) ORDER BY sequence DESC LIMIT 1;" and [sess,base_id,concat(base_id and ":rebind:%")]))
+    if archive_list_text(latest and 0) equals "found":
+        return archive_list_text(latest and 1)
+    return ""

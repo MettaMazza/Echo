@@ -26,6 +26,7 @@ define agent_loop_inner_provider_gated with database as Int and run as Str and p
     set waits to create_list()
     set added to append_list(waits and idle)
     set provider_retries to 0
+    set proactive_compacted to 0
     repeat while 1 equals 1:
         set row to agent_run_read(database and run)
         if row equals 0:
@@ -109,7 +110,8 @@ define agent_loop_inner_provider_gated with database as Int and run as Str and p
             set assembly_timing to concat(assembly_timing and concat(",\"context_ms\":" and int_to_string(context_finished - media_finished)))
             set assembly_timing to concat(assembly_timing and concat(",\"body_ms\":" and concat(int_to_string(body_finished - context_finished) and "}")))
             set assembly_recorded to archive_append(database and archive_list_text(row and 0) and concat(request and ":assembly") and "harness_timing" and assembly_timing and concat("unix-ms:" and int_to_string(ep_time_now_ms())))
-            set decision to agent_generate_provider_at(database and run and archive_list_text(row and 3) and request and body and profile and output_reserve and cancellation_reader and read_size and "0")
+            set soft_cap to 0
+            set decision to agent_generate_provider_headroom_at(database and run and archive_list_text(row and 3) and request and body and profile and output_reserve and soft_cap and cancellation_reader and read_size and "0")
             set status to archive_list_text(decision and 0)
             # Retry only the capacity check that prevented dispatch. Rebuild in
             # the authorized session snapshot and retain the full reply reserve.
@@ -119,14 +121,19 @@ define agent_loop_inner_provider_gated with database as Int and run as Str and p
                     return "context-recovery-required"
                 if string_length(shorter) < string_length(messages):
                     set body to session_request_body_owned(database and run and model and shorter)
-                    set decision to agent_generate_provider_at(database and run and archive_list_text(row and 3) and agent_identity() and body and profile and output_reserve and cancellation_reader and read_size and "0")
+                    set decision to agent_generate_provider_headroom_at(database and run and archive_list_text(row and 3) and agent_identity() and body and profile and output_reserve and soft_cap and cancellation_reader and read_size and "0")
                     set status to archive_list_text(decision and 0)
             if status equals "compaction-required":
                 set status to context_compact_provider(database and run and profile and output_reserve and cancellation_reader and read_size and library)
                 if status equals "activated":
+                    set proactive_compacted to 1
+                    continue
+                if soft_cap > 0:
+                    set proactive_compacted to 1
                     continue
             if status equals "advanced":
                 set provider_retries to 0
+                set proactive_compacted to 0
             if not (status equals "advanced"):
                 if agent_cancellation_pending(library and cancellation_reader) equals 1:
                     if agent_cancel_run(database and run) equals 0:
@@ -223,6 +230,15 @@ define agent_loop_provider_managed with database as Int and run as Str and profi
             set recorded to agent_attempt_record(database and run and result)
     if autonomy_enabled(database and run) and not (result equals "question-suspended"):
         set disabled to autonomy_off(database and run and concat(run and concat(":auto-exit:" and agent_identity())) and concat("Loop stopped: " and result))
+        if not (result equals "completed" or else result equals "cancelled" or else result equals "service-stopped"):
+            set stop_row to agent_run_read(database and run)
+            if stop_row is not equal to 0 and archive_list_text(stop_row and 2) equals "ready":
+                set stop_head to archive_list_text(stop_row and 3)
+                set stop_fail_event to concat(run and concat(":auto-failure:" and agent_identity()))
+                set stop_fail_payload to concat(agent_event_envelope(run and stop_head) and concat(",\"reason\":" and concat(provider_quote(result) and "}")))
+                set stop_fail_payload to feedback_enrich(stop_fail_payload and "Run" and run)
+                if archive_append(database and archive_list_text(stop_row and 0) and stop_fail_event and "agent_failure" and stop_fail_payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) equals 0:
+                    set transitioned to agent_run_transition(database and run and "ready" and stop_head and "failed" and stop_fail_event)
     if not (result equals "completed" or else result equals "cancelled"):
         set recorded to agent_attempt_record(database and run and result)
     # Durable foreground completion is distinct from memory-worker completion.

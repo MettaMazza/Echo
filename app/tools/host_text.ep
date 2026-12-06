@@ -8,21 +8,22 @@ import "history_tools"
 # never trust a caller-provided role, session or replacement argument object.
 define host_text_execute with database as Int and run as Str and call_id as Str returning Str:
     if tool_policy_allows(database and run and call_id and "host_read_text") equals 0:
-        return "{\"status\":\"not-authorized\",\"effects\":\"none\"}"
+        return "{\"status\":\"not-authorized\",\"stage\":\"tool-dispatch\",\"effects\":\"none\"}"
     set values to tool_ledger_identity(run and call_id)
     set row to history_collect_one(checkpoint_prepare(database and "SELECT e.payload FROM echo_tool_calls t JOIN echo_runs r ON r.run=t.run AND r.session=t.session JOIN echo_events e ON e.event=t.request_event AND e.session=t.session WHERE t.run=?1 AND t.call_id=?2 AND t.state='running' AND r.state='tools' AND e.kind='tool_call' AND json_valid(e.payload) AND json_extract(e.payload,'$.name')='host_read_text' AND json_extract(e.payload,'$.run_id')=?1 AND json_extract(e.payload,'$.call_id')=?2;" and values))
     if not (archive_list_text(row and 0) equals "found"):
-        return "{\"status\":\"invalid-request\",\"effects\":\"none\"}"
+        return "{\"status\":\"invalid-request\",\"stage\":\"tool-dispatch\",\"effects\":\"none\"}"
     set request to provider_json_tokens(archive_list_text(row and 1))
     set arguments to provider_value(request and provider_member(request and 0 and "arguments"))
     set tokens to provider_json_tokens(arguments)
     if tokens equals 0 or else provider_unique_objects(tokens) equals 0 or else not (provider_kind(tokens and 0) equals "{"):
-        return "{\"status\":\"invalid-arguments\"}"
+        return "{\"status\":\"invalid-arguments\",\"stage\":\"tool-dispatch\",\"effects\":\"none\",\"explanation\":\"host_read_text arguments must be a JSON object with required absolute 'path' and optional integer 'offset' (>=0) and 'characters' (>=1).\"}"
     set index to 1
     repeat while not (provider_kind(tokens and index) equals "}"):
         set key to provider_value(tokens and index)
         if not (key equals "path" or else key equals "offset" or else key equals "characters"):
-            return "{\"status\":\"invalid-arguments\"}"
+            set bad_key_msg to concat("Unsupported host_read_text field '" and concat(key and "'. host_read_text only accepts 'path' (required absolute path), 'offset' (optional int >= 0), and 'characters' (optional int >= 1) — it has no search/mode/query parameter."))
+            return concat("{\"status\":\"invalid-arguments\",\"stage\":\"tool-dispatch\",\"effects\":\"none\",\"explanation\":" and concat(provider_quote(bad_key_msg) and ",\"recovery\":\"Omit unsupported fields to read a passage, or use host_execute with program='grep' and arguments=['-rn','pattern','/path'] to search host files.\"}"))
         set index to provider_after(tokens and index + 2)
         if provider_kind(tokens and index) equals ",":
             set index to index + 1
@@ -34,29 +35,33 @@ define host_text_execute with database as Int and run as Str and call_id as Str 
     if provider_member(tokens and 0 and "characters") < 0:
         set characters to 65536
     if not (provider_kind(tokens and field) equals "string") or else (offset is less than 0 or else characters is less than 1):
-        return "{\"status\":\"invalid-arguments\"}"
+        return "{\"status\":\"invalid-arguments\",\"stage\":\"tool-dispatch\",\"effects\":\"none\",\"explanation\":\"host_read_text requires string 'path', integer 'offset' >= 0, and integer 'characters' >= 1.\"}"
     set path to provider_value(tokens and field)
     if string_length(path) < 2 or else get_character(path and 0) is not equal to 47:
-        return "{\"status\":\"invalid-arguments\"}"
+        return "{\"status\":\"invalid-arguments\",\"stage\":\"tool-dispatch\",\"effects\":\"none\",\"explanation\":\"host_read_text 'path' must be an absolute path starting with '/'. For relative workspace files use workspace_read_text.\"}"
     if group_privileged_audience_allows(database and run) equals 0 and host_public_source_path(path) equals 0:
-        return "{\"status\":\"audience-restricted\",\"effects\":\"none\",\"recovery\":\"In a public conversation this tool can read only the configured published application source (.ep files under app/). Private host files require a private administrative context.\"}"
+        set pub_root to ptr_to_str(get_env("ECHO_PUBLIC_SOURCE_ROOT"))
+        if string_length(pub_root) > 0:
+            set rec to concat("In a public conversation this tool can read any non-secret text file under active source_root: " and concat(pub_root and concat(" (e.g. " and concat(pub_root and "/app/...). Private host files outside source_root require a private administrative context."))))
+            return concat("{\"status\":\"audience-restricted\",\"stage\":\"tool-dispatch\",\"effects\":\"none\",\"source_root\":" and concat(provider_quote(pub_root) and concat(",\"recovery\":" and concat(provider_quote(rec) and "}"))))
+        return "{\"status\":\"audience-restricted\",\"stage\":\"tool-dispatch\",\"effects\":\"none\",\"recovery\":\"In a public conversation this tool can read any non-secret text file under the configured published source_root. Private host files outside source_root require a private administrative context.\"}"
     if string_length(host_execution_profile()) equals 0:
-        return "{\"status\":\"host-policy-not-configured\",\"effects\":\"none\"}"
+        return "{\"status\":\"host-policy-not-configured\",\"stage\":\"tool-dispatch\",\"effects\":\"none\"}"
     if host_secret_path(path) equals 1:
-        return "{\"status\":\"connector-secret-isolated\",\"effects\":\"none\"}"
+        return "{\"status\":\"connector-secret-isolated\",\"stage\":\"tool-dispatch\",\"effects\":\"none\"}"
     set relative to ptr_to_str(substring(path and 1 and string_length(path) - 1))
     if workspace_path_parts(relative) equals 0:
-        return "{\"status\":\"invalid-arguments\"}"
+        return "{\"status\":\"invalid-arguments\",\"stage\":\"tool-dispatch\",\"effects\":\"none\",\"explanation\":\"host_read_text 'path' must be a canonical absolute path without '..' or empty components.\"}"
     set restored to history_collect_one(archive_prepare(database and "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_attachment_restore_receipt';"))
     if not (archive_list_text(restored and 0) equals "end"):
-        return "{\"status\":\"review-required\"}"
+        return "{\"status\":\"review-required\",\"stage\":\"tool-dispatch\",\"effects\":\"none\"}"
     set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
     if library equals 0:
-        return "{\"status\":\"unavailable\"}"
+        return "{\"status\":\"unavailable\",\"stage\":\"tool-dispatch\",\"effects\":\"none\"}"
     set root to workspace_root_open(library and "/")
     if root < 0:
         set closed to ep_dlclose(library)
-        return "{\"status\":\"host-root-unavailable\"}"
+        return "{\"status\":\"host-root-unavailable\",\"stage\":\"tool-dispatch\",\"effects\":\"none\"}"
     set read to workspace_read_text(library and root and relative and 65536 and offset and characters)
     set closed to net_close(root)
     set closed to ep_dlclose(library)
@@ -80,4 +85,4 @@ define host_text_schema returning Str:
 
 
 define host_execution_schema returning Str:
-    return "{\"type\":\"function\",\"function\":{\"name\":\"host_execute\",\"description\":\"Admin host command under the Mac account permissions. Separate argv, not a shell: wildcards, pipes, redirection and substitutions are literal. stdin is closed; /dev/stdin supplies no input. Pass explicit file paths or use find to enumerate files. Prefer ls -l over ls -la when only directory contents are needed. Explicit clean environment; full durable stdout/stderr and exit evidence. Accepted Echo installation and connector secrets remain protected by host policy. Protected changes use the charter controller. No automatic uncertain retry.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"program\":{\"type\":\"string\"},\"arguments\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"program\",\"arguments\"],\"additionalProperties\":false}}}"
+    return "{\"type\":\"function\",\"function\":{\"name\":\"host_execute\",\"description\":\"Admin host command under Mac permissions. Direct execve argv, NOT a shell: NEVER wrap patterns/strings in extra quotes (for grep pass program='grep', arguments=['-rn','discord_inbox','/path'], NEVER wrapping discord_inbox in literal double or single quotes), NEVER use unexpanded shell globs like 'dir/*.ep' with ls (pass the directory path instead, or invoke program='/bin/sh', arguments=['-c','...']), NEVER escape spaces with backslashes (pass '/Library/Application Support/...'), and NEVER repeat program as arguments[0] (for pwd pass program='pwd', arguments=[]; for ls pass program='ls', arguments=['-la','/path']). stdin is closed. Accepted Echo installation and connector secrets remain protected by host policy.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"program\":{\"type\":\"string\"},\"arguments\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"program\",\"arguments\"],\"additionalProperties\":false}}}"

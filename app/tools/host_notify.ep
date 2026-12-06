@@ -1,0 +1,82 @@
+import "../security/tool_policy"
+import "../workspace/native_process"
+import "../workspace/files"
+
+# Admin-only native macOS desktop notification via injection-proof osascript argv.
+# Never invokes a shell and never exposes secrets or private paths.
+define host_notify_schema returning Str:
+    return "{\"type\":\"function\",\"function\":{\"name\":\"host_notify\",\"description\":\"Admin only: send a native macOS Notification Center banner on this Mac (useful in /auto or long tasks to proactively alert the user when something finishes or needs attention).\",\"parameters\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"maxLength\":120},\"message\":{\"type\":\"string\",\"maxLength\":400},\"subtitle\":{\"type\":\"string\",\"maxLength\":120}},\"required\":[\"title\",\"message\"],\"additionalProperties\":false}}}"
+
+define host_notify_execute with database as Int and run as Str and call_id as Str and arguments as Str returning Str:
+    if tool_policy_allows(database and run and call_id and "host_notify") equals 0:
+        return "{\"status\":\"not-authorized\",\"audience\":\"public-system\",\"effects\":\"none\"}"
+    set tokens to provider_json_tokens(arguments)
+    if tokens equals 0 or else provider_unique_objects(tokens) equals 0 or else not (provider_kind(tokens and 0) equals "{"):
+        return "{\"status\":\"invalid-arguments\",\"audience\":\"public-system\",\"effects\":\"none\"}"
+    set index to 1
+    repeat while not (provider_kind(tokens and index) equals "}"):
+        set key to provider_value(tokens and index)
+        if not (key equals "title" or else key equals "message" or else key equals "subtitle") or else not (provider_kind(tokens and index + 2) equals "string"):
+            return "{\"status\":\"invalid-arguments\",\"audience\":\"public-system\",\"effects\":\"none\"}"
+        set index to provider_after(tokens and index + 2)
+        if provider_kind(tokens and index) equals ",":
+            set index to index + 1
+    set title_field to provider_member(tokens and 0 and "title")
+    set msg_field to provider_member(tokens and 0 and "message")
+    set sub_field to provider_member(tokens and 0 and "subtitle")
+    if title_field < 0 or else msg_field < 0:
+        return "{\"status\":\"invalid-arguments\",\"audience\":\"public-system\",\"effects\":\"none\"}"
+    set title to string_trim(provider_value(tokens and title_field))
+    set message to string_trim(provider_value(tokens and msg_field))
+    set subtitle to ""
+    if sub_field >= 0:
+        set subtitle to string_trim(provider_value(tokens and sub_field))
+    if string_length(title) equals 0 or else string_length(title) > 120 or else string_length(message) equals 0 or else string_length(message) > 400 or else string_length(subtitle) > 120:
+        return "{\"status\":\"invalid-arguments\",\"audience\":\"public-system\",\"effects\":\"none\"}"
+    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
+    if library equals 0:
+        return "{\"status\":\"unavailable\",\"audience\":\"public-system\",\"effects\":\"none\"}"
+    set directory to workspace_root_open(library and "/private/tmp")
+    set output to native_open_mode(library and "/dev/null" and 1 and 0)
+    if directory < 0 or else output < 0:
+        if directory >= 0:
+            set closed to net_close(directory)
+        if output >= 0:
+            set closed to net_close(output)
+        set closed to ep_dlclose(library)
+        return "{\"status\":\"unavailable\",\"audience\":\"public-system\",\"effects\":\"none\"}"
+    set argv to create_list()
+    set added to append_list(argv and "-e")
+    set added to append_list(argv and "on run argv")
+    set added to append_list(argv and "-e")
+    set added to append_list(argv and "display notification (item 2 of argv) with title (item 1 of argv) subtitle (item 3 of argv)")
+    set added to append_list(argv and "-e")
+    set added to append_list(argv and "end run")
+    set added to append_list(argv and "--")
+    set added to append_list(argv and title)
+    set added to append_list(argv and message)
+    set added to append_list(argv and subtitle)
+    set env to create_list()
+    set added to append_list(env and "PATH=/usr/bin:/bin")
+    set handle to workspace_process_start("/usr/bin/osascript" and argv and env and directory and output and output)
+    set closed to net_close(directory)
+    set closed to net_close(output)
+    set closed to ep_dlclose(library)
+    if handle equals 0:
+        return "{\"status\":\"launch-failed\",\"audience\":\"public-system\",\"effects\":\"none\"}"
+    set state to workspace_process_poll(handle)
+    set ticks to 0
+    repeat while state equals 0 and ticks < 500:
+        set slept to sleep_ms(10)
+        set state to workspace_process_poll(handle)
+        set ticks to ticks + 1
+    if state equals 0:
+        set aborted to workspace_process_abort(handle)
+        set closed to workspace_process_close(handle)
+        return "{\"status\":\"timeout\",\"audience\":\"public-system\",\"effects\":\"uncertain\"}"
+    set wait_status to get_list(handle and 3)
+    set closed to workspace_process_close(handle)
+    if state is not equal to 1 or else wait_status is not equal to 0:
+        return concat("{\"status\":\"notify-failed\",\"audience\":\"public-system\",\"wait_status\":" and concat(int_to_string(wait_status) and "}"))
+    set out to concat("{\"status\":\"sent\",\"audience\":\"public-system\",\"title\":" and provider_quote(title))
+    return concat(out and concat(",\"message\":" and concat(provider_quote(message) and "}")))

@@ -22,7 +22,7 @@ import urllib.request
 FIELDS = {'title', 'severity', 'observation', 'hypothesis', 'evidence',
           'recommendation', 'acceptance_test', 'confidence'}
 MAX_REPORT_BYTES = 24000
-MAX_EVIDENCE_BYTES = 48000
+MAX_EVIDENCE_BYTES = 96000
 MAX_FIELD_CHARS = 3000
 
 
@@ -35,7 +35,7 @@ def unique_object(pairs):
     return result
 
 
-def validate_report(raw, event_ids):
+def validate_report(raw, event_ids, seq_to_event=None):
     if len(raw.encode()) > MAX_REPORT_BYTES:
         raise ValueError('oversize report')
     report = json.loads(raw, object_pairs_hook=unique_object)
@@ -44,6 +44,7 @@ def validate_report(raw, event_ids):
     findings = report['findings']
     if not isinstance(findings, list) or len(findings) > 8:
         raise ValueError('invalid findings')
+    seq_map = seq_to_event or {}
     for finding in findings:
         if not isinstance(finding, dict) or set(finding) != FIELDS:
             raise ValueError('invalid finding shape')
@@ -55,9 +56,22 @@ def validate_report(raw, event_ids):
             if finding[field] not in ('low', 'medium', 'high'):
                 raise ValueError('invalid enum')
         evidence = finding['evidence']
-        if (not isinstance(evidence, list) or not 1 <= len(evidence) <= 16
-                or any(not isinstance(e, str) or e not in event_ids for e in evidence)):
+        if not isinstance(evidence, list) or not 1 <= len(evidence) <= 16:
             raise ValueError('evidence outside reviewed batch')
+        normalized = []
+        for e in evidence:
+            if not isinstance(e, str):
+                raise ValueError('evidence outside reviewed batch')
+            if e in event_ids:
+                normalized.append(e)
+            else:
+                key = e[4:] if e.startswith('seq:') else e
+                mapped = seq_map.get(key)
+                if mapped and mapped in event_ids:
+                    normalized.append(mapped)
+                else:
+                    raise ValueError('evidence outside reviewed batch')
+        finding['evidence'] = list(dict.fromkeys(normalized))
     return report
 
 
@@ -76,7 +90,7 @@ def readonly(archive):
                                  uri=True, timeout=0.25)
     try:
         connection.execute('PRAGMA query_only=ON')
-        deadline = time.monotonic() + 1.0
+        deadline = time.monotonic() + 5.0
         connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
         yield connection
     finally:
@@ -91,6 +105,8 @@ def evidence_page(archive, session, run, after=0):
     reasoning/content verbatim. Unknown protocol records remain raw evidence.
     """
     events, size, read_count = [], 0, 0
+    has_assistant_final = False
+    assistant_final_sequence = None
     with readonly(archive) as db:
         boundary = db.execute('''SELECT o.sequence,l.sequence,r.state,
             o.event,substr(o.payload,1,8000),length(o.payload),o.occurred
@@ -100,11 +116,21 @@ def evidence_page(archive, session, run, after=0):
         if not boundary or boundary[2] not in ('completed', 'failed', 'cancelled'):
             raise ValueError('run is not settled')
         first, last, state, objective_id, objective, objective_size, objective_time = boundary
+        final_row = db.execute('''SELECT MAX(sequence) FROM echo_events
+            WHERE session=? AND sequence>=? AND sequence<=?
+            AND kind='assistant_final' AND json_valid(payload)
+            AND json_extract(payload,'$.run_id')=?''',
+            (session, first, last, run)).fetchone()
+        if final_row and final_row[0] is not None:
+            has_assistant_final = True
+            assistant_final_sequence = final_row[0]
         cursor = max(after, first - 1)
         query = '''WITH bounded AS (
             SELECT sequence,event,kind,occurred,CASE
             WHEN kind='model_request' AND json_valid(payload)
             THEN json_set(json_remove(payload,'$.request_body'),'$.request_body_omitted',1)
+            WHEN kind='provider_preflight' AND json_valid(payload)
+            THEN json_set(json_remove(payload,'$.request_body','$.responses'),'$.request_body_omitted',1,'$.responses_omitted',1)
             ELSE payload END AS body
             FROM echo_events WHERE session=? AND sequence>? AND sequence<=?
             AND kind<>'scratchpad_revision' ORDER BY sequence LIMIT 4096)
@@ -149,10 +175,17 @@ def evidence_page(archive, session, run, after=0):
                 previous['last_occurred'] = occurred
                 previous['source_event_count'] += 1
             elif piece is not None:
+                entry.pop('sequence', None)
+                entry.pop('occurred', None)
                 entry.update(kind='assembled_provider_text',payload=piece,
-                             stream_request=request,last_event=event,last_sequence=sequence,
-                             last_occurred=occurred,source_event_count=1,
-                             provenance='Verbatim text assembled from this consecutive immutable event range.')
+                             stream_request=request,
+                             first_sequence=sequence,last_sequence=sequence,
+                             first_occurred=occurred,last_occurred=occurred,
+                             source_event_count=1,
+                             provenance=('Verbatim token deltas aggregated across consecutive archive '
+                                         'events [first_sequence..last_sequence] (timestamps '
+                                         '[first_occurred..last_occurred]). This range is normal '
+                                         'monitor batching, not a sequence mismatch or truncation.'))
                 events.append(entry)
             else:
                 events.append(entry)
@@ -166,10 +199,45 @@ def evidence_page(archive, session, run, after=0):
             objective = json.loads(objective)
         except ValueError:
             pass
-    return dict(session=session,run=run,state=state,events=events,
+    is_complete = cursor >= last
+    is_continuation = after >= first
+    if is_continuation and not is_complete:
+        page_note = (
+            'MIDDLE CONTINUATION PAGE — earlier events of this run were on previous pages and later '
+            'events appear on the next page. Any assembled_provider_text starting or ending mid-sentence '
+            'at page boundaries is normal pagination, NOT missing-prefix or truncation.'
+        )
+    elif is_continuation:
+        page_note = (
+            'FINAL CONTINUATION PAGE — earlier events of this run (including the first half of any '
+            'reasoning/content stream split across pages) were on previous pages. Do NOT report a '
+            'missing prefix or aggregation defect when assembled_provider_text begins mid-sentence at '
+            'the top of a continuation page.'
+        )
+    elif not is_complete:
+        page_note = (
+            'PARTIAL EVIDENCE PAGE — later events (including remaining reasoning/content deltas and '
+            'assistant_final) appear on the next page. Do NOT report truncation, missing content, or '
+            'incomplete reasoning solely because this bounded page ended mid-stream.'
+        )
+    else:
+        page_note = 'Complete single-page evidence for this run.'
+    page_status = dict(
+        run_terminal_state=state,
+        run_first_sequence=first,
+        run_last_sequence=last,
+        page_after_sequence=after,
+        page_through_sequence=cursor,
+        earlier_events_on_previous_page=is_continuation,
+        more_events_follow_on_next_page=not is_complete,
+        run_has_assistant_final=has_assistant_final,
+        assistant_final_sequence=assistant_final_sequence,
+        note=page_note,
+    )
+    return dict(session=session,run=run,state=state,page_status=page_status,events=events,
                 objective=dict(event=objective_id,occurred=objective_time,
                                payload=objective,payload_truncated=objective_size>8000),
-                next_after=cursor,through=last,complete=cursor>=last,bounded_excerpt=True)
+                next_after=cursor,through=last,complete=is_complete,bounded_excerpt=True)
 
 
 def recent_findings(archive, scope):
@@ -209,6 +277,7 @@ def redact(value, secrets):
         value = value.replace(secret, '[REDACTED]')
     value = re.sub(r'(?i)(Bearer|Basic)\s+[A-Za-z0-9_./+=-]{12,}', '[REDACTED]', value)
     value = re.sub(r'(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret[_-]?key)\s*[=:]\s*["\']?[^\s"\',;<>]+', '[REDACTED]', value)
+    value = re.sub(r'<__media(?:_[A-Za-z0-9_]+)?__>', '[MEDIA_MARKER]', value)
     return value
 
 
@@ -244,11 +313,37 @@ def review(bridge, archive, run, after, port, secret_files, report_dir):
         raise ValueError('incomplete model review')
     raw = choice['message']['content']
     citations = {page['objective']['event']}
+    seq_to_event = {}
+    ref_candidates = set()
     for event in page['events']:
-        citations.add(event['event'])
+        ev_id = event['event']
+        citations.add(ev_id)
+        if 'sequence' in event:
+            seq_to_event[str(event['sequence'])] = ev_id
+        if 'first_sequence' in event:
+            seq_to_event[str(event['first_sequence'])] = ev_id
         if 'last_event' in event:
             citations.add(event['last_event'])
-    report = validate_report(raw, citations)
+            if 'last_sequence' in event:
+                seq_to_event[str(event['last_sequence'])] = event['last_event']
+        if isinstance(event.get('stream_request'), str):
+            ref_candidates.add(event['stream_request'])
+        p = event.get('payload')
+        if isinstance(p, dict):
+            for k in ('request_event', 'parent_event', 'stdout_event', 'stderr_event', 'exit_event'):
+                v = p.get(k)
+                if isinstance(v, str) and v:
+                    ref_candidates.add(v)
+    ref_candidates -= citations
+    if ref_candidates:
+        with readonly(archive) as db:
+            for cand in ref_candidates:
+                if db.execute(
+                    "SELECT 1 FROM echo_events WHERE event=?1 AND session=?2 AND kind<>'scratchpad_revision' LIMIT 1",
+                    (cand, scope['session']),
+                ).fetchone():
+                    citations.add(cand)
+    report = validate_report(raw, citations, seq_to_event)
     safe_report = redact(report, secrets)
     if safe_report != report:
         raise ValueError('report contains credential material')

@@ -63,23 +63,20 @@ def build_view(view, gitdir, common, oid):
     (view / 'config').write_text('[core]\nrepositoryformatversion = 0\nbare = false\n')
     # Do not expose other refs or inherit config/alternates. AppleDouble sidecars
     # are not Git indexes and must never be treated as pack files.
-    for entry in (common / 'objects').iterdir():
-        if re.fullmatch('[0-9a-f]{2}', entry.name) and entry.is_dir():
-            (view / 'objects' / entry.name).symlink_to(entry, target_is_directory=True)
-    for entry in (common / 'objects/pack').iterdir():
-        if PACK.fullmatch(entry.name) and entry.is_file():
-            (view / 'objects/pack' / entry.name).symlink_to(entry)
-    # macOS creates AppleDouble metadata for these new symlinks on this
-    # external filesystem. Remove only sidecars in our disposable view;
-    # original repository metadata and pack files remain untouched.
-    for entry in (view / 'objects/pack').glob('._pack-*'):
-        if PACK.fullmatch(entry.name[2:]):
-            entry.unlink()
-    if (gitdir / 'index').is_file():
-        shutil.copyfile(gitdir / 'index', view / 'index')
-    for entry in gitdir.glob('sharedindex.*'):
-        if re.fullmatch('sharedindex\.[0-9a-f]{40,64}', entry.name):
-            shutil.copyfile(entry, view / entry.name)
+    for entry in os.scandir(common / 'objects'):
+        if re.fullmatch('[0-9a-f]{2}', entry.name) and entry.is_dir(follow_symlinks=False):
+            (view / 'objects' / entry.name).symlink_to(entry.path, target_is_directory=True)
+    for entry in os.scandir(common / 'objects/pack'):
+        if PACK.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+            (view / 'objects/pack' / entry.name).symlink_to(entry.path)
+    for entry in os.scandir(view / 'objects/pack'):
+        if entry.name.startswith('._pack-') and PACK.fullmatch(entry.name[2:]):
+            os.unlink(entry.path)
+    for entry in os.scandir(gitdir):
+        if entry.name == 'index' and entry.is_file(follow_symlinks=False):
+            shutil.copyfile(entry.path, view / 'index')
+        elif entry.name.startswith('sharedindex.') and re.fullmatch('sharedindex\.[0-9a-f]{40,64}', entry.name):
+            shutil.copyfile(entry.path, view / entry.name)
 
 
 def command(operation, args, paths):
@@ -145,7 +142,8 @@ def run(argv, profile, runtime, compiler, workspace):
         raise ValueError('Invalid echo repository target')
     operation, revisions = command(argv[3], argv[4:], paths)
     gitdir, common, oid = metadata(repo)
-    scratch = Path(config['scratch_root'])
+    ws_tmp = Path(workspace) / '.echo-tmp'
+    scratch = ws_tmp if ws_tmp.parent.is_dir() else Path(config['scratch_root'])
     scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='read-', dir=scratch) as temporary:
         view = Path(temporary)

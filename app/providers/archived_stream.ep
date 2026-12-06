@@ -70,6 +70,202 @@ define provider_collected with status as Str and state as List returning List:
     set added to append_list(result and state)
     return result
 
+# Guarantee every historical assistant tool_call arguments string sent to a
+# provider parses as a finite JSON object. Valid finite objects pass through
+# byte-for-byte unchanged so KV caches stay 100% intact; malformed or overflowing
+# JSON (e.g. unquoted hex-exponent 663e0907) is safely wrapped so it can never
+# trigger an HTTP 500 JSON parse exception in llama-server and brick a session.
+define provider_safe_tool_arguments with raw as Str returning Str:
+    set tokens to provider_json_tokens(raw)
+    if tokens is not equal to 0 and also provider_kind(tokens and 0) equals "{" and also provider_unique_objects(tokens) equals 1 and also provider_json_numbers_finite(tokens) equals 1:
+        return raw
+    return concat("{\"_invalid_tool_arguments\":" and concat(provider_quote(raw) and "}"))
+
+define stream_tail_append with tail as Str and chunk as Str returning Str:
+    if string_length(chunk) equals 0:
+        return tail
+    set combined to concat(tail and chunk)
+    set clen to string_length(combined)
+    if clen > 4608:
+        return ptr_to_str(substring(combined and clen - 3840 and 3840))
+    return combined
+
+# Normalize ASCII digits to '0' on a bounded trailing window so numbered or
+# counter-incrementing loops (e.g. '1. Check X ... 2. Check X ...') are detected.
+define stream_tail_normalize_digits with tail as Str returning Str:
+    set n to string_length(tail)
+    set start to 0
+    if n > 2800:
+        set start to n - 2800
+    set m to n - start
+    if m <= 0:
+        return ""
+    set src to str_to_ptr(tail)
+    set buf to create_list()
+    set cells to (m + 1) / 8 + 1
+    set ci to 0
+    repeat while ci < cells:
+        set added to append_list(buf and 0)
+        set ci to ci + 1
+    set dst to get_list_data_ptr(buf)
+    set i to 0
+    repeat while i < m:
+        set b to peek_byte(src and start + i)
+        if b >= 48 and b <= 57:
+            set b to 48
+        set wr to poke_byte(dst and i and b)
+        set i to i + 1
+    set wr to poke_byte(dst and m and 0)
+    return ptr_to_str(dst)
+
+# Exact byte-level periodic cycle detector over the trailing stream buffer.
+# Catches BOTH short-period verbatim cycles (period 1..31 over >= 320 bytes,
+# such as '[],[],[],...' in tool_calls.arguments) AND longer cycles (period
+# 32..900 repeating 4-13x over >= 400 bytes), plus letter-rich digit-drifting
+# cycles (period 24..600 repeating >= 5x over >= 600 bytes with >= 16 ASCII
+# letters per period so numeric tables/matrices never false-positive).
+define stream_tail_is_repeating with tail as Str returning Int:
+    set n to string_length(tail)
+    if n < 320:
+        return 0
+    set raw to str_to_ptr(tail)
+    set last_b to peek_byte(raw and n - 1)
+    # 1. Exact short-period cycles (p=1..31 over >= 320 trailing bytes)
+    set p to 1
+    repeat while p < 32:
+        set reps to (320 + p - 1) / p
+        set span to p * reps
+        if span <= n:
+            if peek_byte(raw and n - 1 - p) equals last_b and peek_byte(raw and n - 1 - p * 2) equals last_b and peek_byte(raw and n - 1 - p * 3) equals last_b:
+                set matched to 1
+                set offset to 0
+                set check_len to span - p
+                set base to n - span
+                repeat while offset < check_len:
+                    if peek_byte(raw and base + offset) is not equal to peek_byte(raw and base + offset + p):
+                        set matched to 0
+                        break
+                    set offset to offset + 1
+                if matched equals 1:
+                    return 1
+        set p to p + 1
+    # 2. Exact medium/long cycles (p=32..900 over >= 400 trailing bytes)
+    if n >= 400:
+        set p to 32
+        set max_p to n / 4
+        if max_p > 900:
+            set max_p to 900
+        repeat while p <= max_p:
+            set reps to 4
+            if p < 100:
+                set reps to 5
+            if p < 80:
+                set reps to (400 + p - 1) / p
+                if reps < 6:
+                    set reps to 6
+            set span to p * reps
+            if span <= n:
+                if peek_byte(raw and n - 1 - p) equals last_b and peek_byte(raw and n - 1 - p * 2) equals last_b and peek_byte(raw and n - 1 - p * 3) equals last_b:
+                    set mid to n - 1 - (p / 2)
+                    set mid_b to peek_byte(raw and mid)
+                    if peek_byte(raw and mid - p) equals mid_b and peek_byte(raw and mid - p * 2) equals mid_b and peek_byte(raw and mid - p * 3) equals mid_b:
+                        set matched to 1
+                        set offset to 0
+                        set check_len to span - p
+                        set base to n - span
+                        repeat while offset < check_len:
+                            if peek_byte(raw and base + offset) is not equal to peek_byte(raw and base + offset + p):
+                                set matched to 0
+                                break
+                            set offset to offset + 1
+                        if matched equals 1:
+                            return 1
+            set p to p + 1
+    # 3. Digit-drifting cycles (p=24..560, >= 5 reps, span >= 600, >= 16 ASCII letters per period)
+    if n >= 600:
+        set norm to stream_tail_normalize_digits(tail)
+        set nn to string_length(norm)
+        if nn >= 600:
+            set nraw to str_to_ptr(norm)
+            set nlast to peek_byte(nraw and nn - 1)
+            set p to 24
+            set nmax to nn / 5
+            if nmax > 560:
+                set nmax to 560
+            repeat while p <= nmax:
+                set reps to (600 + p - 1) / p
+                if reps < 5:
+                    set reps to 5
+                set span to p * reps
+                if span <= nn:
+                    if peek_byte(nraw and nn - 1 - p) equals nlast and peek_byte(nraw and nn - 1 - p * 2) equals nlast and peek_byte(nraw and nn - 1 - p * 3) equals nlast:
+                        set mid to nn - 1 - (p / 2)
+                        set mid_b to peek_byte(nraw and mid)
+                        if peek_byte(nraw and mid - p) equals mid_b and peek_byte(nraw and mid - p * 2) equals mid_b and peek_byte(nraw and mid - p * 3) equals mid_b:
+                            set matched to 1
+                            set offset to 0
+                            set check_len to span - p
+                            set base to nn - span
+                            repeat while offset < check_len:
+                                if peek_byte(nraw and base + offset) is not equal to peek_byte(nraw and base + offset + p):
+                                    set matched to 0
+                                    break
+                                set offset to offset + 1
+                            if matched equals 1:
+                                set letters to 0
+                                set li to 0
+                                repeat while li < p:
+                                    set ch to peek_byte(nraw and nn - p + li)
+                                    if (ch >= 65 and ch <= 90) or else (ch >= 97 and ch <= 122):
+                                        set letters to letters + 1
+                                    set li to li + 1
+                                if letters >= 16:
+                                    return 1
+                set p to p + 1
+    return 0
+
+define stream_extract_delta_fields with data as Str returning List:
+    set out to create_list()
+    set added to append_list(out and "")
+    set added to append_list(out and "")
+    set added to append_list(out and "")
+    if data equals "[DONE]":
+        return out
+    if string_contains(data and "reasoning_content") equals 0 and also string_contains(data and "\"content\"") equals 0 and also string_contains(data and "tool_calls") equals 0:
+        return out
+    set tokens to provider_json_tokens(data)
+    if tokens equals 0:
+        return out
+    set choices to provider_items(tokens and provider_member(tokens and 0 and "choices"))
+    if choices equals 0 or else length_list(choices) equals 0:
+        return out
+    set first to get_list(choices and 0)
+    set delta to provider_member(tokens and first and "delta")
+    if not (provider_kind(tokens and delta) equals "{"):
+        return out
+    set rf to provider_member(tokens and delta and "reasoning_content")
+    if provider_kind(tokens and rf) equals "string":
+        set changed to set_list(out and 0 and provider_value(tokens and rf))
+    set cf to provider_member(tokens and delta and "content")
+    if provider_kind(tokens and cf) equals "string":
+        set changed to set_list(out and 1 and provider_value(tokens and cf))
+    set tcf to provider_member(tokens and delta and "tool_calls")
+    if provider_kind(tokens and tcf) equals "[":
+        set tc_items to provider_items(tokens and tcf)
+        if tc_items is not equal to 0:
+            set tcb to create_builder()
+            set tci to 0
+            repeat while tci < length_list(tc_items):
+                set tc_obj to get_list(tc_items and tci)
+                set tc_fn to provider_member(tokens and tc_obj and "function")
+                if provider_kind(tokens and tc_fn) equals "{":
+                    set tc_arg to provider_member(tokens and tc_fn and "arguments")
+                    if provider_kind(tokens and tc_arg) equals "string":
+                        set added to builder_append(tcb and provider_value(tokens and tc_arg))
+                set tci to tci + 1
+            set changed to set_list(out and 2 and ptr_to_str(builder_to_string(tcb)))
+    return out
+
 # Reader is already positioned at the response body, after the caller validates
 # HTTP status and text/event-stream content type. Caller owns socket cleanup.
 # Every complete event is committed before assembly. Terminal evidence is also
@@ -100,6 +296,10 @@ define provider_collect_events_family with reader as List and body as List and d
     set guidance_run to archive_list_text(req_row and 3)
     set stream to event_stream_create(reader and body)
     set sequence to 0
+    set tail_reasoning to ""
+    set tail_content to ""
+    set tail_tool_args to ""
+    set total_tool_arg_bytes to 0
     repeat while 1 equals 1:
         if string_length(guidance_run) is greater than 0:
             set pending to guidance_pending(database and guidance_run)
@@ -139,12 +339,27 @@ define provider_collect_events_family with reader as List and body as List and d
                 set status to "unsupported-event"
             else if chat_stream_accept(state and data) is not equal to 0:
                 set status to "invalid-provider-event"
+            else:
+                set dfields to stream_extract_delta_fields(data)
+                set tail_reasoning to stream_tail_append(tail_reasoning and archive_list_text(dfields and 0))
+                set tail_content to stream_tail_append(tail_content and archive_list_text(dfields and 1))
+                set tc_chunk to archive_list_text(dfields and 2)
+                if string_length(tc_chunk) > 0:
+                    set total_tool_arg_bytes to total_tool_arg_bytes + string_length(tc_chunk)
+                    set tail_tool_args to stream_tail_append(tail_tool_args and tc_chunk)
+                if total_tool_arg_bytes > 524288:
+                    set status to "repetition-loop-detected"
+                else if sequence >= 64 and sequence modulo 32 equals 0:
+                    if stream_tail_is_repeating(tail_reasoning) equals 1 or else stream_tail_is_repeating(tail_content) equals 1 or else stream_tail_is_repeating(tail_tool_args) equals 1:
+                        set status to "repetition-loop-detected"
         if not (status equals "event"):
             set payload to concat("{\"request_event\":" and provider_quote(request))
             set payload to concat(payload and concat(",\"transport\":" and provider_quote(status)))
             set payload to concat(payload and "}")
             if provider_archive_piece(database and session and request and sequence and "provider_stream_end" and payload) is not equal to 0:
                 return provider_collected("archive-error" and state)
+            if status equals "repetition-loop-detected":
+                return provider_collected("repetition-loop-detected" and state)
             set finished to 1
             if family equals "anthropic-messages":
                 set finished to anthropic_stream_finish(protocol and status)
@@ -153,6 +368,8 @@ define provider_collect_events_family with reader as List and body as List and d
             else:
                 set finished to chat_stream_finish(state and status)
             if finished is not equal to 0:
+                if family equals "openai-chat" and status equals "eof" and chat_stream_finish_reason(state) equals "length":
+                    return provider_collected("generation-length-limit" and state)
                 return provider_collected("incomplete-response" and state)
             return provider_collected("complete" and state)
     return provider_collected("error" and state)

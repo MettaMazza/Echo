@@ -87,24 +87,22 @@ define agent_generation_publish with database as Int and run as Str and session 
     set visible to string_trim(archive_list_text(choice and 1))
     if length_list(calls) equals 0 and string_length(visible) >= 11 and ptr_to_str(substring(visible and 0 and 11)) equals "<tool_call>" and string_contains(visible and "<function="):
         set protocol_reply to 1
-        set prior to history_collect_one(checkpoint_prepare(database and "SELECT event FROM echo_events WHERE kind='agent_recovered' AND json_extract(payload,'$.run_id')=?1 AND json_extract(payload,'$.reason')='unparsed-tool-response' LIMIT 1;" and [run]))
-        if archive_list_text(prior and 0) equals "error":
+        set prior to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_events e WHERE e.kind='agent_recovered' AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?1 AND json_extract(e.payload,'$.reason')='unparsed-tool-response' AND e.sequence>COALESCE((SELECT MAX(p.sequence) FROM echo_events p WHERE p.kind IN ('assistant_final','assistant_tool_calls','tool_call','agent_observation','user_guidance','guidance_received','task_checklist','delegation_results','rsi_failure_feedback','rsi_cycle_continue') AND json_valid(p.payload) AND json_extract(p.payload,'$.run_id')=?1 AND NOT (p.kind='user_guidance' AND COALESCE(json_extract(p.payload,'$.runtime_autonomy'),0)=1)),0);" and [run]))
+        if not (archive_list_text(prior and 0) equals "found"):
             return 1
         set kind to "agent_recovered"
         set next_state to "ready"
-        if archive_list_text(prior and 0) equals "found":
+        if string_to_int(archive_list_text(prior and 1)) >= 2:
             set kind to "agent_failure"
             set next_state to "failed"
     if length_list(calls) equals 0 and string_length(string_trim(archive_list_text(choice and 1))) equals 0:
         set empty_reply to 1
-        set values to create_list()
-        set added to append_list(values and run)
-        set prior to history_collect_one(checkpoint_prepare(database and "SELECT event FROM echo_events WHERE kind='agent_recovered' AND json_extract(payload,'$.run_id')=?1 AND json_extract(payload,'$.reason')='empty-model-response' LIMIT 1;" and values))
-        if archive_list_text(prior and 0) equals "error":
+        set prior to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_events e WHERE e.kind='agent_recovered' AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?1 AND json_extract(e.payload,'$.reason')='empty-model-response' AND e.sequence>COALESCE((SELECT MAX(p.sequence) FROM echo_events p WHERE p.kind IN ('assistant_final','assistant_tool_calls','tool_call','agent_observation','user_guidance','guidance_received','task_checklist','delegation_results','rsi_failure_feedback','rsi_cycle_continue') AND json_valid(p.payload) AND json_extract(p.payload,'$.run_id')=?1 AND NOT (p.kind='user_guidance' AND COALESCE(json_extract(p.payload,'$.runtime_autonomy'),0)=1)),0);" and [run]))
+        if not (archive_list_text(prior and 0) equals "found"):
             return 1
         set kind to "agent_recovered"
         set next_state to "ready"
-        if archive_list_text(prior and 0) equals "found":
+        if string_to_int(archive_list_text(prior and 1)) >= 2:
             set kind to "agent_failure"
             set next_state to "failed"
     if length_list(calls) equals 0 and empty_reply equals 0 and protocol_reply equals 0 and agent_pending_checklist_continuation(database and run) equals 1:
@@ -118,7 +116,7 @@ define agent_generation_publish with database as Int and run as Str and session 
     set payload to concat(payload and concat(",\"reasoning_content\":" and provider_quote(archive_list_text(choice and 2))))
     set payload to concat(payload and concat(",\"finish_reason\":" and provider_quote(archive_list_text(choice and 4))))
     if empty_reply equals 1:
-        set payload to concat(payload and ",\"reason\":\"empty-model-response\",\"recovery\":\"The provider ended without visible text or tool calls. Original traces and completed tool results are retained.\"")
+        set payload to concat(payload and ",\"reason\":\"empty-model-response\",\"recovery\":\"The provider ended without visible text or tool calls. Returning empty text does not pause or wait in /auto; invoke a tool, return a visible message, or call autoOff. Original traces and completed tool results are retained.\"")
     if protocol_reply equals 1:
         set payload to concat(payload and ",\"reason\":\"unparsed-tool-response\",\"recovery\":\"The provider returned tool protocol as reply text. No calls from that text were executed. Original traces and completed work are retained. Retry with the structured tool channel or return the completed report.\"")
     if pending_checklist_reply equals 1:
@@ -184,6 +182,8 @@ define agent_generation_publish with database as Int and run as Str and session 
 # (e.g., llama-server restarting after Jetsam/maintenance). Never classify
 # cancellation, 4xx semantic rejections, malformed JSON, or archive failures.
 define agent_local_transient_status with database as Int and session as Str and request as Str and status as Str returning Int:
+    if status equals "repetition-loop-detected" or else status equals "generation-length-limit":
+        return 0
     if status equals "incomplete" or else status equals "connect-error" or else status equals "eof" or else status equals "error" or else status equals "read-error" or else status equals "write-error":
         return 1
     if status equals "http-error":
@@ -214,6 +214,22 @@ define agent_transient_provider_recover with database as Int and run as Str and 
         return 1
     return agent_run_transition(database and run and "generating" and request and "ready" and event)
 
+# Recover cleanly from streaming repetition loops or context length-limit stops
+# without misreporting a server restart. Bounded to 3 consecutive recoveries
+# without intervening tool/guidance progress so a persistently wedged loop fails
+# explicitly instead of spinning indefinitely.
+define agent_loop_break_recover with database as Int and run as Str and session as Str and request as Str and reason as Str returning Int:
+    set consecutive to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_events e WHERE e.kind='agent_recovered' AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?1 AND json_extract(e.payload,'$.reason') IN ('repetition-loop-detected','generation-length-limit') AND e.sequence>COALESCE((SELECT MAX(p.sequence) FROM echo_events p WHERE p.kind IN ('user','assistant_tool_calls','agent_observation','user_guidance','task_checklist','delegation_results','rsi_failure_feedback','rsi_cycle_continue') AND ((json_valid(p.payload) AND json_extract(p.payload,'$.run_id')=?1) OR p.event=(SELECT objective_event FROM echo_runs WHERE run=?1))),0);" and [run]))
+    if not (archive_list_text(consecutive and 0) equals "found"):
+        return 1
+    if string_to_int(archive_list_text(consecutive and 1)) >= 3:
+        return 1
+    set event to concat(request and ":loop-break")
+    set payload to concat(agent_event_envelope(run and request) and concat(",\"reason\":" and concat(provider_quote(reason) and "}")))
+    if archive_append(database and session and event and "agent_recovered" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0:
+        return 1
+    return agent_run_transition(database and run and "generating" and request and "ready" and event)
+
 define agent_generate_local_at with database as Int and run as Str and expected_parent as Str and request as Str and body as Str and port as Int and path as Str and cancellation_reader as Int and read_size as Int and choice_index as Str returning Int:
     set row to agent_run_read(database and run)
     if row equals 0:
@@ -234,6 +250,8 @@ define agent_generate_local_at with database as Int and run as Str and expected_
     if status equals "guidance-interrupted":
         return agent_guidance_recover(database and run and session and request)
     if not (status equals "complete"):
+        if (status equals "repetition-loop-detected" or else status equals "generation-length-limit") and agent_loop_break_recover(database and run and session and request and status) equals 0:
+            return 0
         if agent_local_transient_status(database and session and request and status) equals 1 and agent_transient_provider_recover(database and run and session and request and status) equals 0:
             return 2
         set failed to agent_generation_fail(database and run and session and request and status)

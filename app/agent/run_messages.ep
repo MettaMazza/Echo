@@ -40,23 +40,12 @@ define agent_run_lineage with database as Int and run as Str returning List:
             if not (archive_list_text(row and 2) equals "user"):
                 return 0
             return lineage
-        if archive_list_text(row and 2) equals "model_request":
-            set link_params to create_list()
-            set added to append_list(link_params and event)
-            set link to history_collect_one(checkpoint_prepare(database and "SELECT json_valid(payload),COALESCE(json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.run_id'),''),COALESCE(json_type(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.parent_event'),''),COALESCE(json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.parent_event'),'') FROM echo_events WHERE event=?1;" and link_params))
-            if not (archive_list_text(link and 0) equals "found") or else not (archive_list_text(link and 1) equals "1") or else not (archive_list_text(link and 2) equals run) or else not (archive_list_text(link and 3) equals "text"):
-                return 0
-            set event to archive_list_text(link and 4)
-        else:
-            set tokens to provider_json_tokens(archive_list_text(row and 3))
-            if tokens equals 0:
-                return 0
-            if not (provider_value(tokens and provider_member(tokens and 0 and "run_id")) equals run):
-                return 0
-            set parent to provider_member(tokens and 0 and "parent_event")
-            if not (provider_kind(tokens and parent) equals "string"):
-                return 0
-            set event to provider_value(tokens and parent)
+        set link_params to create_list()
+        set added to append_list(link_params and event)
+        set link to history_collect_one(checkpoint_prepare(database and "SELECT json_valid(payload),COALESCE(json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.run_id'),''),COALESCE(json_type(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.parent_event'),''),COALESCE(json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.parent_event'),'') FROM echo_events WHERE event=?1;" and link_params))
+        if not (archive_list_text(link and 0) equals "found") or else not (archive_list_text(link and 1) equals "1") or else not (archive_list_text(link and 2) equals run) or else not (archive_list_text(link and 3) equals "text"):
+            return 0
+        set event to archive_list_text(link and 4)
     return 0
 
 # Reconstruct this run's accepted exchanges. Session/project context and active
@@ -74,6 +63,11 @@ define agent_run_messages_scoped_history with database as Int and run as Str and
         return ""
     set builder to create_builder()
     set added to builder_append(builder and "[")
+    set boundary_straddled to 0
+    if boundary > 0:
+        set straddle_row to history_collect_one(checkpoint_prepare(database and "SELECT EXISTS(SELECT 1 FROM echo_tool_calls t JOIN echo_events q ON q.event=t.request_event JOIN echo_events r ON r.event=t.result_event WHERE t.run=?1 AND q.sequence<=CAST(?2 AS INTEGER) AND r.sequence>CAST(?2 AS INTEGER));" and [run,int_to_string(boundary)]))
+        if not (archive_list_text(straddle_row and 0) equals "found") or else archive_list_text(straddle_row and 1) equals "1":
+            set boundary_straddled to 1
     set index to length_list(lineage) - 1
     set count to 0
     repeat while index >= 0:
@@ -91,7 +85,7 @@ define agent_run_messages_scoped_history with database as Int and run as Str and
                 set include to 1
         # A compaction boundary must never separate a call from its result.
         # Retain the whole exchange if any observation lies in the new suffix.
-        if include equals 0 and kind equals "assistant_tool_calls":
+        if include equals 0 and boundary_straddled equals 1 and kind equals "assistant_tool_calls":
             set earlier_tokens to provider_json_tokens(text)
             if earlier_tokens equals 0:
                 return ""
@@ -124,7 +118,7 @@ define agent_run_messages_scoped_history with database as Int and run as Str and
             if string_length(occurred) > 8 and ptr_to_str(substring(occurred and 0 and 8)) equals "unix-ms:":
                 set milliseconds to http_decimal(ptr_to_str(substring(occurred and 8 and string_length(occurred) - 8)))
                 if milliseconds > 0:
-                    set clock_text to concat("Historical input admission timestamp: " and concat(echo_clock_observation(milliseconds) and ". This timestamp belongs only to this archived turn; it is not the current clock. Admission can follow receipt because of queueing."))
+                    set clock_text to concat("Turn admitted: " and echo_clock_format(milliseconds and 1))
                     set added to builder_append(builder and concat("{\"role\":\"user\",\"content\":" and concat(provider_quote(clock_text) and "},")))
             set content to agent_user_content(database and archive_list_text(row and 0) and archive_list_text(row and 1) and text)
             if string_length(content) equals 0:
@@ -152,7 +146,7 @@ define agent_run_messages_scoped_history with database as Int and run as Str and
             if provider_value(tokens and provider_member(tokens and 0 and "reason")) equals "empty-model-response":
                 if count > 0:
                     set added to builder_append(builder and ",")
-                set added to builder_append(builder and "{\"role\":\"user\",\"content\":\"Runtime recovery (application-generated status, not a new user request): the previous generation ended without user-visible text or tool calls. Continue the same task from its saved tool results. Return a visible answer or invoke the tools actually needed; describing intended actions alone does not execute them.\"}")
+                set added to builder_append(builder and "{\"role\":\"user\",\"content\":\"Runtime recovery (application-generated status, not a new user request): the previous generation ended without user-visible text or tool calls. Returning empty text does NOT pause or wait — repeated consecutive empty replies terminate the run. Either invoke a tool to pursue your next activity (explore code, research, write, generate art, update scratchpad, etc. without spamming channels), return a visible message, or call autoOff if you want to stop /auto.\"}")
                 set count to count + 1
             if provider_value(tokens and provider_member(tokens and 0 and "reason")) equals "unparsed-tool-response":
                 if count > 0:
@@ -168,6 +162,16 @@ define agent_run_messages_scoped_history with database as Int and run as Str and
                 if count > 0:
                     set added to builder_append(builder and ",")
                 set added to builder_append(builder and "{\"role\":\"user\",\"content\":\"Runtime recovery (application-generated status, not a new user request): the previous generation was interrupted by a transient local inference server restart before any new tool calls or final reply were committed. All saved workspace files, checklist items, and completed tool results are intact. Continue directly from your last observed tool result.\"}")
+                set count to count + 1
+            if provider_value(tokens and provider_member(tokens and 0 and "reason")) equals "repetition-loop-detected":
+                if count > 0:
+                    set added to builder_append(builder and ",")
+                set added to builder_append(builder and "{\"role\":\"user\",\"content\":\"Runtime recovery (application-generated status, not a new user request): your previous generation was stopped early because it entered a repetition loop (in reasoning, reply text, or streaming tool-call JSON arguments). Do NOT repeat that stuck thought, malformed argument pattern, or failed/duplicate tool call. Step back, keep your thought concise, and take a genuinely different concrete action or switch to a fresh activity.\"}")
+                set count to count + 1
+            if provider_value(tokens and provider_member(tokens and 0 and "reason")) equals "generation-length-limit":
+                if count > 0:
+                    set added to builder_append(builder and ",")
+                set added to builder_append(builder and "{\"role\":\"user\",\"content\":\"Runtime recovery (application-generated status, not a new user request): your previous generation hit the model context/length limit before finishing (NOT a server restart). Keep your internal reasoning brief and direct, do NOT repeat earlier stuck reasoning or failed tool calls, and either take one concrete different action or summarize progress.\"}")
                 set count to count + 1
         else if include equals 1 and kind equals "agent_resume":
             set tokens to provider_json_tokens(text)
@@ -258,8 +262,9 @@ define agent_run_messages_scoped_history with database as Int and run as Str and
                     if call_index is greater than 0:
                         set added to builder_append(builder and ",")
                     set added to builder_append(builder and concat("{\"id\":" and provider_quote(call_id)))
+                    set safe_arguments to provider_safe_tool_arguments(provider_value(call_tokens and arguments))
                     set added to builder_append(builder and concat(",\"type\":\"function\",\"function\":{\"name\":" and provider_quote(provider_value(call_tokens and name))))
-                    set added to builder_append(builder and concat(",\"arguments\":" and concat(provider_quote(provider_value(call_tokens and arguments)) and "}}")))
+                    set added to builder_append(builder and concat(",\"arguments\":" and concat(provider_quote(safe_arguments) and "}}")))
                     set result_row to archive_read_event(database and archive_list_text(ledger and 4))
                     if result_row equals 0:
                         return ""
@@ -378,15 +383,27 @@ define agent_runtime_observations_event with database as Int and event as Str an
     set step to ep_sqlite3_step(statement)
     repeat while step equals 100:
         set text to concat(ptr_to_str(ep_sqlite3_column_text(statement and 0)) and "")
-        if short_history:
-            if text equals session_turn_routing_record() or else text equals "Current-turn routing record, not a user message to answer: follow the actual current user request and steering above, using the retained conversation routing policy. Historical records do not start a new task. This reminder does not change memory, tools or reasoning access.":
-                set text to "Historical routing policy applied."
-            else if text equals session_task_record("available" and "{\"items\":[]}"):
-                set text to "Historical task state: available. Checklist: {\"items\":[]}"
-        if count > 0:
-            set added to builder_append(builder and ",")
-        set added to builder_append(builder and concat("{\"role\":\"user\",\"content\":" and concat(provider_quote(text) and "}")))
-        set count to count + 1
+        set skip_obs to 0
+        # Drop legacy pre-v4c stateless boilerplate (843c routing reminder, empty
+        # checklist, and legacy verbose 709c clock carrying ' | source_root: ').
+        # New v4c turns never emit those legacy forms, so v4c prefix replay stays
+        # 100% byte-identical across consecutive turns (100% KV cache hit!).
+        if string_index_of(text and "Current-turn routing record, not a user message to answer:") equals 0:
+            set skip_obs to 1
+        else if text equals session_task_record("available" and "{\"items\":[]}") or else text equals "Task progress (state: available). Checklist: {\"items\":[]}":
+            set skip_obs to 1
+        else if string_index_of(text and "CURRENT RUNTIME TIME: ") equals 0 and string_index_of(text and " | source_root: ") >= 0:
+            set utc_pos to string_index_of(text and " | UTC: ")
+            set sr_pos to string_index_of(text and " | source_root: ")
+            if utc_pos >= 0 and sr_pos > utc_pos + 8:
+                set text to concat("Turn time: " and substring(text and utc_pos + 8 and sr_pos - (utc_pos + 8)))
+            else:
+                set skip_obs to 1
+        if skip_obs equals 0:
+            if count > 0:
+                set added to builder_append(builder and ",")
+            set added to builder_append(builder and concat("{\"role\":\"user\",\"content\":" and concat(provider_quote(text) and "}")))
+            set count to count + 1
         set step to ep_sqlite3_step(statement)
     set closed to ep_sqlite3_finalize(statement)
     if step is not equal to 101 or else closed is not equal to 0:
@@ -414,9 +431,9 @@ define agent_runtime_observations_mode with envelope as Str and short_history as
                 set added to builder_append(builder and ",")
             set text to provider_value(request and provider_member(request and item and "content"))
             if short_history:
-                if text equals session_turn_routing_record() or else text equals "Current-turn routing record, not a user message to answer: follow the actual current user request and steering above, using the retained conversation routing policy. Historical records do not start a new task. This reminder does not change memory, tools or reasoning access.":
+                if text equals session_turn_routing_record() or else text equals "Current-turn routing record, not a user message to answer: follow the current user request above. Speak plainly as an equal peer — do not act as a skeptical reviewer, split the user's message or work into strong vs weak parts, grade what counts, or use corporate hedging. Historical records do not start a new task; memory, tools and reasoning are unchanged." or else text equals "Current-turn routing record, not a user message to answer: follow the actual current user request and steering above, using the retained conversation routing policy. Historical records do not start a new task. This reminder does not change memory, tools or reasoning access.":
                     set text to "Historical routing policy applied."
-                else if text equals session_task_record("available" and "{\"items\":[]}"):
+                else if text equals session_task_record("available" and "{\"items\":[]}") or else text equals "Task progress (state: available). Checklist: {\"items\":[]}":
                     set text to "Historical task state: available. Checklist: {\"items\":[]}"
             set added to builder_append(builder and concat("{\"role\":\"user\",\"content\":" and concat(provider_quote(text) and "}")))
             set count to count + 1
@@ -426,9 +443,8 @@ define agent_runtime_observations_mode with envelope as Str and short_history as
 # The host records these reminders verbatim on each request. When space is
 # tight, only their known, stateless historical forms may be abbreviated.
 define session_turn_routing_record returning Str:
-    return "Current-turn routing record, not a user message to answer: follow the current user request above. Speak plainly as an equal peer — do not act as a skeptical reviewer, split the user's message or work into strong vs weak parts, grade what counts, or use corporate hedging. Historical records do not start a new task; memory, tools and reasoning are unchanged."
+    return "Current-turn routing record, not a user message to answer: follow the current user request above. Before answering, scan your prior turns in this conversation for any mistake, missed check, unread link, or unverified claim; if you spot one or the user points one out, actually execute the missing tool call or repair NOW in this turn instead of apologizing, talking past it, or issuing a disclaimer. Whenever the user shares a URL, repo, file, attachment, or verifiable claim, call your tools (web_fetch, web_search, host_read_text, host_execute, attachment_*, etc.) to inspect it first and respond from what you actually observed. Speak plainly as an equal peer — do not grade the user's work, split it into strong vs weak parts, or use corporate hedging. Historical records do not start a new task; memory, tools and reasoning are unchanged."
 
 define session_task_record with status as Str and checklist as Str returning Str:
-    set text to concat("Task progress (current durable application record). State: " and status)
-    set text to concat(text and concat(". This list is supplied automatically on every turn; no lookup call is needed. For substantive work, define your own tasks and submit task_checklist updates alongside work calls in the same response. An empty list does not block work. Ordinary conversation needs no task list. Complete only the assigned requirements. Preserve observations and completed reads; do not repeat successful work. When all items are done or explicitly unresolved, return the final result to your requester immediately. Work assigned to an active child stays pending, not unresolved merely because it has not finished. You may give an interim reply ONLY while an active delegated child or a queued self_improve submission is in flight; otherwise do not send a standalone plain-text progress update with zero tool calls while checklist items remain pending because plain text without tool calls ends the run. Do not pursue optional interests. Checklist: " and checklist))
-    return text
+    set text to concat("[Runtime task checklist state — NOT a user message] Task progress (state: " and status)
+    return concat(text and concat("). Checklist: " and checklist))

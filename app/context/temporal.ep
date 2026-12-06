@@ -90,26 +90,56 @@ define echo_temporal_duration_field with fields as List and key as Str returning
 define echo_temporal_current with database as Int and run as Str and observed as Int returning Str:
     set observation to echo_temporal_observation(database and run and observed)
     set fields to provider_json_tokens(observation)
-    set text to concat("CURRENT RUNTIME TIME — sampled for this model request. " and echo_clock_observation(observed))
-    # Live deployment metadata belongs after the stable memory/history prefix.
-    # Keep the exact current source path available without invalidating every
-    # cached session whenever an application release directory changes.
-    set source_root to ptr_to_str(get_env("ECHO_PUBLIC_SOURCE_ROOT"))
-    if string_length(source_root) > 0:
-        set text to concat(text and concat("\nPublished application source root: " and source_root))
+    set text to concat("CURRENT RUNTIME TIME: " and echo_clock_format(observed and 1))
     if not (provider_value(fields and provider_member(fields and 0 and "status")) equals "observed"):
-        return concat(text and ". Session durations are unavailable; do not infer them from historical text. Runtime evidence, not a new user request.")
-    set text to concat(text and concat("\nElapsed since this session was created: " and echo_temporal_duration_field(fields and "session_age_ms")))
-    set text to concat(text and concat("\nElapsed since this session's first input was admitted: " and echo_temporal_duration_field(fields and "elapsed_since_first_admitted_input_ms")))
-    set first_receipt to provider_value(fields and provider_member(fields and 0 and "first_input_received_unix_ms"))
-    set text to concat(text and concat("\nElapsed since this session's first input was received: " and echo_temporal_duration(echo_temporal_elapsed(first_receipt and observed))))
-    set text to concat(text and concat("\nElapsed since the current request was admitted: " and echo_temporal_duration_field(fields and "elapsed_since_run_admitted_ms")))
-    set text to concat(text and concat("\nGap between the preceding and current input receipts: " and echo_temporal_duration_field(fields and "gap_between_received_inputs_ms")))
-    set text to concat(text and concat("\nCurrent input's receipt-to-admission queue delay: " and echo_temporal_duration_field(fields and "receipt_to_admission_ms")))
-    set text to concat(text and concat("\nInputs through this request in this exact session: " and provider_value(fields and provider_member(fields and 0 and "scoped_input_count"))))
-    return concat(text and ".\nUse these computed durations for elapsed-time claims about this session. Historical clocks and recalled conversations describe their own dates; their durations do not accumulate into this session. Session age includes idle time; request age includes tool and waiting time, not measured inference time. Unknown is not zero. This is runtime evidence accompanying the existing request, not a new user request; answer the user normally without reciting timing unless relevant.")
+        return concat(text and " (host clock)")
+    set text to concat(text and concat(" | prev_gap: " and echo_temporal_duration_field(fields and "gap_between_received_inputs_ms")))
+    set text to concat(text and concat(" | inputs: " and provider_value(fields and provider_member(fields and 0 and "scoped_input_count"))))
+    set mode_row to history_collect_one(checkpoint_prepare(database and "SELECT kind,COALESCE(json_extract(payload,'$.goal'),'') FROM echo_events WHERE kind IN ('autonomy_enabled','autonomy_disabled') AND json_extract(payload,'$.run_id')=?1 ORDER BY sequence DESC LIMIT 1;" and [run]))
+    if archive_list_text(mode_row and 0) equals "found" and archive_list_text(mode_row and 1) equals "autonomy_enabled":
+        if string_length(archive_list_text(mode_row and 2)) > 0:
+            set text to concat(text and " | mode: /auto (task goal)")
+        else:
+            set text to concat(text and " | mode: /auto (free time)")
+    else:
+        set text to concat(text and " | mode: normal")
+    set upgraded to echo_session_runtime_upgraded(database and run)
+    if upgraded equals 1:
+        set text to concat(text and " | runtime upgraded since previous turn (retest previously failed tools)")
+    return concat(text and ".")
+
+define echo_session_runtime_upgraded with database as Int and run as Str returning Int:
+    set srow to history_collect_one(checkpoint_prepare(database and "SELECT session FROM echo_runs WHERE run=?1;" and [run]))
+    if not (archive_list_text(srow and 0) equals "found"):
+        return 0
+    set sess to archive_list_text(srow and 1)
+    set q to "WITH curr AS (SELECT sequence,substr(COALESCE(json_extract(payload,'$.runtime'),''),1,75) AS b FROM echo_events WHERE session=?1 AND kind='qol_context_snapshot' AND json_valid(payload) AND json_extract(payload,'$.run_id')=?2 ORDER BY sequence DESC LIMIT 1), prev AS (SELECT substr(COALESCE(json_extract(payload,'$.runtime'),''),1,75) AS b FROM echo_events,curr WHERE session=?1 AND kind='qol_context_snapshot' AND json_valid(payload) AND echo_events.sequence<curr.sequence ORDER BY echo_events.sequence DESC LIMIT 1) SELECT CASE WHEN EXISTS(SELECT 1 FROM curr,prev WHERE substr(curr.b,1,10)='{\"build\":\"' AND substr(prev.b,1,10)='{\"build\":\"' AND curr.b<>prev.b) THEN '1' ELSE '0' END;"
+    set urow to history_collect_one(checkpoint_prepare(database and q and [sess,run]))
+    if archive_list_text(urow and 0) equals "found" and archive_list_text(urow and 1) equals "1":
+        return 1
+    return 0
+
+define echo_temporal_skip_tool_step with database as Int and run as Str and observed as Int returning Int:
+    set row to history_collect_one(checkpoint_prepare(database and "SELECT e.kind FROM echo_runs r JOIN echo_events e ON e.event=r.last_event WHERE r.run=?1;" and [run]))
+    if not (archive_list_text(row and 0) equals "found") or else not (archive_list_text(row and 1) equals "agent_observation"):
+        return 0
+    set req to history_collect_one(checkpoint_prepare(database and "SELECT occurred,sequence FROM echo_events WHERE kind='model_request' AND json_extract(payload,'$.run_id')=?1 ORDER BY sequence DESC LIMIT 1;" and [run]))
+    if not (archive_list_text(req and 0) equals "found"):
+        return 0
+    set prev_ms_str to echo_temporal_milliseconds(archive_list_text(req and 1))
+    if prev_ms_str equals "null":
+        return 0
+    set prev_ms to http_decimal(prev_ms_str)
+    if observed < prev_ms or else (observed - prev_ms) >= 300000:
+        return 0
+    set toggled to history_collect_one(checkpoint_prepare(database and "SELECT 1 FROM echo_events WHERE kind IN ('autonomy_enabled','autonomy_disabled') AND json_extract(payload,'$.run_id')=?1 AND sequence>CAST(?2 AS INTEGER) LIMIT 1;" and [run,archive_list_text(req and 2)]))
+    if archive_list_text(toggled and 0) equals "found":
+        return 0
+    return 1
 
 define echo_temporal_messages_at with database as Int and run as Str and messages as Str and observed as Int returning Str:
+    if echo_temporal_skip_tool_step(database and run and observed) equals 1:
+        return messages
     set timing to echo_temporal_current(database and run and observed)
     set prefix to substring(messages and 0 and string_length(messages) - 1)
     if string_length(prefix) > 1:

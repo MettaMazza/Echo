@@ -9,7 +9,12 @@ define execution_tool_execute with database as Int and run as Str and call_id as
     if not (archive_list_text(authority and 0) equals "authorized"):
         # Preserve validation/recovery status. Invalid argv is not revocation
         # and must not cancel the run as an authority failure.
-        return execution_guardian_failure(archive_list_text(authority and 0) and "none")
+        set err_status to archive_list_text(authority and 0)
+        if err_status equals "invalid-arguments":
+            set call_row to history_collect_one(checkpoint_prepare(database and "SELECT COALESCE(json_extract(e.payload,'$.name'),'') FROM echo_tool_calls t JOIN echo_events e ON e.event=t.request_event WHERE t.run=?1 AND t.call_id=?2 LIMIT 1;" and [run,call_id]))
+            if archive_list_text(call_row and 0) equals "found" and archive_list_text(call_row and 1) equals "host_git":
+                return "{\"audience\":\"public-system\",\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"host_git requires repository='echo' (for the read-only Echo source repository) OR an absolute path starting with '/' (e.g. '/path/to/repo'), a lowercase git subcommand as 'operation' (e.g. 'status','log','diff','show','ls-files','rev-parse'), and an array of strings as 'arguments' (omit the subcommand itself from arguments).\",\"recovery\":\"For the Echo repository pass {\\\"repository\\\":\\\"echo\\\",\\\"operation\\\":\\\"ls-files\\\",\\\"arguments\\\":[\\\"--\\\",\\\"app\\\"]} or {\\\"repository\\\":\\\"echo\\\",\\\"operation\\\":\\\"log\\\",\\\"arguments\\\":[\\\"-n\\\",\\\"5\\\"]}.\"}"
+        return execution_guardian_failure(err_status and "none")
     set runtime to ptr_to_str(get_env("ECHO_EXECUTION_RUNTIME"))
     set root to ptr_to_str(get_env("ECHO_WORKSPACE_ROOT"))
     if string_length(runtime) equals 0 or else string_length(root) equals 0:
@@ -66,6 +71,8 @@ define execution_tool_execute with database as Int and run as Str and call_id as
     if state equals 1:
         set result to workspace_guardian_receipt(database and run and call_id)
         set closed to workspace_process_close(handle)
+        if string_length(result) > 2 and string_index_of(result and "\"wait_status\":\"0\"") < 0:
+            set result to execution_attach_argv_hint_named(result and archive_list_text(authority and 5) and archive_list_text(authority and 3) and get_list(authority and 4))
     # Missing receipt is uncertainty, never evidence that the command did not run.
     if string_length(result) equals 0:
         set result to execution_guardian_failure("guardian-receipt-unavailable" and "unknown")
@@ -80,3 +87,45 @@ define execution_tool_execute with database as Int and run as Str and call_id as
 # Safe for a public audience even when effects require reconciliation.
 define execution_guardian_failure with status as Str and effects as Str returning Str:
     return concat("{\"audience\":\"public-system\",\"status\":" and concat(provider_quote(status) and concat(",\"effects\":" and concat(provider_quote(effects) and ",\"recovery\":\"Inspect the durable process and guardian receipts before repeating this command.\"}"))))
+
+
+define execution_attach_argv_hint with result as Str and program as Str and args as List returning Str:
+    return execution_attach_argv_hint_named(result and "host_execute" and program and args)
+
+define execution_attach_argv_hint_named with result as Str and tool_name as Str and program as Str and args as List returning Str:
+    if string_length(result) < 2 or else not (substring(result and string_length(result) - 1 and 1) equals "}"):
+        return result
+    set label to tool_name
+    if string_length(label) equals 0:
+        set label to "host_execute"
+    set hint to ""
+    set is_grep to (program equals "grep" or else string_index_of(program and "/grep") >= 0 or else program equals "rg" or else string_index_of(program and "/rg") >= 0)
+    set is_ls_like to (program equals "ls" or else string_index_of(program and "/ls") >= 0 or else program equals "cat" or else string_index_of(program and "/cat") >= 0 or else program equals "head" or else string_index_of(program and "/head") >= 0 or else program equals "tail" or else string_index_of(program and "/tail") >= 0 or else program equals "stat" or else string_index_of(program and "/stat") >= 0 or else program equals "wc" or else string_index_of(program and "/wc") >= 0)
+    set is_shell_or_code to (program equals "sh" or else string_index_of(program and "/sh") >= 0 or else program equals "bash" or else string_index_of(program and "/bash") >= 0 or else program equals "zsh" or else string_index_of(program and "/zsh") >= 0 or else string_contains(program and "python") or else string_contains(program and "sqlite"))
+    if args is not equal to 0 and length_list(args) > 0:
+        set first_arg to archive_list_text(args and 0)
+        if not (label equals "host_git") and (first_arg equals program or else (string_index_of(program and concat("/" and first_arg)) >= 0 and string_length(first_arg) > 0)):
+            set hint to concat("arguments[0] repeated the program name. " and concat(label and " already sets argv[0] to program — omit the program name from arguments (for zero-arg runs pass arguments: [])."))
+        set idx to 0
+        repeat while idx < length_list(args):
+            set cur to archive_list_text(args and idx)
+            set clen to string_length(cur)
+            if string_index_of(cur and "\\ ") >= 0:
+                set hint to concat("An argument contained a literal backslash-space (\\ ). " and concat(label and " runs execve directly without a shell — pass spaces literally (e.g. '/Library/Application Support/...'), NEVER escaped with a backslash."))
+                break
+            if is_shell_or_code equals 0 and clen >= 2 and (get_character(cur and 0) equals 34 or else get_character(cur and 0) equals 39):
+                set hint to concat("An argument started with literal quote characters (double or single quote). " and concat(label and " invokes execve directly without a shell, so quotes are searched literally (matching zero lines in grep). Remove the extra quotes around the pattern/argument (e.g. pass discord_inbox, NOT \"discord_inbox\")."))
+                break
+            if is_ls_like equals 1 and (string_contains(cur and "*") or else string_contains(cur and "?")):
+                set hint to concat("An argument contained an unexpanded shell glob (* or ?). " and concat(label and " runs execve directly without a shell — pass the directory path directly (e.g. ls -la /path) or use program='/bin/sh', arguments=['-c','...'] if you need glob expansion."))
+                break
+            set idx to idx + 1
+    if string_length(hint) equals 0 and string_contains(result and "/etc/gitconfig"):
+        set hint to "git invoked inside /bin/sh cannot read /etc/gitconfig under the sandbox. Use the host_git tool (with repository='echo' or an absolute path) or host_execute with program='git' directly, which configures GIT_CONFIG_NOSYSTEM=1 automatically."
+    if string_length(hint) equals 0 and is_grep equals 1 and string_contains(result and "Permission denied"):
+        set hint to "grep hit unreadable build files (exit 2). Search the source/app subdirectory directly or pass '-s' / '--include=*.ep' to search Epilog sources cleanly."
+    if string_length(hint) equals 0 and is_grep equals 1 and string_index_of(result and "\"stdout_bytes\":") >= 0 and string_index_of(result and "\"stdout_bytes\":\"0\"") < 0:
+        set hint to "grep exited nonzero (e.g. exit 2 from an unreadable/symlinked path) BUT returned matching lines on stdout. Check stdout above — your matches are already present; pass -s if you want to suppress unreadable-path warnings."
+    if string_length(hint) equals 0:
+        return result
+    return concat(substring(result and 0 and string_length(result) - 1) and concat(",\"argv_hint\":" and concat(provider_quote(hint) and "}")))
