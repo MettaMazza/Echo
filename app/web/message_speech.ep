@@ -1,89 +1,102 @@
-import "../retained_text"
-import "../media/speech_tool"
+Use "../retained_text".
+Use "../media/speech_tool".
 
 # Idempotent direct speech of an owned, immutable assistant message. This uses
 # the existing speech executor and tool ledger without another model turn.
-define web_message_speak with database as Int and device as Str and source as Str returning Str:
-    set retained_list_1 to create_list()
-    set retained_item_1_0 to device
-    set retained_added to append_list(retained_list_1 and retained_item_1_0)
-    set retained_item_1_1 to source
-    set retained_added to append_list(retained_list_1 and retained_item_1_1)
-    set values to retained_list_1
-    set row to history_collect_one(checkpoint_prepare(database and concat("SELECT e.session,json_extract(e.payload,'$.content') FROM echo_events e JOIN echo_session_owners o ON o.session=e.session JOIN echo_devices d ON d.device=o.device WHERE " and concat(principal_session_sql(database and "e.session" and "d.device") and " AND e.event=?2 AND e.kind='assistant_final' AND d.device=?1 AND d.revoked=0;")) and values))
-    set shared to 0
-    if not (archive_list_text(row and 0) equals "found"):
-        set candidate to history_collect_one(checkpoint_prepare(database and "SELECT session,json_extract(payload,'$.content') FROM echo_events WHERE event=?2 AND kind='assistant_final';" and values))
-        set installed to history_collect_one(archive_prepare(database and "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_group_speech_jobs';"))
-        if archive_list_text(installed and 0) equals "found" and archive_list_text(candidate and 0) equals "found" and web_attachment_session_allowed(database and device and archive_list_text(candidate and 1) and 1) equals 1:
-            set row to candidate
-            set shared to 1
-    if not (archive_list_text(row and 0) equals "found"):
-        return "{\"status\":\"not-found\"}"
-    set session to archive_list_text(row and 1)
-    set text to archive_list_text(row and 2)
-    # Bind reuse to the installed voice profile, not just the text. Older
-    # audio remains archived; a voice change creates a fresh speech job.
-    set voice_path to ptr_to_str(get_env("ECHO_VOICE_PROFILE"))
-    if string_length(voice_path) equals 0:
-        return "{\"status\":\"not-configured\"}"
-    set voice_profile to ptr_to_str(read_file(voice_path))
-    if voice_request_arguments(voice_profile) equals 0:
-        return "{\"status\":\"invalid-speech-profile\"}"
-    set voice_digest to ep_sha256(voice_profile)
-    set seed to concat(archive_hash_field(source) and archive_hash_field(voice_digest))
-    set job to concat("message-speech:voice-v2:" and ep_sha256(seed))
-    if shared equals 1:
-        # Include authority epochs so a fresh explicit click after a role/link
-        # change is new work, while retries within that authority are stable.
-        set epoch to history_collect_one(checkpoint_prepare(database and "SELECT p.identity,p.role,CAST((SELECT COUNT(*) FROM echo_authority_events WHERE principal=p.identity) AS TEXT),CAST((SELECT COUNT(*) FROM echo_principal_revocations WHERE principal=p.identity) AS TEXT),CAST((SELECT COUNT(*) FROM echo_device_link_events WHERE device=d.device) AS TEXT),CAST((SELECT COUNT(*) FROM echo_events WHERE kind='emergency_started') AS TEXT) FROM echo_devices d JOIN echo_principal_devices b ON b.device=d.device JOIN echo_principals p ON p.identity=b.principal WHERE d.device=?1 AND d.revoked=0 AND p.revoked=0;" and [device]))
-        if not (archive_list_text(epoch and 0) equals "found"):
-            return "{\"status\":\"not-authorized\"}"
-        set seed to concat(archive_hash_field(source) and concat(archive_hash_field(device) and archive_hash_field(voice_digest)))
-        set index to 1
-        repeat while index < length_list(epoch):
-            set seed to concat(seed and archive_hash_field(archive_list_text(epoch and index)))
-            set index to index + 1
-        set job to concat("group-speech:voice-v2:" and ep_sha256(seed))
-    set request to concat(job and ":request")
-    set existing to tool_ledger_read(database and job and "speak")
-    if existing equals 0:
-        set arguments to concat("{\"text\":" and concat(provider_quote(text) and "}"))
-        set payload to concat("{\"run_id\":" and provider_quote(job))
-        set payload to concat(payload and concat(",\"voice_profile_digest\":" and provider_quote(voice_digest)))
-        set payload to concat(payload and concat(",\"speech_source\":" and provider_quote(source)))
-        set payload to concat(payload and concat(",\"call_id\":\"speak\",\"name\":\"speech_synthesize\",\"arguments\":" and concat(provider_quote(arguments) and "}")))
-        if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-            return "{\"status\":\"busy\"}"
-        if shared equals 1:
-            if web_attachment_session_allowed(database and device and session and 1) equals 0 or else node_admission_allows(database) equals 0:
-                set rolled to archive_rollback(database)
-                return "{\"status\":\"not-authorized\"}"
-            if archive_finish(checkpoint_prepare(database and "INSERT INTO echo_group_speech_jobs(job,session,device,source) VALUES(?1,?2,?3,?4);" and [job,session,device,source]) and 101) is not equal to 0:
-                set rolled to archive_rollback(database)
-                return "{\"status\":\"speech-in-progress-or-interrupted\"}"
-        if archive_append_pending(database and session and request and "tool_call" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0 or else tool_ledger_queue(database and job and "speak" and session and request) is not equal to 0 or else sql_execute(database and "COMMIT;") is not equal to 0:
-            set rolled to archive_rollback(database)
-    if tool_ledger_claim(database and job and "speak") equals 0:
-        set result to speech_tool_execute(database and job and "speak" and -1)
-        if string_length(result) equals 0:
-            set interrupted to tool_ledger_interrupt(database and job and "speak")
-            return "{\"status\":\"speech-interrupted\"}"
-        set payload to concat("{\"run_id\":" and provider_quote(job))
-        set payload to concat(payload and concat(",\"call_id\":\"speak\",\"request_event\":" and provider_quote(request)))
-        set payload to concat(payload and concat(",\"result\":" and concat(result and "}")))
-        set event to concat(request and ":result")
-        if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-            return "{\"status\":\"speech-interrupted\"}"
-        if archive_append_pending(database and session and event and "tool_result" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0 or else tool_ledger_observe(database and job and "speak" and event) is not equal to 0 or else sql_execute(database and "COMMIT;") is not equal to 0:
-            set rolled to archive_rollback(database)
-            return "{\"status\":\"speech-interrupted\"}"
-    set retained_list_2 to create_list()
-    set retained_item_2_0 to job
-    set retained_added to append_list(retained_list_2 and retained_item_2_0)
-    set saved to history_collect_one(checkpoint_prepare(database and "SELECT json_extract(e.payload,'$.result') FROM echo_tool_calls t JOIN echo_events e ON e.event=t.result_event WHERE t.run=?1 AND t.call_id='speak' AND t.state='observed';" and retained_list_2))
-    if shared equals 1 and web_attachment_session_allowed(database and device and session and 0) equals 0:
-        return "{\"status\":\"not-authorized\"}"
-    if archive_list_text(saved and 0) equals "found":
-        return archive_list_text(saved and 1)
-    return "{\"status\":\"speech-in-progress-or-interrupted\"}"
+To web_message_speak with database (Number), device (Text), and source (Text) returning Text.
+Let retained_list_1 be an empty list.
+Let retained_item_1_0 be device.
+Let retained_added be append_list(retained_list_1, retained_item_1_0).
+Let retained_item_1_1 be source.
+Change retained_added to append_list(retained_list_1, retained_item_1_1).
+Let values be retained_list_1.
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT e.session,json_extract(e.payload,'$.content') FROM echo_events e JOIN echo_session_owners o ON o.session=e.session JOIN echo_devices d ON d.device=o.device WHERE " joined with (principal_session_sql(database, "e.session", "d.device") joined with " AND e.event=?2 AND e.kind='assistant_final' AND d.device=?1 AND d.revoked=0;"), values)).
+Let shared be 0.
+If not (archive_list_text(row, 0) is "found").
+Let candidate be history_collect_one(checkpoint_prepare(database, "SELECT session,json_extract(payload,'$.content') FROM echo_events WHERE event=?2 AND kind='assistant_final';", values)).
+Let installed be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_group_speech_jobs';")).
+If archive_list_text(installed, 0) is "found" and archive_list_text(candidate, 0) is "found" and web_attachment_session_allowed(database, device, archive_list_text(candidate, 1), 1) is 1.
+Change row to candidate.
+Change shared to 1.
+Done.
+Done.
+If not (archive_list_text(row, 0) is "found").
+Give back "{\"status\":\"not-found\"}".
+Done.
+Let session be archive_list_text(row, 1).
+Let text be archive_list_text(row, 2).
+Let voice_path be ptr_to_str(get_env("ECHO_VOICE_PROFILE")).
+If the length of voice_path is 0, give back "{\"status\":\"not-configured\"}".
+Let voice_profile be ptr_to_str(read_file(voice_path)).
+If voice_request_arguments(voice_profile) is 0.
+Give back "{\"status\":\"invalid-speech-profile\"}".
+Done.
+Let voice_digest be ep_sha256(voice_profile).
+Let seed be archive_hash_field(source) joined with archive_hash_field(voice_digest).
+Let job be "message-speech:voice-v2:" joined with ep_sha256(seed).
+If shared is 1.
+Let epoch be history_collect_one(checkpoint_prepare(database, "SELECT p.identity,p.role,CAST((SELECT COUNT(*) FROM echo_authority_events WHERE principal=p.identity) AS TEXT),CAST((SELECT COUNT(*) FROM echo_principal_revocations WHERE principal=p.identity) AS TEXT),CAST((SELECT COUNT(*) FROM echo_device_link_events WHERE device=d.device) AS TEXT),CAST((SELECT COUNT(*) FROM echo_events WHERE kind='emergency_started') AS TEXT) FROM echo_devices d JOIN echo_principal_devices b ON b.device=d.device JOIN echo_principals p ON p.identity=b.principal WHERE d.device=?1 AND d.revoked=0 AND p.revoked=0;", [device])).
+If not (archive_list_text(epoch, 0) is "found").
+Give back "{\"status\":\"not-authorized\"}".
+Done.
+Change seed to archive_hash_field(source) joined with (archive_hash_field(device) joined with archive_hash_field(voice_digest)).
+Let index be 1.
+Repeat while index is less than the length of epoch.
+Change seed to seed joined with archive_hash_field(archive_list_text(epoch, index)).
+Increase index by 1.
+Done.
+Change job to "group-speech:voice-v2:" joined with ep_sha256(seed).
+Done.
+Let request be job joined with ":request".
+Let existing be tool_ledger_read(database, job, "speak").
+If existing is 0.
+Let arguments be "{\"text\":" joined with (provider_quote(text) joined with "}").
+Let payload be "{\"run_id\":" joined with provider_quote(job).
+Change payload to payload joined with (",\"voice_profile_digest\":" joined with provider_quote(voice_digest)).
+Change payload to payload joined with (",\"speech_source\":" joined with provider_quote(source)).
+Change payload to payload joined with (",\"call_id\":\"speak\",\"name\":\"speech_synthesize\",\"arguments\":" joined with (provider_quote(arguments) joined with "}")).
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0.
+Give back "{\"status\":\"busy\"}".
+Done.
+If shared is 1.
+If web_attachment_session_allowed(database, device, session, 1) is 0 or node_admission_allows(database) is 0.
+Let rolled be archive_rollback(database).
+Give back "{\"status\":\"not-authorized\"}".
+Done.
+If archive_finish(checkpoint_prepare(database, "INSERT INTO echo_group_speech_jobs(job,session,device,source) VALUES(?1,?2,?3,?4);", [job, session, device, source]), 101) is not 0.
+Let rolled be archive_rollback(database).
+Give back "{\"status\":\"speech-in-progress-or-interrupted\"}".
+Done.
+Done.
+If archive_append_pending(database, session, request, "tool_call", payload, "unix-ms:" joined with int_to_string(ep_time_now_ms())) is not 0 or tool_ledger_queue(database, job, "speak", session, request) is not 0 or sql_execute(database, "COMMIT;") is not 0.
+Let rolled be archive_rollback(database).
+Done.
+Done.
+If tool_ledger_claim(database, job, "speak") is 0.
+Let result be speech_tool_execute(database, job, "speak", -1).
+If the length of result is 0.
+Let interrupted be tool_ledger_interrupt(database, job, "speak").
+Give back "{\"status\":\"speech-interrupted\"}".
+Done.
+Let payload be "{\"run_id\":" joined with provider_quote(job).
+Change payload to payload joined with (",\"call_id\":\"speak\",\"request_event\":" joined with provider_quote(request)).
+Change payload to payload joined with (",\"result\":" joined with (result joined with "}")).
+Let event be request joined with ":result".
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0.
+Give back "{\"status\":\"speech-interrupted\"}".
+Done.
+If archive_append_pending(database, session, event, "tool_result", payload, "unix-ms:" joined with int_to_string(ep_time_now_ms())) is not 0 or tool_ledger_observe(database, job, "speak", event) is not 0 or sql_execute(database, "COMMIT;") is not 0.
+Let rolled be archive_rollback(database).
+Give back "{\"status\":\"speech-interrupted\"}".
+Done.
+Done.
+Let retained_list_2 be an empty list.
+Let retained_item_2_0 be job.
+Change retained_added to append_list(retained_list_2, retained_item_2_0).
+Let saved be history_collect_one(checkpoint_prepare(database, "SELECT json_extract(e.payload,'$.result') FROM echo_tool_calls t JOIN echo_events e ON e.event=t.result_event WHERE t.run=?1 AND t.call_id='speak' AND t.state='observed';", retained_list_2)).
+If shared is 1 and web_attachment_session_allowed(database, device, session, 0) is 0.
+Give back "{\"status\":\"not-authorized\"}".
+Done.
+If archive_list_text(saved, 0) is "found", give back archive_list_text(saved, 1).
+Give back "{\"status\":\"speech-in-progress-or-interrupted\"}".
+Done.

@@ -1,118 +1,140 @@
-import "memory_tools"
-import "../context/qol_config"
-import "../memory/scratchpad_scope"
+Use "memory_tools".
+Use "../context/qol_config".
+Use "../memory/scratchpad_scope".
 
 # Private notes survive session changes; shared notes belong to an exact audience.
 # Append-only revisions retain audit history; compare-and-swap prevents lost edits.
-define scratchpad_execute with database as Int and run as Str and arguments as Str returning Str:
-    set principal to scratchpad_scope(database and run)
-    if string_length(principal) equals 0:
-        return "{\"status\":\"not-authorized\"}"
-    set tokens to provider_json_tokens(arguments)
-    if tokens equals 0 or else provider_unique_objects(tokens) equals 0 or else not (provider_kind(tokens and 0) equals "{"):
-        return "{\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"scratchpad arguments must be a valid JSON object with unique keys.\",\"recovery\":\"Provide valid JSON with operation ('list'|'read'|'write'|'delete'), name (e.g. 'me'), text (for write), and quoted string previous_revision (e.g. 'note:...').\"}"
-    set index to 1
-    repeat while not (provider_kind(tokens and index) equals "}"):
-        set key to provider_value(tokens and index)
-        if not (key equals "operation" or else key equals "name" or else key equals "text" or else key equals "previous_revision" or else key equals "after" or else key equals "expires_at"):
-            return concat("{\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":" and concat(provider_quote(concat("scratchpad: unknown field '" and concat(key and "'."))) and ",\"recovery\":\"Allowed fields are: operation, name, text, previous_revision (quoted string), after (integer >= 0), expires_at.\"}"))
-        set index to provider_after(tokens and index + 2)
-        if provider_kind(tokens and index) equals ",":
-            set index to index + 1
-    set operation to provider_value(tokens and provider_member(tokens and 0 and "operation"))
-    set name to provider_value(tokens and provider_member(tokens and 0 and "name"))
-    set values to create_list()
-    set added to append_list(values and principal)
-    set keys to create_list()
-    if operation equals "list":
-        set after to history_tool_integer(tokens and "after")
-        if after < 0:
-            return "{\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"scratchpad operation 'list' requires integer field 'after' >= 0 (start with after=0).\",\"recovery\":\"Call scratchpad with operation='list' and after=0.\"}"
-        set added to append_list(values and int_to_string(after))
-        set row to history_collect_one(checkpoint_prepare(database and "SELECT json_extract(e.payload,'$.name'),e.event,e.sequence FROM echo_events e WHERE e.kind='scratchpad_revision' AND json_extract(e.payload,'$.principal')=?1 AND e.sequence>CAST(?2 AS INTEGER) AND json_extract(e.payload,'$.deleted')=0 AND NOT EXISTS(SELECT 1 FROM echo_events n WHERE n.kind='scratchpad_revision' AND n.sequence>e.sequence AND json_extract(n.payload,'$.principal')=?1 AND json_extract(n.payload,'$.name')=json_extract(e.payload,'$.name')) ORDER BY e.sequence LIMIT 1;" and values))
-        set added to append_list(keys and "name")
-        set added to append_list(keys and "revision")
-        set added to append_list(keys and "next_after")
-        if not (scratchpad_scope(database and run) equals principal):
-            return "{\"status\":\"authorization-changed\"}"
-        return history_tool_row(row and keys)
-    if not (operation equals "read" or else operation equals "write" or else operation equals "delete"):
-        return "{\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"scratchpad requires 'operation' to be one of: 'list', 'read', 'write', or 'delete'.\",\"recovery\":\"Supply a valid operation string and retry.\"}"
-    if string_length(name) equals 0:
-        return "{\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"scratchpad requires a nonempty string 'name' (e.g. name='me' for your working state).\",\"recovery\":\"Include 'name' (such as \\\"name\\\":\\\"me\\\") and pass the full quoted previous_revision string (e.g. \\\"note:...\\\").\"}"
-    set note_tokens to -1
-    set expiry to ""
-    if name equals "me" and operation equals "write" and qol_enabled("me_file"):
-        set note_text to provider_value(tokens and provider_member(tokens and 0 and "text"))
-        if not qol_note_headings(note_text):
-            return "{\"status\":\"invalid-working-state-headings\",\"required\":[\"CURRENT PROJECTS\",\"POSITIONS HELD\",\"OPEN QUESTIONS\",\"FOR THIS CONVERSATION\",\"LAST UPDATED / SPEC VERSION\"]}"
-        set note_tokens to qol_token_count(concat(qol_note_header() and note_text))
-        if note_tokens < 0:
-            return "{\"status\":\"tokenizer-unavailable\",\"effects\":\"none; previous revision retained\"}"
-        if note_tokens > 4000:
-            return "{\"status\":\"working-state-too-large\",\"maximum_tokens\":4000,\"effects\":\"none; previous revision retained\"}"
-        set expiry to provider_value(tokens and provider_member(tokens and 0 and "expires_at"))
-        if string_length(expiry) equals 0:
-            set date to history_collect_one(archive_prepare(database and "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','+7 days');"))
-            set expiry to archive_list_text(date and 1)
-        set valid_expiry to history_collect_one(checkpoint_prepare(database and "SELECT CASE WHEN julianday(?1)>julianday('now') THEN 1 ELSE 0 END;" and [expiry]))
-        if not (archive_list_text(valid_expiry and 1) equals "1"):
-            return "{\"status\":\"invalid-expiry\",\"effects\":\"none\"}"
-    set mutating to operation equals "write" or else operation equals "delete"
-    if mutating and sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-        return "{\"status\":\"database-error\"}"
-    if not (scratchpad_scope(database and run) equals principal):
-        if mutating:
-            set rolled_back to archive_rollback(database)
-        return "{\"status\":\"authorization-changed\"}"
-    set added to append_list(values and name)
-    set row to history_collect_one(checkpoint_prepare(database and "SELECT event,json_extract(payload,'$.text'),json_extract(payload,'$.deleted') FROM echo_events WHERE kind='scratchpad_revision' AND json_extract(payload,'$.principal')=?1 AND json_extract(payload,'$.name')=?2 ORDER BY sequence DESC LIMIT 1;" and values))
-    if operation equals "read":
-        if archive_list_text(row and 0) equals "end":
-            return "{\"status\":\"not-found\",\"effects\":\"none\",\"explanation\":\"No note with this exact name exists in your accessible notes. This does not mean notes from other sessions are unavailable.\",\"recovery\":\"Use scratchpad operation list with after=0, follow each next_after until end, then read the exact returned name. Do not guess a new name or create a replacement before checking the existing notes.\"}"
-        set added to append_list(keys and "revision")
-        set added to append_list(keys and "text")
-        set added to append_list(keys and "deleted")
-        if not (scratchpad_scope(database and run) equals principal):
-            return "{\"status\":\"authorization-changed\"}"
-        return history_tool_row(row and keys)
-    set previous_field to provider_member(tokens and 0 and "previous_revision")
-    # Omission means create-only, exactly like an explicit empty revision.
-    # Updates and tombstones still require the caller's observed revision.
-    if previous_field >= 0 and not (provider_kind(tokens and previous_field) equals "string"):
-        set rolled_back to archive_rollback(database)
-        return "{\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"scratchpad 'previous_revision' must be a quoted JSON string containing the exact full revision ID (e.g. \\\"note:663e0907-...\\\"), NOT an unquoted token or number.\",\"recovery\":\"Wrap the exact full revision string (starting with 'note:') in double quotes and retry.\"}"
-    set previous to ""
-    if previous_field >= 0:
-        set previous to provider_value(tokens and previous_field)
-    set existing to ""
-    if archive_list_text(row and 0) equals "found":
-        set existing to archive_list_text(row and 1)
-    else if not (archive_list_text(row and 0) equals "end"):
-        set rolled_back to archive_rollback(database)
-        return "{\"status\":\"database-error\"}"
-    if not (existing equals previous):
-        set rolled_back to archive_rollback(database)
-        return "{\"status\":\"revision-conflict\",\"recovery\":\"Read the current note and retry with its revision; empty previous_revision creates a new name.\"}"
-    set text to ""
-    set deleted to 1
-    if operation equals "write":
-        set text_field to provider_member(tokens and 0 and "text")
-        if not (provider_kind(tokens and text_field) equals "string"):
-            set rolled_back to archive_rollback(database)
-            return "{\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"scratchpad operation 'write' requires string field 'text'.\",\"recovery\":\"Include string field 'text' with the full note content and retry.\"}"
-        set text to provider_value(tokens and text_field)
-        set deleted to 0
-    set revision to concat("note:" and agent_identity())
-    set payload to concat("{\"principal\":" and provider_quote(principal))
-    set payload to concat(payload and concat(",\"name\":" and provider_quote(name)))
-    set payload to concat(payload and concat(",\"text\":" and provider_quote(text)))
-    set payload to concat(payload and concat(",\"previous_revision\":" and provider_quote(previous)))
-    set payload to concat(payload and concat(",\"token_count\":" and int_to_string(note_tokens)))
-    set payload to concat(payload and concat(",\"open_threads_expire_at\":" and provider_quote(expiry)))
-    set payload to concat(payload and concat(",\"author\":\"Echo\",\"spec\":\"echo-qol-spec-v1.0.0\",\"deleted\":" and concat(int_to_string(deleted) and "}")))
-    set owner to agent_run_read(database and run)
-    if archive_append_pending(database and archive_list_text(owner and 0) and revision and "scratchpad_revision" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0 or else sql_execute(database and "COMMIT;") is not equal to 0:
-        set rolled_back to archive_rollback(database)
-        return "{\"status\":\"archive-error\"}"
-    return concat("{\"status\":\"saved\",\"revision\":" and concat(provider_quote(revision) and ",\"history_preserved\":true}"))
+To scratchpad_execute with database (Number), run (Text), and arguments (Text) returning Text.
+Let principal be scratchpad_scope(database, run).
+If the length of principal is 0, give back "{\"status\":\"not-authorized\"}".
+Let tokens be provider_json_tokens(arguments).
+If tokens is 0 or provider_unique_objects(tokens) is 0 or not (provider_kind(tokens, 0) is "{").
+Give back "{\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"scratchpad arguments must be a valid JSON object with unique keys.\",\"recovery\":\"Provide valid JSON with operation ('list'|'read'|'write'|'delete'), name (e.g. 'me'), text (for write), and quoted string previous_revision (e.g. 'note:...').\"}".
+Done.
+Let index be 1.
+Repeat while not (provider_kind(tokens, index) is "}").
+Let key be provider_value(tokens, index).
+If not (key is "operation" or else key is "name" or else key is "text" or else key is "previous_revision" or else key is "after" or else key is "expires_at").
+Give back "{\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":" joined with (provider_quote("scratchpad: unknown field '" joined with (key joined with "'.")) joined with ",\"recovery\":\"Allowed fields are: operation, name, text, previous_revision (quoted string), after (integer >= 0), expires_at.\"}").
+Done.
+Change index to provider_after(tokens, index + 2).
+If provider_kind(tokens, index) is ",", increase index by 1.
+Done.
+Let operation be provider_value(tokens, provider_member(tokens, 0, "operation")).
+Let name be provider_value(tokens, provider_member(tokens, 0, "name")).
+Let values be an empty list.
+Let added be append_list(values, principal).
+Let keys be an empty list.
+If operation is "list".
+Let after be history_tool_integer(tokens, "after").
+If after is less than 0.
+Give back "{\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"scratchpad operation 'list' requires integer field 'after' >= 0 (start with after=0).\",\"recovery\":\"Call scratchpad with operation='list' and after=0.\"}".
+Done.
+Change added to append_list(values, int_to_string(after)).
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT json_extract(e.payload,'$.name'),e.event,e.sequence FROM echo_events e WHERE e.kind='scratchpad_revision' AND json_extract(e.payload,'$.principal')=?1 AND e.sequence>CAST(?2 AS INTEGER) AND json_extract(e.payload,'$.deleted')=0 AND NOT EXISTS(SELECT 1 FROM echo_events n WHERE n.kind='scratchpad_revision' AND n.sequence>e.sequence AND json_extract(n.payload,'$.principal')=?1 AND json_extract(n.payload,'$.name')=json_extract(e.payload,'$.name')) ORDER BY e.sequence LIMIT 1;", values)).
+Change added to append_list(keys, "name").
+Change added to append_list(keys, "revision").
+Change added to append_list(keys, "next_after").
+If not (scratchpad_scope(database, run) is principal).
+Give back "{\"status\":\"authorization-changed\"}".
+Done.
+Give back history_tool_row(row, keys).
+Done.
+If not (operation is "read" or else operation is "write" or else operation is "delete").
+Give back "{\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"scratchpad requires 'operation' to be one of: 'list', 'read', 'write', or 'delete'.\",\"recovery\":\"Supply a valid operation string and retry.\"}".
+Done.
+If the length of name is 0.
+Give back "{\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"scratchpad requires a nonempty string 'name' (e.g. name='me' for your working state).\",\"recovery\":\"Include 'name' (such as \\\"name\\\":\\\"me\\\") and pass the full quoted previous_revision string (e.g. \\\"note:...\\\").\"}".
+Done.
+Let note_tokens be -1.
+Let expiry be "".
+If name is "me" and operation is "write" and qol_enabled("me_file").
+Let note_text be provider_value(tokens, provider_member(tokens, 0, "text")).
+If not qol_note_headings(note_text).
+Give back "{\"status\":\"invalid-working-state-headings\",\"required\":[\"CURRENT PROJECTS\",\"POSITIONS HELD\",\"OPEN QUESTIONS\",\"FOR THIS CONVERSATION\",\"LAST UPDATED / SPEC VERSION\"]}".
+Done.
+Change note_tokens to qol_token_count(qol_note_header() joined with note_text).
+If note_tokens is less than 0.
+Give back "{\"status\":\"tokenizer-unavailable\",\"effects\":\"none; previous revision retained\"}".
+Done.
+If note_tokens is greater than 4000.
+Give back "{\"status\":\"working-state-too-large\",\"maximum_tokens\":4000,\"effects\":\"none; previous revision retained\"}".
+Done.
+Change expiry to provider_value(tokens, provider_member(tokens, 0, "expires_at")).
+If the length of expiry is 0.
+Let date be history_collect_one(archive_prepare(database, "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','+7 days');")).
+Change expiry to archive_list_text(date, 1).
+Done.
+Let valid_expiry be history_collect_one(checkpoint_prepare(database, "SELECT CASE WHEN julianday(?1)>julianday('now') THEN 1 ELSE 0 END;", [expiry])).
+If not (archive_list_text(valid_expiry, 1) is "1").
+Give back "{\"status\":\"invalid-expiry\",\"effects\":\"none\"}".
+Done.
+Done.
+Let mutating be operation is "write" or else operation is "delete".
+If mutating and sql_execute(database, "BEGIN IMMEDIATE;") is not 0.
+Give back "{\"status\":\"database-error\"}".
+Done.
+If not (scratchpad_scope(database, run) is principal).
+If mutating, let rolled_back be archive_rollback(database).
+Give back "{\"status\":\"authorization-changed\"}".
+Done.
+Change added to append_list(values, name).
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT event,json_extract(payload,'$.text'),json_extract(payload,'$.deleted') FROM echo_events WHERE kind='scratchpad_revision' AND json_extract(payload,'$.principal')=?1 AND json_extract(payload,'$.name')=?2 ORDER BY sequence DESC LIMIT 1;", values)).
+If operation is "read".
+If archive_list_text(row, 0) is "end".
+Give back "{\"status\":\"not-found\",\"effects\":\"none\",\"explanation\":\"No note with this exact name exists in your accessible notes. This does not mean notes from other sessions are unavailable.\",\"recovery\":\"Use scratchpad operation list with after=0, follow each next_after until end, then read the exact returned name. Do not guess a new name or create a replacement before checking the existing notes.\"}".
+Done.
+Change added to append_list(keys, "revision").
+Change added to append_list(keys, "text").
+Change added to append_list(keys, "deleted").
+If not (scratchpad_scope(database, run) is principal).
+Give back "{\"status\":\"authorization-changed\"}".
+Done.
+Give back history_tool_row(row, keys).
+Done.
+Let previous_field be provider_member(tokens, 0, "previous_revision").
+If previous_field is at least 0 and not (provider_kind(tokens, previous_field) is "string").
+Let rolled_back be archive_rollback(database).
+Give back "{\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"scratchpad 'previous_revision' must be a quoted JSON string containing the exact full revision ID (e.g. \\\"note:663e0907-...\\\"), NOT an unquoted token or number.\",\"recovery\":\"Wrap the exact full revision string (starting with 'note:') in double quotes and retry.\"}".
+Done.
+Let previous be "".
+If previous_field is at least 0.
+Change previous to provider_value(tokens, previous_field).
+Done.
+Let existing be "".
+If archive_list_text(row, 0) is "found".
+Change existing to archive_list_text(row, 1).
+Otherwise if not (archive_list_text(row, 0) is "end").
+Let rolled_back be archive_rollback(database).
+Give back "{\"status\":\"database-error\"}".
+Done.
+If not (existing is previous).
+Let rolled_back be archive_rollback(database).
+Give back "{\"status\":\"revision-conflict\",\"recovery\":\"Read the current note and retry with its revision; empty previous_revision creates a new name.\"}".
+Done.
+Let text be "".
+Let deleted be 1.
+If operation is "write".
+Let text_field be provider_member(tokens, 0, "text").
+If not (provider_kind(tokens, text_field) is "string").
+Let rolled_back be archive_rollback(database).
+Give back "{\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"scratchpad operation 'write' requires string field 'text'.\",\"recovery\":\"Include string field 'text' with the full note content and retry.\"}".
+Done.
+Change text to provider_value(tokens, text_field).
+Change deleted to 0.
+Done.
+Let revision be "note:" joined with agent_identity().
+Let payload be "{\"principal\":" joined with provider_quote(principal).
+Change payload to payload joined with (",\"name\":" joined with provider_quote(name)).
+Change payload to payload joined with (",\"text\":" joined with provider_quote(text)).
+Change payload to payload joined with (",\"previous_revision\":" joined with provider_quote(previous)).
+Change payload to payload joined with (",\"token_count\":" joined with int_to_string(note_tokens)).
+Change payload to payload joined with (",\"open_threads_expire_at\":" joined with provider_quote(expiry)).
+Change payload to payload joined with (",\"author\":\"Echo\",\"spec\":\"echo-qol-spec-v1.0.0\",\"deleted\":" joined with (int_to_string(deleted) joined with "}")).
+Let owner be agent_run_read(database, run).
+If archive_append_pending(database, archive_list_text(owner, 0), revision, "scratchpad_revision", payload, "unix-ms:" joined with int_to_string(ep_time_now_ms())) is not 0 or sql_execute(database, "COMMIT;") is not 0.
+Let rolled_back be archive_rollback(database).
+Give back "{\"status\":\"archive-error\"}".
+Done.
+Give back "{\"status\":\"saved\",\"revision\":" joined with (provider_quote(revision) joined with ",\"history_preserved\":true}").
+Done.

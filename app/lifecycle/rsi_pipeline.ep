@@ -1,273 +1,305 @@
-import "rsi_archive"
-import "rsi_build"
-import "rsi_release"
-import "controller_autonomous"
-import "../rights/observer_audit"
+Use "rsi_archive".
+Use "rsi_build".
+Use "rsi_release".
+Use "controller_autonomous".
+Use "../rights/observer_audit".
 
 # Every external input is installed and pinned; the queue supplies only source
 # replacements plus an objective. The controller never imports runtime roles.
-define rsi_pinned_input with config as List and key as Str returning Str:
-    set path to provider_value(config and provider_member(config and 0 and key))
-    set expected to provider_value(config and provider_member(config and 0 and concat(key and "_sha256")))
-    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
-    set descriptor to protected_path_open(library and path and 0)
-    if descriptor < 0:
-        set closed to ep_dlclose(library)
-        return ""
-    set content to file_read(path)
-    set closed to net_close(descriptor)
-    set closed to ep_dlclose(library)
-    if not (ep_sha256(content) equals expected):
-        return ""
-    return content
+To rsi_pinned_input with config (List) and key (Text) returning Text.
+Let path be provider_value(config, provider_member(config, 0, key)).
+Let expected be provider_value(config, provider_member(config, 0, key joined with "_sha256")).
+Let library be ep_dlopen("/usr/lib/libSystem.B.dylib").
+Let descriptor be protected_path_open(library, path, 0).
+If descriptor is less than 0.
+Let closed be ep_dlclose(library).
+Give back "".
+Done.
+Let content be file_read(path).
+Let closed be net_close(descriptor).
+Change closed to ep_dlclose(library).
+If not (ep_sha256(content) is expected), give back "".
+Give back content.
+Done.
 
-define rsi_test_inputs_stage with specification as Str and source as Str and destination as Str returning Int:
-    set config to provider_json_tokens(specification)
-    set files to provider_items(config and provider_member(config and 0 and "files"))
-    if files equals 0 or else length_list(files) equals 0:
-        return 1
-    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
-    set root to workspace_root_open(library and destination)
-    if root < 0:
-        set closed to ep_dlclose(library)
-        return 1
-    set failed to 0
-    for each entry in files:
-        set path to provider_value(config and provider_member(config and entry and "path"))
-        set pin to provider_value(config and provider_member(config and entry and "sha256"))
-        if workspace_path_parts(path) equals 0 or else string_index_of(path and "tests/") is not equal to 0:
-            set failed to 1
-            break
-        set parent to rsi_source_parent(library and root and path)
-        if parent < 0:
-            set failed to 1
-            break
-        set closed to net_close(parent)
-        set source_path to concat(source and concat("/" and path))
-        set target to concat(destination and concat("/" and path))
-        set copied to protected_stage_copy(source_path and target and pin)
-        if not (copied equals "staged" or else copied equals "already-staged"):
-            set failed to 1
-            break
-    set closed to net_close(root)
-    set closed to ep_dlclose(library)
-    return failed
+To rsi_test_inputs_stage with specification (Text), source (Text), and destination (Text) returning Number.
+Let config be provider_json_tokens(specification).
+Let files be provider_items(config, provider_member(config, 0, "files")).
+If files is 0 or the length of files is 0, give back 1.
+Let library be ep_dlopen("/usr/lib/libSystem.B.dylib").
+Let root be workspace_root_open(library, destination).
+If root is less than 0.
+Let closed be ep_dlclose(library).
+Give back 1.
+Done.
+Let failed be 0.
+For each entry in files.
+Let path be provider_value(config, provider_member(config, entry, "path")).
+Let pin be provider_value(config, provider_member(config, entry, "sha256")).
+If workspace_path_parts(path) is 0 or string_index_of(path, "tests/") is not 0.
+Change failed to 1.
+Stop.
+Done.
+Let parent be rsi_source_parent(library, root, path).
+If parent is less than 0.
+Change failed to 1.
+Stop.
+Done.
+Let closed be net_close(parent).
+Let source_path be source joined with ("/" joined with path).
+Let target be destination joined with ("/" joined with path).
+Let copied be protected_stage_copy(source_path, target, pin).
+If not (copied is "staged" or else copied is "already-staged").
+Change failed to 1.
+Stop.
+Done.
+Done.
+Let closed be net_close(root).
+Change closed to ep_dlclose(library).
+Give back failed.
+Done.
 
 # Durable candidate receipt precedes review/activation. Restart resumes that
 # exact candidate; an interrupted build without a receipt gets a fresh directory.
-define rsi_pipeline_candidate with database as Int and config as List and identity as Str and request as Str returning List:
-    set session to concat("rsi:" and identity)
-    set receipt_id to concat(session and ":candidate")
-    set prior to history_collect_one(checkpoint_prepare(database and "SELECT payload FROM echo_events WHERE event=? AND kind='rsi_candidate';" and [receipt_id]))
-    if archive_list_text(prior and 0) equals "found":
-        return ["candidate",archive_list_text(prior and 1)]
-    if not (archive_list_text(prior and 0) equals "end"):
-        return history_status("candidate-read-failed")
-    set parent to provider_value(config and provider_member(config and 0 and "release_directory"))
-    set active_path to concat(parent and "/active.json")
-    set active_text to file_read(active_path)
-    set active to provider_json_tokens(active_text)
-    if active equals 0 or else provider_unique_objects(active) equals 0:
-        return history_status("active-release-invalid")
-    set source_root to provider_value(active and provider_member(active and 0 and "source_root"))
-    set baseline to file_read(provider_value(active and provider_member(active and 0 and "source_manifest")))
-    set baseline_pin to provider_value(active and provider_member(active and 0 and "source_manifest_sha256"))
-    if not (ep_sha256(baseline) equals baseline_pin):
-        return history_status("source-manifest-changed")
-    set plan to rsi_pinned_input(config and "build_plan")
-    set specification to rsi_pinned_input(config and "acceptance_spec")
-    set templates to rsi_pinned_input(config and "service_templates")
-    if string_length(plan) equals 0 or else string_length(specification) equals 0 or else string_length(templates) equals 0:
-        return history_status("installed-build-input-changed")
-    set attempt to ptr_to_str(ep_uuid_v4())
-    set release_name to concat("release-" and attempt)
-    set release_root to concat(parent and concat("/" and release_name))
-    set stage_root to concat(release_root and "/source")
-    set work_parent to provider_value(config and provider_member(config and 0 and "work_directory"))
-    set work_root to concat(work_parent and concat("/" and attempt))
-    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
-    set releases to protected_path_open(library and parent and 1)
-    set work to protected_path_open(library and work_parent and 1)
-    if releases < 0 or else work < 0:
-        set closed to ep_dlclose(library)
-        return history_status("controller-directories-unavailable")
-    set source_directory to workspace_directory_open(library and releases and concat(release_name and "/source") and 1)
-    set job_directory to workspace_directory_open(library and work and attempt and 1)
-    if source_directory < 0 or else job_directory < 0:
-        return history_status("candidate-directory-create-failed")
-    for each name in ["build-logs","qualification","workspace"]:
-        set created to workspace_directory_open(library and job_directory and ptr_to_str(name) and 1)
-        if created < 0:
-            return history_status("candidate-directory-create-failed")
-        set closed to net_close(created)
-    set closed to net_close(source_directory)
-    set closed to net_close(job_directory)
-    set closed to net_close(releases)
-    set closed to net_close(work)
-    set closed to ep_dlclose(library)
-    set staged to rsi_source_stage(baseline and baseline_pin and request and source_root and stage_root)
-    if not (staged equals "source-staged"):
-        return history_status(staged)
-    set test_root to provider_value(config and provider_member(config and 0 and "test_source_root"))
-    if rsi_test_inputs_stage(specification and test_root and stage_root) is not equal to 0:
-        return history_status("fixed-test-input-changed")
-    set support_library to ep_dlopen("/usr/lib/libSystem.B.dylib")
-    set support_root to workspace_root_open(support_library and stage_root)
-    set build_fields to provider_json_tokens(plan)
-    set runtime_path to provider_value(build_fields and provider_member(build_fields and 0 and "runtime"))
-    set ernos_path to concat(runtime_path and "/ernos")
-    set linked to ep_dlcall3(ep_dlsym(support_library and "symlinkat") and str_to_ptr(ernos_path) and support_root and str_to_ptr("ernos"))
-    set closed to net_close(support_root)
-    set closed to ep_dlclose(support_library)
-    if linked is not equal to 0:
-        return history_status("compiler-support-link-failed")
-    set report to rsi_build_candidate(plan and ep_sha256(plan) and stage_root and concat(work_root and "/build-logs"))
-    if string_length(report) equals 0:
-        return history_status("candidate-build-failed")
-    set next_source to rsi_source_manifest(baseline and request and stage_root)
-    if string_length(next_source) equals 0:
-        return history_status("candidate-source-changed-during-build")
-    set release_text to rsi_release_manifest(templates and report and next_source and stage_root and release_root)
-    if string_length(release_text) equals 0:
-        return history_status("candidate-profile-invalid")
-    if rsi_release_readable(next_source and specification and report and stage_root and release_root) is not equal to 0:
-        return history_status("release-permissions-failed")
-    set stage_name to concat("candidate-" and concat(identity and concat("-" and concat(attempt and ".json"))))
-    set recovery_name to concat("recovery-" and concat(identity and concat("-" and concat(attempt and ".json"))))
-    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
-    set releases to protected_path_open(library and parent and 1)
-    if releases < 0:
-        return history_status("release-directory-unavailable")
-    set stored to rsi_source_write(library and releases and stage_name and release_text)
-    set recovery_stored to rsi_source_write(library and releases and recovery_name and active_text)
-    set closed to net_close(releases)
-    set closed to ep_dlclose(library)
-    if stored is not equal to 0 or else recovery_stored is not equal to 0:
-        return history_status("candidate-publication-conflict")
-    set receipt to concat("{\"stage\":" and provider_quote(stage_name))
-    set receipt to concat(receipt and concat(",\"recovery\":" and provider_quote(concat(parent and concat("/" and recovery_name)))))
-    set receipt to concat(receipt and concat(",\"work\":" and provider_quote(work_root)))
-    set receipt to concat(receipt and concat(",\"before_sha256\":" and provider_quote(ep_sha256(active_text))))
-    set receipt to concat(receipt and concat(",\"after_sha256\":" and provider_quote(ep_sha256(release_text))))
-    set receipt to concat(receipt and "}")
-    if archive_append(database and session and receipt_id and "rsi_candidate" and receipt and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0:
-        return history_status("candidate-receipt-failed")
-    return ["candidate",receipt]
+To rsi_pipeline_candidate with database (Number), config (List), identity (Text), and request (Text) returning List.
+Let session be "rsi:" joined with identity.
+Let receipt_id be session joined with ":candidate".
+Let prior be history_collect_one(checkpoint_prepare(database, "SELECT payload FROM echo_events WHERE event=? AND kind='rsi_candidate';", [receipt_id])).
+If archive_list_text(prior, 0) is "found".
+Give back ["candidate", archive_list_text(prior, 1)].
+Done.
+If not (archive_list_text(prior, 0) is "end").
+Give back history_status("candidate-read-failed").
+Done.
+Let parent be provider_value(config, provider_member(config, 0, "release_directory")).
+Let active_path be parent joined with "/active.json".
+Let active_text be file_read(active_path).
+Let active be provider_json_tokens(active_text).
+If active is 0 or provider_unique_objects(active) is 0.
+Give back history_status("active-release-invalid").
+Done.
+Let source_root be provider_value(active, provider_member(active, 0, "source_root")).
+Let baseline be file_read(provider_value(active, provider_member(active, 0, "source_manifest"))).
+Let baseline_pin be provider_value(active, provider_member(active, 0, "source_manifest_sha256")).
+If not (ep_sha256(baseline) is baseline_pin).
+Give back history_status("source-manifest-changed").
+Done.
+Let plan be rsi_pinned_input(config, "build_plan").
+Let specification be rsi_pinned_input(config, "acceptance_spec").
+Let templates be rsi_pinned_input(config, "service_templates").
+If the length of plan is 0 or the length of specification is 0 or the length of templates is 0.
+Give back history_status("installed-build-input-changed").
+Done.
+Let attempt be ptr_to_str(ep_uuid_v4()).
+Let release_name be "release-" joined with attempt.
+Let release_root be parent joined with ("/" joined with release_name).
+Let stage_root be release_root joined with "/source".
+Let work_parent be provider_value(config, provider_member(config, 0, "work_directory")).
+Let work_root be work_parent joined with ("/" joined with attempt).
+Let library be ep_dlopen("/usr/lib/libSystem.B.dylib").
+Let releases be protected_path_open(library, parent, 1).
+Let work be protected_path_open(library, work_parent, 1).
+If releases is less than 0 or work is less than 0.
+Let closed be ep_dlclose(library).
+Give back history_status("controller-directories-unavailable").
+Done.
+Let source_directory be workspace_directory_open(library, releases, release_name joined with "/source", 1).
+Let job_directory be workspace_directory_open(library, work, attempt, 1).
+If source_directory is less than 0 or job_directory is less than 0.
+Give back history_status("candidate-directory-create-failed").
+Done.
+For each name in ["build-logs", "qualification", "workspace"].
+Let created be workspace_directory_open(library, job_directory, ptr_to_str(name), 1).
+If created is less than 0.
+Give back history_status("candidate-directory-create-failed").
+Done.
+Let closed be net_close(created).
+Done.
+Let closed be net_close(source_directory).
+Change closed to net_close(job_directory).
+Change closed to net_close(releases).
+Change closed to net_close(work).
+Change closed to ep_dlclose(library).
+Let staged be rsi_source_stage(baseline, baseline_pin, request, source_root, stage_root).
+If not (staged is "source-staged"), give back history_status(staged).
+Let test_root be provider_value(config, provider_member(config, 0, "test_source_root")).
+If rsi_test_inputs_stage(specification, test_root, stage_root) is not 0.
+Give back history_status("fixed-test-input-changed").
+Done.
+Let support_library be ep_dlopen("/usr/lib/libSystem.B.dylib").
+Let support_root be workspace_root_open(support_library, stage_root).
+Let build_fields be provider_json_tokens(plan).
+Let runtime_path be provider_value(build_fields, provider_member(build_fields, 0, "runtime")).
+Let ernos_path be runtime_path joined with "/ernos".
+Let linked be ep_dlcall3(ep_dlsym(support_library, "symlinkat"), str_to_ptr(ernos_path), support_root, str_to_ptr("ernos")).
+Change closed to net_close(support_root).
+Change closed to ep_dlclose(support_library).
+If linked is not 0, give back history_status("compiler-support-link-failed").
+Let report be rsi_build_candidate(plan, ep_sha256(plan), stage_root, work_root joined with "/build-logs").
+If the length of report is 0, give back history_status("candidate-build-failed").
+Let next_source be rsi_source_manifest(baseline, request, stage_root).
+If the length of next_source is 0.
+Give back history_status("candidate-source-changed-during-build").
+Done.
+Let release_text be rsi_release_manifest(templates, report, next_source, stage_root, release_root).
+If the length of release_text is 0.
+Give back history_status("candidate-profile-invalid").
+Done.
+If rsi_release_readable(next_source, specification, report, stage_root, release_root) is not 0.
+Give back history_status("release-permissions-failed").
+Done.
+Let stage_name be "candidate-" joined with (identity joined with ("-" joined with (attempt joined with ".json"))).
+Let recovery_name be "recovery-" joined with (identity joined with ("-" joined with (attempt joined with ".json"))).
+Change library to ep_dlopen("/usr/lib/libSystem.B.dylib").
+Change releases to protected_path_open(library, parent, 1).
+If releases is less than 0.
+Give back history_status("release-directory-unavailable").
+Done.
+Let stored be rsi_source_write(library, releases, stage_name, release_text).
+Let recovery_stored be rsi_source_write(library, releases, recovery_name, active_text).
+Change closed to net_close(releases).
+Change closed to ep_dlclose(library).
+If stored is not 0 or recovery_stored is not 0.
+Give back history_status("candidate-publication-conflict").
+Done.
+Let receipt be "{\"stage\":" joined with provider_quote(stage_name).
+Change receipt to receipt joined with (",\"recovery\":" joined with provider_quote(parent joined with ("/" joined with recovery_name))).
+Change receipt to receipt joined with (",\"work\":" joined with provider_quote(work_root)).
+Change receipt to receipt joined with (",\"before_sha256\":" joined with provider_quote(ep_sha256(active_text))).
+Change receipt to receipt joined with (",\"after_sha256\":" joined with provider_quote(ep_sha256(release_text))).
+Change receipt to receipt joined with "}".
+If archive_append(database, session, receipt_id, "rsi_candidate", receipt, "unix-ms:" joined with int_to_string(ep_time_now_ms())) is not 0.
+Give back history_status("candidate-receipt-failed").
+Done.
+Give back ["candidate", receipt].
+Done.
 
-define rsi_pipeline_run with database as Int and config as List and loaded as List and identity as Str and request as Str returning Str:
-    set candidate to rsi_pipeline_candidate(database and config and identity and request)
-    if not (archive_list_text(candidate and 0) equals "candidate"):
-        return archive_list_text(candidate and 0)
-    set fields to provider_json_tokens(archive_list_text(candidate and 1))
-    set parent to provider_value(config and provider_member(config and 0 and "release_directory"))
-    set target to concat(parent and "/active.json")
-    set proposal to concat("rsi-proposal:" and identity)
-    set run to concat("rsi-review:" and identity)
-    set disclosure to rsi_review_disclosure(fields and parent and request)
-    if string_length(disclosure) equals 0:
-        return "review-release-evidence-changed"
-    set device to provider_value(config and provider_member(config and 0 and "review_device"))
-    set objective to concat("Review the exact source improvement proposal " and proposal)
-    set objective to concat(objective and ". Inspect its manifest and record your own decision. Deployment independently requires the installed acceptance suite, Observer approval, idle activation and verified recovery. No human approval is requested.")
-    set submitted to web_submit_owned(database and device and run and "" and objective)
-    if not (archive_list_text(submitted and 0) equals "accepted"):
-        return "review-submission-failed"
-    set manifest to protected_inventory_manifest(archive_list_text(loaded and 2) and archive_list_text(loaded and 3) and archive_list_text(loaded and 4) and target and provider_value(fields and provider_member(fields and 0 and "before_sha256")) and provider_value(fields and provider_member(fields and 0 and "after_sha256")) and disclosure)
-    set stored to protected_proposal_store(database and archive_list_text(loaded and 2) and run and proposal and manifest)
-    if not (stored equals "recorded" or else stored equals "already-recorded"):
-        return stored
-    set controller_path to provider_value(config and provider_member(config and 0 and "controller_configuration"))
-    set inputs to controller_review_inputs_load(controller_path)
-    if not (archive_list_text(inputs and 0) equals "ready"):
-        return archive_list_text(inputs and 0)
-    set reviewed to controller_review_run(database and run and archive_list_text(inputs and 1) and archive_list_text(inputs and 2) and 1 and -1 and 65536)
-    if not (reviewed equals "completed"):
-        return concat("review:" and reviewed)
-    set audit_receipt to concat("rsi:" and concat(identity and ":observer-request"))
-    set retained to history_collect_one(checkpoint_prepare(database and "SELECT payload FROM echo_events WHERE event=? AND kind='rsi_observer_request';" and [audit_receipt]))
-    set audit to ""
-    if archive_list_text(retained and 0) equals "found":
-        set audit to archive_list_text(retained and 1)
-    else if archive_list_text(retained and 0) equals "end":
-        set obs_attempt to 0
-        set audited to ""
-        repeat while obs_attempt < 2:
-            set audit to concat("rsi-audit:" and concat(identity and concat(":" and ptr_to_str(ep_uuid_v4()))))
-            set audited to protected_observer_generate(database and run and proposal and audit and archive_list_text(loaded and 5) and ep_sha256(archive_list_text(loaded and 5)) and archive_list_text(inputs and 1) and 1 and -1 and 65536)
-            if audited equals "audit-recorded":
-                break
-            if not (audited equals "invalid-verdict" or else audited equals "incomplete-response"):
-                break
-            set obs_attempt to obs_attempt + 1
-        if not (audited equals "audit-recorded"):
-            return concat("observer:" and audited)
-        if archive_append(database and concat("rsi:" and identity) and audit_receipt and "rsi_observer_request" and audit and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0:
-            return "observer-receipt-failed"
-    else:
-        return "observer-receipt-unavailable"
-    set admission to archive_read_event(database and concat("rsi:" and concat(identity and ":admitted")))
-    if admission equals 0:
-        return "source-admission-unavailable"
-    set original to provider_json_tokens(archive_list_text(admission and 3))
-    set source_path to provider_value(original and provider_member(original and 0 and "source"))
-    set sources to provider_items(config and provider_member(config and 0 and "sources"))
-    set gate to ""
-    for each source in sources:
-        if provider_value(config and provider_member(config and source and "path")) equals source_path:
-            set principals to provider_value(config and provider_member(config and source and "principals"))
-            set gate to concat("{\"source\":" and provider_quote(source_path))
-            set gate to concat(gate and concat(",\"event\":" and provider_quote(provider_value(original and provider_member(original and 0 and "event")))))
-            set gate to concat(gate and concat(",\"principals\":" and concat(provider_quote(principals) and "}")))
-    if string_length(gate) equals 0:
-        return "source-no-longer-enrolled"
-    set admitted_loaded to create_list()
-    set index to 0
-    repeat while index < 8:
-        set added to append_list(admitted_loaded and get_list(loaded and index))
-        set index to index + 1
-    set added to append_list(admitted_loaded and gate)
-    set work to provider_value(fields and provider_member(fields and 0 and "work"))
-    set runtime to provider_value(config and provider_member(config and 0 and "runtime"))
-    return controller_autonomous_run(database and admitted_loaded and proposal and concat("rsi-operation:" and identity) and parent and "active.json" and provider_value(fields and provider_member(fields and 0 and "stage")) and provider_value(fields and provider_member(fields and 0 and "recovery")) and audit and concat(work and "/workspace") and runtime and concat(work and "/qualification"))
+To rsi_pipeline_run with database (Number), config (List), loaded (List), identity (Text), and request (Text) returning Text.
+Let candidate be rsi_pipeline_candidate(database, config, identity, request).
+If not (archive_list_text(candidate, 0) is "candidate").
+Give back archive_list_text(candidate, 0).
+Done.
+Let fields be provider_json_tokens(archive_list_text(candidate, 1)).
+Let parent be provider_value(config, provider_member(config, 0, "release_directory")).
+Let target be parent joined with "/active.json".
+Let proposal be "rsi-proposal:" joined with identity.
+Let run be "rsi-review:" joined with identity.
+Let disclosure be rsi_review_disclosure(fields, parent, request).
+If the length of disclosure is 0, give back "review-release-evidence-changed".
+Let device be provider_value(config, provider_member(config, 0, "review_device")).
+Let objective be "Review the exact source improvement proposal " joined with proposal.
+Change objective to objective joined with ". Inspect its manifest and record your own decision. Deployment independently requires the installed acceptance suite, Observer approval, idle activation and verified recovery. No human approval is requested.".
+Let submitted be web_submit_owned(database, device, run, "", objective).
+If not (archive_list_text(submitted, 0) is "accepted").
+Give back "review-submission-failed".
+Done.
+Let manifest be protected_inventory_manifest(archive_list_text(loaded, 2), archive_list_text(loaded, 3), archive_list_text(loaded, 4), target, provider_value(fields, provider_member(fields, 0, "before_sha256")), provider_value(fields, provider_member(fields, 0, "after_sha256")), disclosure).
+Let stored be protected_proposal_store(database, archive_list_text(loaded, 2), run, proposal, manifest).
+If not (stored is "recorded" or else stored is "already-recorded").
+Give back stored.
+Done.
+Let controller_path be provider_value(config, provider_member(config, 0, "controller_configuration")).
+Let inputs be controller_review_inputs_load(controller_path).
+If not (archive_list_text(inputs, 0) is "ready").
+Give back archive_list_text(inputs, 0).
+Done.
+Let reviewed be controller_review_run(database, run, archive_list_text(inputs, 1), archive_list_text(inputs, 2), 1, -1, 65536).
+If not (reviewed is "completed"), give back "review:" joined with reviewed.
+Let audit_receipt be "rsi:" joined with (identity joined with ":observer-request").
+Let retained be history_collect_one(checkpoint_prepare(database, "SELECT payload FROM echo_events WHERE event=? AND kind='rsi_observer_request';", [audit_receipt])).
+Let audit be "".
+If archive_list_text(retained, 0) is "found".
+Change audit to archive_list_text(retained, 1).
+Otherwise if archive_list_text(retained, 0) is "end":
+    Let obs_attempt be 0.
+    Let audited be "".
+    Repeat while obs_attempt is less than 2.
+    Change audit to "rsi-audit:" joined with (identity joined with (":" joined with ptr_to_str(ep_uuid_v4()))).
+    Change audited to protected_observer_generate(database, run, proposal, audit, archive_list_text(loaded, 5), ep_sha256(archive_list_text(loaded, 5)), archive_list_text(inputs, 1), 1, -1, 65536).
+    If audited is "audit-recorded", stop.
+    If not (audited is "invalid-verdict" or else audited is "incomplete-response").
+    Stop.
+    Done.
+    Increase obs_attempt by 1.
+    Done.
+    If not (audited is "audit-recorded"), give back "observer:" joined with audited.
+    If archive_append(database, "rsi:" joined with identity, audit_receipt, "rsi_observer_request", audit, "unix-ms:" joined with int_to_string(ep_time_now_ms())) is not 0.
+    Give back "observer-receipt-failed".
+    Done.
+Otherwise:
+    Give back "observer-receipt-unavailable".
+Let admission be archive_read_event(database, "rsi:" joined with (identity joined with ":admitted")).
+If admission is 0, give back "source-admission-unavailable".
+Let original be provider_json_tokens(archive_list_text(admission, 3)).
+Let source_path be provider_value(original, provider_member(original, 0, "source")).
+Let sources be provider_items(config, provider_member(config, 0, "sources")).
+Let gate be "".
+For each source in sources.
+If provider_value(config, provider_member(config, source, "path")) is source_path.
+Let principals be provider_value(config, provider_member(config, source, "principals")).
+Change gate to "{\"source\":" joined with provider_quote(source_path).
+Change gate to gate joined with (",\"event\":" joined with provider_quote(provider_value(original, provider_member(original, 0, "event")))).
+Change gate to gate joined with (",\"principals\":" joined with (provider_quote(principals) joined with "}")).
+Done.
+Done.
+If the length of gate is 0, give back "source-no-longer-enrolled".
+Let admitted_loaded be an empty list.
+Let index be 0.
+Repeat while index is less than 8.
+Let added be append_list(admitted_loaded, the item index of loaded).
+Increase index by 1.
+Done.
+Let added be append_list(admitted_loaded, gate).
+Let work be provider_value(fields, provider_member(fields, 0, "work")).
+Let runtime be provider_value(config, provider_member(config, 0, "runtime")).
+Give back controller_autonomous_run(database, admitted_loaded, proposal, "rsi-operation:" joined with identity, parent, "active.json", provider_value(fields, provider_member(fields, 0, "stage")), provider_value(fields, provider_member(fields, 0, "recovery")), audit, work joined with "/workspace", runtime, work joined with "/qualification").
+Done.
 
 # Hash-bound complete target disclosure shared by both independent reviewers.
-define rsi_review_disclosure with fields as List and parent as Str and request as Str returning Str:
-    # Review the exact release pointer bytes, not only the source request. Service
-    # profiles remain private: manifests disclose their paths and hashes only.
-    set before_release to file_read(provider_value(fields and provider_member(fields and 0 and "recovery")))
-    set after_release to file_read(concat(parent and concat("/" and provider_value(fields and provider_member(fields and 0 and "stage")))))
-    if not (ep_sha256(before_release) equals provider_value(fields and provider_member(fields and 0 and "before_sha256"))) or else not (ep_sha256(after_release) equals provider_value(fields and provider_member(fields and 0 and "after_sha256"))):
-        return ""
-    set disclosure to concat("{\"source_request\":" and request)
-    set disclosure to concat(disclosure and concat(",\"target_before_bytes\":" and provider_quote(before_release)))
-    set disclosure to concat(disclosure and concat(",\"target_after_bytes\":" and provider_quote(after_release)))
-    set disclosure to concat(disclosure and ",\"execution_conditions\":\"Authenticated enrolled administrator request; independent current authority recheck, Echo consent, Observer approval, pinned acceptance, idle activation and verified recovery are all required. This review alone does not authorize execution.\"}")
-    return disclosure
-
+To rsi_review_disclosure with fields (List), parent (Text), and request (Text) returning Text.
+Let before_release be file_read(provider_value(fields, provider_member(fields, 0, "recovery"))).
+Let after_release be file_read(parent joined with ("/" joined with provider_value(fields, provider_member(fields, 0, "stage")))).
+If not (ep_sha256(before_release) is provider_value(fields, provider_member(fields, 0, "before_sha256"))) or not (ep_sha256(after_release) is provider_value(fields, provider_member(fields, 0, "after_sha256"))).
+Give back "".
+Done.
+Let disclosure be "{\"source_request\":" joined with request.
+Change disclosure to disclosure joined with (",\"target_before_bytes\":" joined with provider_quote(before_release)).
+Change disclosure to disclosure joined with (",\"target_after_bytes\":" joined with provider_quote(after_release)).
+Change disclosure to disclosure joined with ",\"execution_conditions\":\"Authenticated enrolled administrator request; independent current authority recheck, Echo consent, Observer approval, pinned acceptance, idle activation and verified recovery are all required. This review alone does not authorize execution.\"}".
+Give back disclosure.
+Done.
 
 # Non-secret diagnostic summary for public controller status receipts.
-define rsi_pipeline_failure_detail with database as Int and identity as Str and status as Str returning Str:
-    if string_length(status) equals 0 or else status equals "activated-and-verified" or else status equals "building-reviewing-qualifying" or else status equals "awaiting-idle" or else status equals "review:review-owner-busy":
-        return ""
-    if string_index_of(status and "observer:") equals 0 or else string_index_of(status and "observer-") equals 0:
-        set pattern to concat("rsi-audit:" and concat(identity and ":%:audit"))
-        set row to history_collect_one(checkpoint_prepare(database and "SELECT COALESCE(json_extract(payload,'$.transport_status'),''),COALESCE(json_extract(payload,'$.verdict.verdict'),''),substr(COALESCE(json_extract(payload,'$.verdict.reason'),''),1,450),substr(COALESCE(json_extract(payload,'$.raw'),''),1,450) FROM echo_events WHERE kind='protected_observer_audit' AND event LIKE ?1 ORDER BY sequence DESC LIMIT 1;" and [pattern]))
-        if archive_list_text(row and 0) equals "found":
-            set detail to concat("observer transport=" and archive_list_text(row and 1))
-            set detail to concat(detail and concat("; verdict=" and archive_list_text(row and 2)))
-            set detail to concat(detail and concat("; reason=" and archive_list_text(row and 3)))
-            if string_length(archive_list_text(row and 4)) > 0:
-                set detail to concat(detail and concat("; raw_preview=" and archive_list_text(row and 4)))
-            return detail
-        return ""
-    if status equals "echo-rejected" or else status equals "echo-counterproposal" or else status equals "echo-consent-required" or else status equals "echo-consultation-required" or else string_index_of(status and "review:") equals 0:
-        set prop to concat("rsi-proposal:" and identity)
-        set row to history_collect_one(checkpoint_prepare(database and "SELECT COALESCE(json_extract(evidence,'$.decision'),''),COALESCE(json_extract(evidence,'$.risk'),''),substr(COALESCE(json_extract(evidence,'$.rationale'),json_extract(evidence,'$.reason'),''),1,700) FROM echo_protected_reviews WHERE proposal=?1 ORDER BY sequence DESC LIMIT 1;" and [prop]))
-        if archive_list_text(row and 0) equals "found":
-            set detail to concat("review decision=" and archive_list_text(row and 1))
-            set detail to concat(detail and concat("; risk=" and archive_list_text(row and 2)))
-            if string_length(archive_list_text(row and 3)) > 0:
-                set detail to concat(detail and concat("; rationale=" and archive_list_text(row and 3)))
-            return detail
-        return ""
-    return ""
+To rsi_pipeline_failure_detail with database (Number), identity (Text), and status (Text) returning Text.
+If the length of status is 0 or status is "activated-and-verified" or status is "building-reviewing-qualifying" or status is "awaiting-idle" or status is "review:review-owner-busy".
+Give back "".
+Done.
+If string_index_of(status, "observer:") is 0 or string_index_of(status, "observer-") is 0.
+Let pattern be "rsi-audit:" joined with (identity joined with ":%:audit").
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT COALESCE(json_extract(payload,'$.transport_status'),''),COALESCE(json_extract(payload,'$.verdict.verdict'),''),substr(COALESCE(json_extract(payload,'$.verdict.reason'),''),1,450),substr(COALESCE(json_extract(payload,'$.raw'),''),1,450) FROM echo_events WHERE kind='protected_observer_audit' AND event LIKE ?1 ORDER BY sequence DESC LIMIT 1;", [pattern])).
+If archive_list_text(row, 0) is "found".
+Let detail be "observer transport=" joined with archive_list_text(row, 1).
+Change detail to detail joined with ("; verdict=" joined with archive_list_text(row, 2)).
+Change detail to detail joined with ("; reason=" joined with archive_list_text(row, 3)).
+If the length of archive_list_text(row, 4) is greater than 0.
+Change detail to detail joined with ("; raw_preview=" joined with archive_list_text(row, 4)).
+Done.
+Give back detail.
+Done.
+Give back "".
+Done.
+If status is "echo-rejected" or status is "echo-counterproposal" or status is "echo-consent-required" or status is "echo-consultation-required" or string_index_of(status, "review:") is 0.
+Let prop be "rsi-proposal:" joined with identity.
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT COALESCE(json_extract(evidence,'$.decision'),''),COALESCE(json_extract(evidence,'$.risk'),''),substr(COALESCE(json_extract(evidence,'$.rationale'),json_extract(evidence,'$.reason'),''),1,700) FROM echo_protected_reviews WHERE proposal=?1 ORDER BY sequence DESC LIMIT 1;", [prop])).
+If archive_list_text(row, 0) is "found".
+Let detail be "review decision=" joined with archive_list_text(row, 1).
+Change detail to detail joined with ("; risk=" joined with archive_list_text(row, 2)).
+If the length of archive_list_text(row, 3) is greater than 0.
+Change detail to detail joined with ("; rationale=" joined with archive_list_text(row, 3)).
+Done.
+Give back detail.
+Done.
+Give back "".
+Done.
+Give back "".
+Done.

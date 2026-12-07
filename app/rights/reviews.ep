@@ -1,99 +1,120 @@
-import "proposals"
+Use "proposals".
 
 # Decisions are append-only and bind their exact disclosure and model input.
 # This ledger never grants steward, Observer or execution authorisation.
-define protected_review_schema with database as Int returning Str:
-    set prior to protected_proposal_schema(database)
-    if not (prior equals "applied" or else prior equals "already-applied"):
-        return prior
-    return migration_apply(database and 12 and "protected-review-receipts" and "CREATE TABLE echo_protected_reviews(sequence INTEGER PRIMARY KEY AUTOINCREMENT,proposal TEXT NOT NULL REFERENCES echo_protected_proposals(identity),run TEXT NOT NULL,call_id TEXT NOT NULL,principal TEXT NOT NULL REFERENCES echo_principals(identity),previous_revision INTEGER NOT NULL CHECK(previous_revision>=0),inspection_event TEXT NOT NULL REFERENCES echo_events(event),review_event TEXT NOT NULL UNIQUE REFERENCES echo_events(event),model_request TEXT NOT NULL REFERENCES echo_events(event),evidence TEXT NOT NULL,evidence_digest TEXT NOT NULL,created TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')),UNIQUE(run,call_id),UNIQUE(proposal,previous_revision),FOREIGN KEY(run,call_id) REFERENCES echo_tool_calls(run,call_id)); CREATE TRIGGER echo_protected_reviews_no_update BEFORE UPDATE ON echo_protected_reviews BEGIN SELECT RAISE(ABORT,'Protected decisions are immutable'); END; CREATE TRIGGER echo_protected_reviews_no_delete BEFORE DELETE ON echo_protected_reviews BEGIN SELECT RAISE(ABORT,'Protected decisions are immutable'); END;")
+To protected_review_schema with database (Number) returning Text.
+Let prior be protected_proposal_schema(database).
+If not (prior is "applied" or else prior is "already-applied"), give back prior.
+Give back migration_apply(database, 12, "protected-review-receipts", "CREATE TABLE echo_protected_reviews(sequence INTEGER PRIMARY KEY AUTOINCREMENT,proposal TEXT NOT NULL REFERENCES echo_protected_proposals(identity),run TEXT NOT NULL,call_id TEXT NOT NULL,principal TEXT NOT NULL REFERENCES echo_principals(identity),previous_revision INTEGER NOT NULL CHECK(previous_revision>=0),inspection_event TEXT NOT NULL REFERENCES echo_events(event),review_event TEXT NOT NULL UNIQUE REFERENCES echo_events(event),model_request TEXT NOT NULL REFERENCES echo_events(event),evidence TEXT NOT NULL,evidence_digest TEXT NOT NULL,created TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')),UNIQUE(run,call_id),UNIQUE(proposal,previous_revision),FOREIGN KEY(run,call_id) REFERENCES echo_tool_calls(run,call_id)); CREATE TRIGGER echo_protected_reviews_no_update BEFORE UPDATE ON echo_protected_reviews BEGIN SELECT RAISE(ABORT,'Protected decisions are immutable'); END; CREATE TRIGGER echo_protected_reviews_no_delete BEFORE DELETE ON echo_protected_reviews BEGIN SELECT RAISE(ABORT,'Protected decisions are immutable'); END;").
+Done.
 
 # A retry returns the same receipt, including after tool observation. A different
 # decision needs its own model call and the current per-proposal revision.
-define protected_review_store with database as Int and run as Str and call_id as Str returning Str:
-    if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-        return "writer-lock-unavailable"
-    set principal to protected_proposal_principal(database and run)
-    if string_length(principal) equals 0:
-        return migration_fail(database and "not-authorized")
-    set evidence to protected_review_evidence(database and run and call_id)
-    if string_length(evidence) equals 0:
-        return migration_fail(database and "review-evidence-invalid")
-    set tokens to provider_json_tokens(evidence)
-    if string_length(provider_value(tokens and provider_member(tokens and 0 and "inspection_event"))) equals 0:
-        set ready to history_collect_one(archive_prepare(database and "SELECT version FROM echo_schema_migrations WHERE version=16;"))
-        if not (archive_list_text(ready and 0) equals "found"):
-            return migration_fail(database and "refusal-schema-required")
-    set identity to provider_value(tokens and provider_member(tokens and 0 and "proposal"))
-    set revision to provider_value(tokens and provider_member(tokens and 0 and "previous_revision"))
-    set values to tool_ledger_identity(run and call_id)
-    set old to history_collect_one(checkpoint_prepare(database and "SELECT principal,evidence,evidence_digest FROM echo_protected_reviews WHERE run=? AND call_id=?;" and values))
-    if archive_list_text(old and 0) equals "found":
-        if not (archive_list_text(old and 1) equals principal) or else not (archive_list_text(old and 2) equals evidence) or else not (archive_list_text(old and 3) equals ep_sha256(evidence)):
-            return migration_fail(database and "review-integrity-failed")
-        if sql_execute(database and "COMMIT;") is not equal to 0:
-            return migration_fail(database and "commit-failed")
-        return "already-recorded"
-    if not (archive_list_text(old and 0) equals "end"):
-        return migration_fail(database and "review-read-failed")
-    set accepted to history_collect_one(checkpoint_prepare(database and "SELECT t.call_id FROM echo_tool_calls t JOIN echo_runs r ON r.run=t.run AND r.session=t.session JOIN echo_events q ON q.event=t.request_event AND q.session=t.session JOIN echo_events h ON h.event=r.last_event AND h.session=r.session AND h.kind='assistant_tool_calls' WHERE t.run=?1 AND t.call_id=?2 AND t.state='running' AND r.state='tools' AND json_extract(q.payload,'$.parent_event')=json_extract(h.payload,'$.parent_event') AND EXISTS(SELECT 1 FROM json_each(h.payload,'$.tool_calls') c WHERE c.value=q.event);" and values))
-    if not (archive_list_text(accepted and 0) equals "found"):
-        return migration_fail(database and "review-not-current")
-    set current_values to create_list()
-    set added to append_list(current_values and identity)
-    set current to history_collect_one(checkpoint_prepare(database and "SELECT COUNT(*) FROM echo_protected_reviews WHERE proposal=?;" and current_values))
-    if not (archive_list_text(current and 0) equals "found"):
-        return migration_fail(database and "review-read-failed")
-    if http_decimal(archive_list_text(current and 1)) > 0:
-        set history to protected_review_latest(database and run and identity)
-        if not (archive_list_text(history and 0) equals "found"):
-            return migration_fail(database and "review-history-invalid")
-    if not (archive_list_text(current and 1) equals revision):
-        return migration_fail(database and "revision-conflict")
-    set added to append_list(values and identity)
-    set added to append_list(values and principal)
-    set added to append_list(values and revision)
-    set added to append_list(values and provider_value(tokens and provider_member(tokens and 0 and "inspection_event")))
-    set added to append_list(values and provider_value(tokens and provider_member(tokens and 0 and "review_event")))
-    set added to append_list(values and provider_value(tokens and provider_member(tokens and 0 and "model_request")))
-    set added to append_list(values and evidence)
-    set added to append_list(values and ep_sha256(evidence))
-    set statement to checkpoint_prepare(database and "INSERT INTO echo_protected_reviews(run,call_id,proposal,principal,previous_revision,inspection_event,review_event,model_request,evidence,evidence_digest) VALUES(?1,?2,?3,?4,CAST(?5 AS INTEGER),NULLIF(?6,''),?7,?8,?9,?10);" and values)
-    if statement equals 0 or else archive_finish(statement and 101) is not equal to 0:
-        return migration_fail(database and "review-write-failed")
-    if sql_execute(database and "COMMIT;") is not equal to 0:
-        return migration_fail(database and "commit-failed")
-    return "recorded"
+To protected_review_store with database (Number), run (Text), and call_id (Text) returning Text.
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0.
+Give back "writer-lock-unavailable".
+Done.
+Let principal be protected_proposal_principal(database, run).
+If the length of principal is 0.
+Give back migration_fail(database, "not-authorized").
+Done.
+Let evidence be protected_review_evidence(database, run, call_id).
+If the length of evidence is 0.
+Give back migration_fail(database, "review-evidence-invalid").
+Done.
+Let tokens be provider_json_tokens(evidence).
+If the length of provider_value(tokens, provider_member(tokens, 0, "inspection_event")) is 0.
+Let ready be history_collect_one(archive_prepare(database, "SELECT version FROM echo_schema_migrations WHERE version=16;")).
+If not (archive_list_text(ready, 0) is "found").
+Give back migration_fail(database, "refusal-schema-required").
+Done.
+Done.
+Let identity be provider_value(tokens, provider_member(tokens, 0, "proposal")).
+Let revision be provider_value(tokens, provider_member(tokens, 0, "previous_revision")).
+Let values be tool_ledger_identity(run, call_id).
+Let old be history_collect_one(checkpoint_prepare(database, "SELECT principal,evidence,evidence_digest FROM echo_protected_reviews WHERE run=? AND call_id=?;", values)).
+If archive_list_text(old, 0) is "found".
+If not (archive_list_text(old, 1) is principal) or not (archive_list_text(old, 2) is evidence) or not (archive_list_text(old, 3) is ep_sha256(evidence)).
+Give back migration_fail(database, "review-integrity-failed").
+Done.
+If sql_execute(database, "COMMIT;") is not 0.
+Give back migration_fail(database, "commit-failed").
+Done.
+Give back "already-recorded".
+Done.
+If not (archive_list_text(old, 0) is "end").
+Give back migration_fail(database, "review-read-failed").
+Done.
+Let accepted be history_collect_one(checkpoint_prepare(database, "SELECT t.call_id FROM echo_tool_calls t JOIN echo_runs r ON r.run=t.run AND r.session=t.session JOIN echo_events q ON q.event=t.request_event AND q.session=t.session JOIN echo_events h ON h.event=r.last_event AND h.session=r.session AND h.kind='assistant_tool_calls' WHERE t.run=?1 AND t.call_id=?2 AND t.state='running' AND r.state='tools' AND json_extract(q.payload,'$.parent_event')=json_extract(h.payload,'$.parent_event') AND EXISTS(SELECT 1 FROM json_each(h.payload,'$.tool_calls') c WHERE c.value=q.event);", values)).
+If not (archive_list_text(accepted, 0) is "found").
+Give back migration_fail(database, "review-not-current").
+Done.
+Let current_values be an empty list.
+Let added be append_list(current_values, identity).
+Let current be history_collect_one(checkpoint_prepare(database, "SELECT COUNT(*) FROM echo_protected_reviews WHERE proposal=?;", current_values)).
+If not (archive_list_text(current, 0) is "found").
+Give back migration_fail(database, "review-read-failed").
+Done.
+If http_decimal(archive_list_text(current, 1)) is greater than 0.
+Let history be protected_review_latest(database, run, identity).
+If not (archive_list_text(history, 0) is "found").
+Give back migration_fail(database, "review-history-invalid").
+Done.
+Done.
+If not (archive_list_text(current, 1) is revision).
+Give back migration_fail(database, "revision-conflict").
+Done.
+Change added to append_list(values, identity).
+Change added to append_list(values, principal).
+Change added to append_list(values, revision).
+Change added to append_list(values, provider_value(tokens, provider_member(tokens, 0, "inspection_event"))).
+Change added to append_list(values, provider_value(tokens, provider_member(tokens, 0, "review_event"))).
+Change added to append_list(values, provider_value(tokens, provider_member(tokens, 0, "model_request"))).
+Change added to append_list(values, evidence).
+Change added to append_list(values, ep_sha256(evidence)).
+Let statement be checkpoint_prepare(database, "INSERT INTO echo_protected_reviews(run,call_id,proposal,principal,previous_revision,inspection_event,review_event,model_request,evidence,evidence_digest) VALUES(?1,?2,?3,?4,CAST(?5 AS INTEGER),NULLIF(?6,''),?7,?8,?9,?10);", values).
+If statement is 0 or archive_finish(statement, 101) is not 0.
+Give back migration_fail(database, "review-write-failed").
+Done.
+If sql_execute(database, "COMMIT;") is not 0.
+Give back migration_fail(database, "commit-failed").
+Done.
+Give back "recorded".
+Done.
 
 # Current state is derived from immutable receipts, not a mutable consent flag.
 # Return the revision and exact decision evidence only to the proposal owner.
 # Callers must still apply every independent deployment gate.
-define protected_review_latest with database as Int and run as Str and identity as Str returning List:
-    set principal to protected_proposal_principal(database and run)
-    set proposal to protected_proposal_read(database and run and identity)
-    if string_length(principal) equals 0 or else not (archive_list_text(proposal and 0) equals "found"):
-        return history_status("not-authorized-or-missing")
-    set revision to 0
-    set evidence to ""
-    repeat while 1 equals 1:
-        set scan to create_list()
-        set added to append_list(scan and identity)
-        set added to append_list(scan and principal)
-        set added to append_list(scan and int_to_string(revision))
-        set row to history_collect_one(checkpoint_prepare(database and "SELECT r.run,r.call_id,r.evidence,r.evidence_digest,r.previous_revision FROM echo_protected_reviews r WHERE r.proposal=?1 AND r.principal=?2 AND r.previous_revision>=CAST(?3 AS INTEGER) ORDER BY r.previous_revision LIMIT 1;" and scan))
-        if archive_list_text(row and 0) equals "end":
-            break
-        if not (archive_list_text(row and 0) equals "found"):
-            return history_status("review-read-failed")
-        if not (archive_list_text(row and 5) equals int_to_string(revision)) or else not (ep_sha256(archive_list_text(row and 3)) equals archive_list_text(row and 4)) or else not (protected_review_evidence(database and archive_list_text(row and 1) and archive_list_text(row and 2)) equals archive_list_text(row and 3)):
-            return history_status("review-integrity-or-authority-failed")
-        set evidence to archive_list_text(row and 3)
-        set revision to revision + 1
-    if not (protected_proposal_principal(database and run) equals principal):
-        return history_status("not-authorized")
-    if revision equals 0:
-        return history_status("end")
-    set result to history_status("found")
-    set added to append_list(result and int_to_string(revision))
-    set added to append_list(result and evidence)
-    return result
+To protected_review_latest with database (Number), run (Text), and identity (Text) returning List.
+Let principal be protected_proposal_principal(database, run).
+Let proposal be protected_proposal_read(database, run, identity).
+If the length of principal is 0 or not (archive_list_text(proposal, 0) is "found").
+Give back history_status("not-authorized-or-missing").
+Done.
+Let revision be 0.
+Let evidence be "".
+Repeat while 1 is 1.
+Let scan be an empty list.
+Let added be append_list(scan, identity).
+Change added to append_list(scan, principal).
+Change added to append_list(scan, int_to_string(revision)).
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT r.run,r.call_id,r.evidence,r.evidence_digest,r.previous_revision FROM echo_protected_reviews r WHERE r.proposal=?1 AND r.principal=?2 AND r.previous_revision>=CAST(?3 AS INTEGER) ORDER BY r.previous_revision LIMIT 1;", scan)).
+If archive_list_text(row, 0) is "end", stop.
+If not (archive_list_text(row, 0) is "found").
+Give back history_status("review-read-failed").
+Done.
+If not (archive_list_text(row, 5) is int_to_string(revision)) or not (ep_sha256(archive_list_text(row, 3)) is archive_list_text(row, 4)) or not (protected_review_evidence(database, archive_list_text(row, 1), archive_list_text(row, 2)) is archive_list_text(row, 3)).
+Give back history_status("review-integrity-or-authority-failed").
+Done.
+Change evidence to archive_list_text(row, 3).
+Increase revision by 1.
+Done.
+If not (protected_proposal_principal(database, run) is principal).
+Give back history_status("not-authorized").
+Done.
+If revision is 0, give back history_status("end").
+Let result be history_status("found").
+Let added be append_list(result, int_to_string(revision)).
+Change added to append_list(result, evidence).
+Give back result.
+Done.

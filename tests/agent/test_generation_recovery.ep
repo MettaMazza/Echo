@@ -1,121 +1,146 @@
-import "../../app/agent/generation_recovery"
-import "../../app/web/recovery"
-import "../../app/archive/history"
-import "../fixtures/generation_fixture"
+Use "../../app/agent/generation_recovery".
+Use "../../app/web/recovery".
+Use "../../app/archive/history".
+Use "../fixtures/generation_fixture".
 
-define recovery_capture_fixture with database as Int and listener as List and run as Str and delta as Str returning Int:
-    set objective to concat(run and ":user")
-    set request to concat(run and ":request")
-    if archive_append(database and run and objective and "user" and "Remember café." and "fixture") is not equal to 0 or else agent_run_create(database and run and run and objective) is not equal to 0:
-        return 1
-    if run equals "complete":
-        if web_worker_claim(database and run and "original-worker") is not equal to 0:
-            return 1
-    set body to "{\"model\":\"fixture\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Remember café.\"}]}"
-    set payload to concat(agent_event_envelope(run and objective) and concat(",\"request_body\":" and concat(provider_quote(body) and "}")))
-    if archive_append(database and run and request and "model_request" and payload and "fixture") is not equal to 0 or else agent_run_transition(database and run and "ready" and objective and "generating" and request) is not equal to 0:
-        return 1
-    set completed to channel
-    spawn generation_fixture(listener and delta and completed)
-    # Intentionally stop between durable stream collection and publication.
-    set response to local_chat_generate(database and run and request and get_list(listener and 2) and "/v1/chat/completions" and body and -1 and 4096)
-    return receive from completed
-
-define main returning Int:
-    set database to archive_open(get_argument(1))
-    if database equals 0 or else agent_run_schema(database) is not equal to 0 or else web_worker_schema(database) is not equal to 0:
-        return 1
-    set listener to local_socket_listen(0)
-    if recovery_capture_fixture(database and listener and "complete" and "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Saved café.\"},\"finish_reason\":\"stop\"}]}") is not equal to 0:
-        return 1
-    if recovery_capture_fixture(database and listener and "partial" and "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Unfinished café\"},\"finish_reason\":\"length\"}]}") is not equal to 0:
-        return 1
-    if recovery_capture_fixture(database and listener and "tools" and "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"read-original\",\"function\":{\"name\":\"history_read\",\"arguments\":\"{\\\"event\\\":\\\"tools:user\\\",\\\"offset\\\":0,\\\"characters\\\":100}\"}}]},\"finish_reason\":\"tool_calls\"}]}") is not equal to 0:
-        return 1
-    if recovery_missing_fixture(database and "missing" and 0) is not equal to 0 or else recovery_missing_fixture(database and "gap" and 1) is not equal to 0:
-        return 1
-    if recovery_capture_fixture(database and listener and "rollback" and "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"rollback-call\",\"function\":{\"name\":\"history_read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}") is not equal to 0:
-        return 1
-    if local_socket_close(listener) is not equal to 0 or else sql_close(database) is not equal to 0:
-        return 1
-    set database to archive_open(get_argument(1))
-    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
-    set held to compaction_lock_acquire(database and "web-worker:complete" and library)
-    if held is less than 0 or else web_worker_recover_ready(database and "complete" and "original-worker" and "live-replacement" and library) equals 0:
-        return 1
-    if net_close(held) is not equal to 0 or else web_worker_recover_ready(database and "complete" and "stale-worker" and "stale-replacement" and library) equals 0:
-        return 1
-    set untouched to agent_run_read(database and "complete")
-    if not (ptr_to_str(get_list(untouched and 2)) equals "generating"):
-        display "FAIL: unowned recovery published a generation."
-        return 1
-    if web_worker_recover_ready(database and "complete" and "original-worker" and "restored-worker" and library) is not equal to 0 or else web_worker_run(get_argument(1) and "complete" and "restored-worker" and "fixture" and 1 and 20 and 4096) is not equal to 0:
-        display "FAIL: completed archived reply needed a provider."
-        return 1
-    if ep_dlclose(library) is not equal to 0:
-        return 1
-    if not (agent_recover_generation_owned(database and "complete" and "complete:recovery" and "0") equals "completed") or else not (agent_recover_generation_owned(database and "partial" and "partial:recovery" and "0") equals "ready") or else not (agent_recover_generation_owned(database and "tools" and "tools:recovery" and "0") equals "tools"):
-        return 1
-    if not (agent_recover_generation_owned(database and "missing" and "missing:recovery" and "0") equals "ready") or else not (agent_recover_generation_owned(database and "gap" and "gap:recovery" and "0") equals "invalid-archived-stream"):
-        return 1
-    set gap to agent_run_read(database and "gap")
-    if not (ptr_to_str(get_list(gap and 2)) equals "generating"):
-        return 1
-    # Repeated recovery must not republish or queue a second action.
-    if not (agent_recover_generation_owned(database and "complete" and "again" and "0") equals "completed") or else not (agent_recover_generation_owned(database and "tools" and "again-tools" and "0") equals "tools"):
-        return 1
-    set ledger to tool_ledger_read(database and "tools" and "read-original")
-    if ledger equals 0 or else not (ptr_to_str(get_list(ledger and 1)) equals "queued"):
-        return 1
-    if sql_execute(database and "INSERT INTO echo_web_workers(run,worker,status) VALUES('tools','tool-worker','running'); UPDATE echo_tool_calls SET state='running' WHERE run='tools';") is not equal to 0 or else web_worker_protocol(database and "tools" and "tool-worker") is not equal to 0:
-        return 1
-    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
-    if web_worker_recover_ready(database and "tools" and "tool-worker" and "unsafe-tool-replay" and library) equals 0:
-        display "FAIL: an uncertain tool action was resumed."
-        return 1
-    set ledger to tool_ledger_read(database and "tools" and "read-original")
-    if not (ptr_to_str(get_list(ledger and 1)) equals "uncertain"):
-        return 1
-    set request_event to ptr_to_str(get_list(ledger and 3))
-    set payload to concat("{\"run_id\":\"tools\",\"call_id\":\"read-original\",\"request_event\":" and concat(provider_quote(request_event) and ",\"result\":{\"text\":\"Saved original result\"}}"))
-    if archive_append(database and "tools" and concat(request_event and ":result") and "tool_result" and payload and "fixture") is not equal to 0:
-        return 1
-    if web_worker_recover_ready(database and "tools" and "tool-worker" and "saved-result-worker" and library) is not equal to 0:
-        display "FAIL: saved tool result did not reconcile abandoned work."
-        return 1
-    set ledger to tool_ledger_read(database and "tools" and "read-original")
-    if not (ptr_to_str(get_list(ledger and 1)) equals "observed") or else tool_ledger_claim(database and "tools" and "read-original") equals 0:
-        return 1
-    if ep_dlclose(library) is not equal to 0:
-        return 1
-    if sql_execute(database and "CREATE TRIGGER reject_fixture_queue BEFORE INSERT ON echo_tool_calls WHEN NEW.run='rollback' BEGIN SELECT RAISE(ABORT,'fixture queue failure'); END;") is not equal to 0:
-        return 1
-    if not (agent_recover_generation_owned(database and "rollback" and "rollback:recovery" and "0") equals "publication-recovery-required"):
-        return 1
-    set rolled_back to history_collect_one(archive_prepare(database and "SELECT COUNT(*) FROM echo_events WHERE session='rollback' AND kind IN ('tool_call','assistant_tool_calls');"))
-    if not (ptr_to_str(get_list(rolled_back and 1)) equals "0") or else sql_execute(database and "DROP TRIGGER reject_fixture_queue;") is not equal to 0:
-        display "FAIL: partial publication survived a queue failure."
-        return 1
-    if not (agent_recover_generation_owned(database and "rollback" and "rollback:retry" and "0") equals "tools"):
-        return 1
-    set counts to history_collect_one(archive_prepare(database and "SELECT (SELECT COUNT(*) FROM echo_events WHERE kind='assistant_final'),(SELECT COUNT(*) FROM echo_events WHERE kind='assistant_tool_calls'),(SELECT COUNT(*) FROM echo_tool_calls),(SELECT COUNT(*) FROM echo_events WHERE session='partial' AND kind='provider_event'),(SELECT COUNT(*) FROM echo_events WHERE session='partial' AND kind='assistant_final');"))
-    if not (ptr_to_str(get_list(counts and 1)) equals "1") or else not (ptr_to_str(get_list(counts and 2)) equals "2") or else not (ptr_to_str(get_list(counts and 3)) equals "2") or else not (ptr_to_str(get_list(counts and 4)) equals "2") or else not (ptr_to_str(get_list(counts and 5)) equals "0"):
-        return 1
-    if archive_verify(database and "complete") is not equal to 0 or else archive_verify(database and "partial") is not equal to 0 or else archive_verify(database and "tools") is not equal to 0 or else sql_close(database) is not equal to 0:
-        return 1
-    display "PASS: complete response restored without network replay, partial/missing-terminal output retained, event gaps rejected, tool batches queued once, and failed publication fully rolled back before retry."
-    return 0
+To recovery_capture_fixture with database (Number), listener (List), run (Text), and delta (Text) returning Number.
+Let objective be run joined with ":user".
+Let request be run joined with ":request".
+If archive_append(database, run, objective, "user", "Remember café.", "fixture") is not 0 or agent_run_create(database, run, run, objective) is not 0.
+Give back 1.
+Done.
+If run is "complete".
+If web_worker_claim(database, run, "original-worker") is not 0, give back 1.
+Done.
+Let body be "{\"model\":\"fixture\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Remember café.\"}]}".
+Let payload be agent_event_envelope(run, objective) joined with (",\"request_body\":" joined with (provider_quote(body) joined with "}")).
+If archive_append(database, run, request, "model_request", payload, "fixture") is not 0 or agent_run_transition(database, run, "ready", objective, "generating", request) is not 0.
+Give back 1.
+Done.
+Let completed be channel.
+Spawn generation_fixture(listener, delta, completed).
+Let response be local_chat_generate(database, run, request, the item 2 of listener, "/v1/chat/completions", body, -1, 4096).
+Give back receive from completed.
+Done.
 
 # Synthetic crash prefixes: one lacks terminal evidence, one has a gap.
-define recovery_missing_fixture with database as Int and run as Str and sequence as Int returning Int:
-    set objective to concat(run and ":user")
-    set request to concat(run and ":request")
-    if archive_append(database and run and objective and "user" and "Crash prefix fixture" and "fixture") is not equal to 0 or else agent_run_create(database and run and run and objective) is not equal to 0:
-        return 1
-    set payload to concat(agent_event_envelope(run and objective) and ",\"request_body\":\"{}\"}")
-    if archive_append(database and run and request and "model_request" and payload and "fixture") is not equal to 0 or else agent_run_transition(database and run and "ready" and objective and "generating" and request) is not equal to 0:
-        return 1
-    set data to "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Uncommitted ending\"},\"finish_reason\":\"stop\"}]}"
-    set event_payload to concat("{\"request_event\":" and provider_quote(request))
-    set event_payload to concat(event_payload and concat(",\"event_type\":\"message\",\"data\":" and concat(provider_quote(data) and "}")))
-    return provider_archive_piece(database and run and request and sequence and "provider_event" and event_payload)
+To recovery_missing_fixture with database (Number), run (Text), and sequence (Number) returning Number.
+Let objective be run joined with ":user".
+Let request be run joined with ":request".
+If archive_append(database, run, objective, "user", "Crash prefix fixture", "fixture") is not 0 or agent_run_create(database, run, run, objective) is not 0.
+Give back 1.
+Done.
+Let payload be agent_event_envelope(run, objective) joined with ",\"request_body\":\"{}\"}".
+If archive_append(database, run, request, "model_request", payload, "fixture") is not 0 or agent_run_transition(database, run, "ready", objective, "generating", request) is not 0.
+Give back 1.
+Done.
+Let data be "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Uncommitted ending\"},\"finish_reason\":\"stop\"}]}".
+Let event_payload be "{\"request_event\":" joined with provider_quote(request).
+Change event_payload to event_payload joined with (",\"event_type\":\"message\",\"data\":" joined with (provider_quote(data) joined with "}")).
+Give back provider_archive_piece(database, run, request, sequence, "provider_event", event_payload).
+Done.
+
+To start returning Number.
+Let database be archive_open(get_argument(1)).
+If database is 0 or agent_run_schema(database) is not 0 or web_worker_schema(database) is not 0.
+Give back 1.
+Done.
+Let listener be local_socket_listen(0).
+If recovery_capture_fixture(database, listener, "complete", "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Saved café.\"},\"finish_reason\":\"stop\"}]}") is not 0.
+Give back 1.
+Done.
+If recovery_capture_fixture(database, listener, "partial", "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Unfinished café\"},\"finish_reason\":\"length\"}]}") is not 0.
+Give back 1.
+Done.
+If recovery_capture_fixture(database, listener, "tools", "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"read-original\",\"function\":{\"name\":\"history_read\",\"arguments\":\"{\\\"event\\\":\\\"tools:user\\\",\\\"offset\\\":0,\\\"characters\\\":100}\"}}]},\"finish_reason\":\"tool_calls\"}]}") is not 0.
+Give back 1.
+Done.
+If recovery_missing_fixture(database, "missing", 0) is not 0 or recovery_missing_fixture(database, "gap", 1) is not 0.
+Give back 1.
+Done.
+If recovery_capture_fixture(database, listener, "rollback", "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"rollback-call\",\"function\":{\"name\":\"history_read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}") is not 0.
+Give back 1.
+Done.
+If local_socket_close(listener) is not 0 or sql_close(database) is not 0.
+Give back 1.
+Done.
+Change database to archive_open(get_argument(1)).
+Let library be ep_dlopen("/usr/lib/libSystem.B.dylib").
+Let held be compaction_lock_acquire(database, "web-worker:complete", library).
+If held is less than 0 or web_worker_recover_ready(database, "complete", "original-worker", "live-replacement", library) is 0.
+Give back 1.
+Done.
+If net_close(held) is not 0 or web_worker_recover_ready(database, "complete", "stale-worker", "stale-replacement", library) is 0.
+Give back 1.
+Done.
+Let untouched be agent_run_read(database, "complete").
+If not (ptr_to_str(the item 2 of untouched) is "generating").
+Say "FAIL: unowned recovery published a generation.".
+Give back 1.
+Done.
+If web_worker_recover_ready(database, "complete", "original-worker", "restored-worker", library) is not 0 or web_worker_run(get_argument(1), "complete", "restored-worker", "fixture", 1, 20, 4096) is not 0.
+Say "FAIL: completed archived reply needed a provider.".
+Give back 1.
+Done.
+If ep_dlclose(library) is not 0, give back 1.
+If not (agent_recover_generation_owned(database, "complete", "complete:recovery", "0") is "completed") or not (agent_recover_generation_owned(database, "partial", "partial:recovery", "0") is "ready") or not (agent_recover_generation_owned(database, "tools", "tools:recovery", "0") is "tools").
+Give back 1.
+Done.
+If not (agent_recover_generation_owned(database, "missing", "missing:recovery", "0") is "ready") or not (agent_recover_generation_owned(database, "gap", "gap:recovery", "0") is "invalid-archived-stream").
+Give back 1.
+Done.
+Let gap be agent_run_read(database, "gap").
+If not (ptr_to_str(the item 2 of gap) is "generating"), give back 1.
+If not (agent_recover_generation_owned(database, "complete", "again", "0") is "completed") or not (agent_recover_generation_owned(database, "tools", "again-tools", "0") is "tools").
+Give back 1.
+Done.
+Let ledger be tool_ledger_read(database, "tools", "read-original").
+If ledger is 0 or not (ptr_to_str(the item 1 of ledger) is "queued"), give back 1.
+If sql_execute(database, "INSERT INTO echo_web_workers(run,worker,status) VALUES('tools','tool-worker','running'); UPDATE echo_tool_calls SET state='running' WHERE run='tools';") is not 0 or web_worker_protocol(database, "tools", "tool-worker") is not 0.
+Give back 1.
+Done.
+Change library to ep_dlopen("/usr/lib/libSystem.B.dylib").
+If web_worker_recover_ready(database, "tools", "tool-worker", "unsafe-tool-replay", library) is 0.
+Say "FAIL: an uncertain tool action was resumed.".
+Give back 1.
+Done.
+Change ledger to tool_ledger_read(database, "tools", "read-original").
+If not (ptr_to_str(the item 1 of ledger) is "uncertain"), give back 1.
+Let request_event be ptr_to_str(the item 3 of ledger).
+Let payload be "{\"run_id\":\"tools\",\"call_id\":\"read-original\",\"request_event\":" joined with (provider_quote(request_event) joined with ",\"result\":{\"text\":\"Saved original result\"}}").
+If archive_append(database, "tools", request_event joined with ":result", "tool_result", payload, "fixture") is not 0.
+Give back 1.
+Done.
+If web_worker_recover_ready(database, "tools", "tool-worker", "saved-result-worker", library) is not 0.
+Say "FAIL: saved tool result did not reconcile abandoned work.".
+Give back 1.
+Done.
+Change ledger to tool_ledger_read(database, "tools", "read-original").
+If not (ptr_to_str(the item 1 of ledger) is "observed") or tool_ledger_claim(database, "tools", "read-original") is 0.
+Give back 1.
+Done.
+If ep_dlclose(library) is not 0, give back 1.
+If sql_execute(database, "CREATE TRIGGER reject_fixture_queue BEFORE INSERT ON echo_tool_calls WHEN NEW.run='rollback' BEGIN SELECT RAISE(ABORT,'fixture queue failure'); END;") is not 0.
+Give back 1.
+Done.
+If not (agent_recover_generation_owned(database, "rollback", "rollback:recovery", "0") is "publication-recovery-required").
+Give back 1.
+Done.
+Let rolled_back be history_collect_one(archive_prepare(database, "SELECT COUNT(*) FROM echo_events WHERE session='rollback' AND kind IN ('tool_call','assistant_tool_calls');")).
+If not (ptr_to_str(the item 1 of rolled_back) is "0") or sql_execute(database, "DROP TRIGGER reject_fixture_queue;") is not 0.
+Say "FAIL: partial publication survived a queue failure.".
+Give back 1.
+Done.
+If not (agent_recover_generation_owned(database, "rollback", "rollback:retry", "0") is "tools").
+Give back 1.
+Done.
+Let counts be history_collect_one(archive_prepare(database, "SELECT (SELECT COUNT(*) FROM echo_events WHERE kind='assistant_final'),(SELECT COUNT(*) FROM echo_events WHERE kind='assistant_tool_calls'),(SELECT COUNT(*) FROM echo_tool_calls),(SELECT COUNT(*) FROM echo_events WHERE session='partial' AND kind='provider_event'),(SELECT COUNT(*) FROM echo_events WHERE session='partial' AND kind='assistant_final');")).
+If not (ptr_to_str(the item 1 of counts) is "1") or not (ptr_to_str(the item 2 of counts) is "2") or not (ptr_to_str(the item 3 of counts) is "2") or not (ptr_to_str(the item 4 of counts) is "2") or not (ptr_to_str(the item 5 of counts) is "0").
+Give back 1.
+Done.
+If archive_verify(database, "complete") is not 0 or archive_verify(database, "partial") is not 0 or archive_verify(database, "tools") is not 0 or sql_close(database) is not 0.
+Give back 1.
+Done.
+Say "PASS: complete response restored without network replay, partial/missing-terminal output retained, event gaps rejected, tool batches queued once, and failed publication fully rolled back before retry.".
+Give back 0.
+Done.

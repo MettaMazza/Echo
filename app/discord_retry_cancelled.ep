@@ -1,122 +1,131 @@
-import "discord/worker_store"
-import "agent/run_state"
-import "agent/generation"
+Use "discord/worker_store".
+Use "agent/run_state".
+Use "agent/generation".
+
+To resume_transient_failure with journal_path (Text), db_path (Text), and message (Text) returning Number.
+If discord_snowflake(message) is 0, give back 1.
+Let journal be sql_open(journal_path).
+Let database be archive_open(db_path).
+If journal is 0 or database is 0, give back 2.
+Let busy be sql_execute(journal, "PRAGMA busy_timeout=5000;").
+Let run be "discord-message:" joined with message.
+Let inbox be "message:create:" joined with message.
+Let precheck be history_collect_one(checkpoint_prepare(journal, "SELECT state FROM discord_agent_jobs WHERE inbox=?1 AND state IN ('generation-failed-or-stale','discovery-failed','token-count-failed') AND NOT EXISTS(SELECT 1 FROM discord_cancel_sources WHERE source=?1);", [inbox])).
+If not (archive_list_text(precheck, 0) is "found").
+Let c1 be sql_close(database).
+Let c2 be sql_close(journal).
+Give back 10.
+Done.
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0.
+Let c1 be sql_close(database).
+Let c2 be sql_close(journal).
+Give back 3.
+Done.
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT r.session,r.last_event,COALESCE(json_extract(e.payload,'$.reason'),''),COALESCE(json_extract(e.payload,'$.parent_event'),'') FROM echo_runs r JOIN echo_events e ON e.event=r.last_event AND e.session=r.session WHERE r.run=?1 AND r.state='failed' AND e.kind='agent_failure' AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?1 AND NOT EXISTS(SELECT 1 FROM echo_tool_calls WHERE run=?1 AND state<>'observed') AND NOT EXISTS(SELECT 1 FROM echo_cancel_requests WHERE run=?1);", [run])).
+If not (archive_list_text(row, 0) is "found").
+Let failed be archive_rollback(database).
+Let c1 be sql_close(database).
+Let c2 be sql_close(journal).
+Give back 4.
+Done.
+Let session be archive_list_text(row, 1).
+Let last_event be archive_list_text(row, 2).
+Let reason be archive_list_text(row, 3).
+Let req_event be archive_list_text(row, 4).
+If agent_local_transient_status(database, session, req_event, reason) is not 1.
+Let failed be archive_rollback(database).
+Let c1 be sql_close(database).
+Let c2 be sql_close(journal).
+Give back 11.
+Done.
+Let resume_event be last_event joined with ":transient-failure-resume".
+Let payload be "{\"run_id\":" joined with provider_quote(run).
+Change payload to payload joined with (",\"parent_event\":" joined with provider_quote(last_event)).
+Change payload to payload joined with (",\"failed_reason\":" joined with provider_quote(reason)).
+Change payload to payload joined with ",\"reason\":\"operator-transient-provider-failure-resume\"}".
+If archive_append_pending(database, session, resume_event, "agent_resume", payload, "unix-ms:" joined with int_to_string(ep_time_now_ms())) is not 0.
+Let failed be archive_rollback(database).
+Let c1 be sql_close(database).
+Let c2 be sql_close(journal).
+Give back 5.
+Done.
+If agent_run_transition(database, run, "failed", last_event, "ready", resume_event) is not 0 or sql_execute(database, "COMMIT;") is not 0.
+Let failed be archive_rollback(database).
+Let c1 be sql_close(database).
+Let c2 be sql_close(journal).
+Give back 6.
+Done.
+If sql_execute(journal, "BEGIN IMMEDIATE;") is not 0.
+Let c1 be sql_close(database).
+Let c2 be sql_close(journal).
+Give back 7.
+Done.
+Let cancel_check be history_collect_one(checkpoint_prepare(journal, "SELECT COUNT(*) FROM discord_cancel_sources WHERE source=?1;", [inbox])).
+If not (archive_list_text(cancel_check, 0) is "found") or not (archive_list_text(cancel_check, 1) is "0").
+Let failed be archive_rollback(journal).
+Let c1 be sql_close(database).
+Let c2 be sql_close(journal).
+Give back 12.
+Done.
+Let now be int_to_string(ep_time_now_ms()).
+If tool_ledger_change(journal, "UPDATE discord_agent_jobs SET state='service-stopped',detail='operator transient failure resume',updated_ms=0 WHERE inbox=?1 AND state IN ('generation-failed-or-stale','discovery-failed','token-count-failed') RETURNING inbox;", [inbox]) is not 0 or archive_finish(checkpoint_prepare(journal, "INSERT INTO discord_agent_job_events(inbox,state,detail,observed_ms) VALUES(?1,'service-stopped','operator transient failure resume',CAST(?2 AS INTEGER));", [inbox, now]), 101) is not 0 or sql_execute(journal, "COMMIT;") is not 0.
+Let failed be archive_rollback(journal).
+Let c1 be sql_close(database).
+Let c2 be sql_close(journal).
+Give back 8.
+Done.
+Let c1 be sql_close(database).
+Let c2 be sql_close(journal).
+Say "Transient failure recovered via agent_resume; request queued for normal access, source, and barrier checks.".
+Give back 0.
+Done.
 
 # Explicit host-authorised retry of a cancelled, tool-free Discord generation,
 # or operator resume of a verified transient local provider failure via
 # agent_resume (failed -> ready). Preserve all originals and receipts. Normal
 # intake repeats live access, source, and barrier checks; this command neither
 # sends text nor executes model tools.
-define main returning Int:
-    if get_argument_count() is not equal to 5:
-        return 1
-    set mode to get_argument(4)
-    if mode equals "--resume-transient-failure":
-        return resume_transient_failure(get_argument(1) and get_argument(2) and get_argument(3))
-    if not (mode equals "--user-authorized"):
-        return 1
-    set journal to sql_open(get_argument(1))
-    set database to archive_open(get_argument(2))
-    set message to get_argument(3)
-    set run to concat("discord-message:" and message)
-    set inbox to concat("message:create:" and message)
-    if journal equals 0 or else database equals 0:
-        return 2
-    set values to create_list()
-    set added to append_list(values and run)
-    if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-        return 3
-    set row to history_collect_one(checkpoint_prepare(database and "SELECT session,last_event FROM echo_runs WHERE run=?1 AND state='cancelled' AND NOT EXISTS(SELECT 1 FROM echo_tool_calls WHERE run=?1) AND NOT EXISTS(SELECT 1 FROM echo_cancel_requests WHERE run=?1);" and values))
-    if not (archive_list_text(row and 0) equals "found"):
-        set failed to archive_rollback(database)
-        return 4
-    set event to concat(run and ":explicit-user-retry")
-    set payload to concat("{\"run_id\":" and provider_quote(run))
-    set payload to concat(payload and concat(",\"parent_event\":" and provider_quote(archive_list_text(row and 2))))
-    set payload to concat(payload and ",\"reason\":\"explicit-user-request-to-retry-tool-free-cancelled-generation\"}")
-    if archive_append_pending(database and archive_list_text(row and 1) and event and "agent_recovered" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0:
-        set failed to archive_rollback(database)
-        return 5
-    set added to append_list(values and event)
-    if tool_ledger_change(database and "UPDATE echo_runs SET state='ready',last_event=?2 WHERE run=?1 AND state='cancelled' RETURNING run;" and values) is not equal to 0 or else sql_execute(database and "COMMIT;") is not equal to 0:
-        set failed to archive_rollback(database)
-        return 6
-    set keys to create_list()
-    set added to append_list(keys and inbox)
-    if sql_execute(journal and "BEGIN IMMEDIATE;") is not equal to 0:
-        return 7
-    if archive_finish(checkpoint_prepare(journal and "UPDATE discord_agent_jobs SET state='service-stopped',detail='explicit user-authorized retry',updated_ms=0 WHERE inbox=?1 AND state='cancelled';" and keys) and 101) is not equal to 0 or else archive_finish(checkpoint_prepare(journal and "INSERT INTO discord_agent_job_events(inbox,state,detail,observed_ms) VALUES(?1,'service-stopped','explicit user-authorized retry',0);" and keys) and 101) is not equal to 0 or else sql_execute(journal and "COMMIT;") is not equal to 0:
-        set failed to archive_rollback(journal)
-        return 8
-    display "Saved request queued for authorised retry; normal access and source checks remain active."
-    return 0
-
-define resume_transient_failure with journal_path as Str and db_path as Str and message as Str returning Int:
-    if discord_snowflake(message) equals 0:
-        return 1
-    set journal to sql_open(journal_path)
-    set database to archive_open(db_path)
-    if journal equals 0 or else database equals 0:
-        return 2
-    set busy to sql_execute(journal and "PRAGMA busy_timeout=5000;")
-    set run to concat("discord-message:" and message)
-    set inbox to concat("message:create:" and message)
-    set precheck to history_collect_one(checkpoint_prepare(journal and "SELECT state FROM discord_agent_jobs WHERE inbox=?1 AND state IN ('generation-failed-or-stale','discovery-failed','token-count-failed') AND NOT EXISTS(SELECT 1 FROM discord_cancel_sources WHERE source=?1);" and [inbox]))
-    if not (archive_list_text(precheck and 0) equals "found"):
-        set c1 to sql_close(database)
-        set c2 to sql_close(journal)
-        return 10
-    if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-        set c1 to sql_close(database)
-        set c2 to sql_close(journal)
-        return 3
-    set row to history_collect_one(checkpoint_prepare(database and "SELECT r.session,r.last_event,COALESCE(json_extract(e.payload,'$.reason'),''),COALESCE(json_extract(e.payload,'$.parent_event'),'') FROM echo_runs r JOIN echo_events e ON e.event=r.last_event AND e.session=r.session WHERE r.run=?1 AND r.state='failed' AND e.kind='agent_failure' AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?1 AND NOT EXISTS(SELECT 1 FROM echo_tool_calls WHERE run=?1 AND state<>'observed') AND NOT EXISTS(SELECT 1 FROM echo_cancel_requests WHERE run=?1);" and [run]))
-    if not (archive_list_text(row and 0) equals "found"):
-        set failed to archive_rollback(database)
-        set c1 to sql_close(database)
-        set c2 to sql_close(journal)
-        return 4
-    set session to archive_list_text(row and 1)
-    set last_event to archive_list_text(row and 2)
-    set reason to archive_list_text(row and 3)
-    set req_event to archive_list_text(row and 4)
-    if agent_local_transient_status(database and session and req_event and reason) is not equal to 1:
-        set failed to archive_rollback(database)
-        set c1 to sql_close(database)
-        set c2 to sql_close(journal)
-        return 11
-    set resume_event to concat(last_event and ":transient-failure-resume")
-    set payload to concat("{\"run_id\":" and provider_quote(run))
-    set payload to concat(payload and concat(",\"parent_event\":" and provider_quote(last_event)))
-    set payload to concat(payload and concat(",\"failed_reason\":" and provider_quote(reason)))
-    set payload to concat(payload and ",\"reason\":\"operator-transient-provider-failure-resume\"}")
-    if archive_append_pending(database and session and resume_event and "agent_resume" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0:
-        set failed to archive_rollback(database)
-        set c1 to sql_close(database)
-        set c2 to sql_close(journal)
-        return 5
-    if agent_run_transition(database and run and "failed" and last_event and "ready" and resume_event) is not equal to 0 or else sql_execute(database and "COMMIT;") is not equal to 0:
-        set failed to archive_rollback(database)
-        set c1 to sql_close(database)
-        set c2 to sql_close(journal)
-        return 6
-    if sql_execute(journal and "BEGIN IMMEDIATE;") is not equal to 0:
-        set c1 to sql_close(database)
-        set c2 to sql_close(journal)
-        return 7
-    set cancel_check to history_collect_one(checkpoint_prepare(journal and "SELECT COUNT(*) FROM discord_cancel_sources WHERE source=?1;" and [inbox]))
-    if not (archive_list_text(cancel_check and 0) equals "found") or else not (archive_list_text(cancel_check and 1) equals "0"):
-        set failed to archive_rollback(journal)
-        set c1 to sql_close(database)
-        set c2 to sql_close(journal)
-        return 12
-    set now to int_to_string(ep_time_now_ms())
-    if tool_ledger_change(journal and "UPDATE discord_agent_jobs SET state='service-stopped',detail='operator transient failure resume',updated_ms=0 WHERE inbox=?1 AND state IN ('generation-failed-or-stale','discovery-failed','token-count-failed') RETURNING inbox;" and [inbox]) is not equal to 0 or else archive_finish(checkpoint_prepare(journal and "INSERT INTO discord_agent_job_events(inbox,state,detail,observed_ms) VALUES(?1,'service-stopped','operator transient failure resume',CAST(?2 AS INTEGER));" and [inbox,now]) and 101) is not equal to 0 or else sql_execute(journal and "COMMIT;") is not equal to 0:
-        set failed to archive_rollback(journal)
-        set c1 to sql_close(database)
-        set c2 to sql_close(journal)
-        return 8
-    set c1 to sql_close(database)
-    set c2 to sql_close(journal)
-    display "Transient failure recovered via agent_resume; request queued for normal access, source, and barrier checks."
-    return 0
+To start returning Number.
+If get_argument_count() is not 5, give back 1.
+Let mode be get_argument(4).
+If mode is "--resume-transient-failure".
+Give back resume_transient_failure(get_argument(1), get_argument(2), get_argument(3)).
+Done.
+If not (mode is "--user-authorized"), give back 1.
+Let journal be sql_open(get_argument(1)).
+Let database be archive_open(get_argument(2)).
+Let message be get_argument(3).
+Let run be "discord-message:" joined with message.
+Let inbox be "message:create:" joined with message.
+If journal is 0 or database is 0, give back 2.
+Let values be an empty list.
+Let added be append_list(values, run).
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0, give back 3.
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT session,last_event FROM echo_runs WHERE run=?1 AND state='cancelled' AND NOT EXISTS(SELECT 1 FROM echo_tool_calls WHERE run=?1) AND NOT EXISTS(SELECT 1 FROM echo_cancel_requests WHERE run=?1);", values)).
+If not (archive_list_text(row, 0) is "found").
+Let failed be archive_rollback(database).
+Give back 4.
+Done.
+Let event be run joined with ":explicit-user-retry".
+Let payload be "{\"run_id\":" joined with provider_quote(run).
+Change payload to payload joined with (",\"parent_event\":" joined with provider_quote(archive_list_text(row, 2))).
+Change payload to payload joined with ",\"reason\":\"explicit-user-request-to-retry-tool-free-cancelled-generation\"}".
+If archive_append_pending(database, archive_list_text(row, 1), event, "agent_recovered", payload, "unix-ms:" joined with int_to_string(ep_time_now_ms())) is not 0.
+Let failed be archive_rollback(database).
+Give back 5.
+Done.
+Change added to append_list(values, event).
+If tool_ledger_change(database, "UPDATE echo_runs SET state='ready',last_event=?2 WHERE run=?1 AND state='cancelled' RETURNING run;", values) is not 0 or sql_execute(database, "COMMIT;") is not 0.
+Let failed be archive_rollback(database).
+Give back 6.
+Done.
+Let keys be an empty list.
+Change added to append_list(keys, inbox).
+If sql_execute(journal, "BEGIN IMMEDIATE;") is not 0, give back 7.
+If archive_finish(checkpoint_prepare(journal, "UPDATE discord_agent_jobs SET state='service-stopped',detail='explicit user-authorized retry',updated_ms=0 WHERE inbox=?1 AND state='cancelled';", keys), 101) is not 0 or archive_finish(checkpoint_prepare(journal, "INSERT INTO discord_agent_job_events(inbox,state,detail,observed_ms) VALUES(?1,'service-stopped','explicit user-authorized retry',0);", keys), 101) is not 0 or sql_execute(journal, "COMMIT;") is not 0.
+Let failed be archive_rollback(journal).
+Give back 8.
+Done.
+Say "Saved request queued for authorised retry; normal access and source checks remain active.".
+Give back 0.
+Done.

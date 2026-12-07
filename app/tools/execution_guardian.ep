@@ -1,131 +1,153 @@
-import "../workspace/guardian_receipt"
-import "../workspace/native_process"
-import "../workspace/files"
+Use "../workspace/guardian_receipt".
+Use "../workspace/native_process".
+Use "../workspace/files".
 
 # The guardian is a host-installed Ernos binary. It owns the command process,
 # capture and journal. This worker only owns the private lifetime-pipe writer.
-define execution_tool_execute with database as Int and run as Str and call_id as Str and cancellation as Int returning Str:
-    set authority to workspace_execution_request(database and run and call_id)
-    if not (archive_list_text(authority and 0) equals "authorized"):
-        # Preserve validation/recovery status. Invalid argv is not revocation
-        # and must not cancel the run as an authority failure.
-        set err_status to archive_list_text(authority and 0)
-        if err_status equals "invalid-arguments":
-            set call_row to history_collect_one(checkpoint_prepare(database and "SELECT COALESCE(json_extract(e.payload,'$.name'),'') FROM echo_tool_calls t JOIN echo_events e ON e.event=t.request_event WHERE t.run=?1 AND t.call_id=?2 LIMIT 1;" and [run,call_id]))
-            if archive_list_text(call_row and 0) equals "found" and archive_list_text(call_row and 1) equals "host_git":
-                return "{\"audience\":\"public-system\",\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"host_git requires repository='echo' (for the read-only Echo source repository) OR an absolute path starting with '/' (e.g. '/path/to/repo'), a lowercase git subcommand as 'operation' (e.g. 'status','log','diff','show','ls-files','rev-parse'), and an array of strings as 'arguments' (omit the subcommand itself from arguments).\",\"recovery\":\"For the Echo repository pass {\\\"repository\\\":\\\"echo\\\",\\\"operation\\\":\\\"ls-files\\\",\\\"arguments\\\":[\\\"--\\\",\\\"app\\\"]} or {\\\"repository\\\":\\\"echo\\\",\\\"operation\\\":\\\"log\\\",\\\"arguments\\\":[\\\"-n\\\",\\\"5\\\"]}.\"}"
-        return execution_guardian_failure(err_status and "none")
-    set runtime to ptr_to_str(get_env("ECHO_EXECUTION_RUNTIME"))
-    set root to ptr_to_str(get_env("ECHO_WORKSPACE_ROOT"))
-    if string_length(runtime) equals 0 or else string_length(root) equals 0:
-        return execution_guardian_failure("not-configured" and "none")
-    set location to history_collect_one(archive_prepare(database and "SELECT file FROM pragma_database_list WHERE name='main';"))
-    if not (archive_list_text(location and 0) equals "found"):
-        return execution_guardian_failure("guardian-database-unavailable" and "none")
-    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
-    if library equals 0:
-        return execution_guardian_failure("guardian-platform-unavailable" and "none")
-    set directory to workspace_root_open(library and runtime)
-    set output to native_open_mode(library and "/dev/null" and 1 and 0)
-    set owner to socket_cancellation_create(library)
-    if directory < 0 or else output < 0 or else owner equals 0:
-        if directory >= 0:
-            set closed to net_close(directory)
-        if output >= 0:
-            set closed to net_close(output)
-        if owner is not equal to 0:
-            set closed to socket_cancellation_close(owner)
-        set closed to ep_dlclose(library)
-        return execution_guardian_failure("guardian-resources-unavailable" and "none")
-    set arguments to [archive_list_text(location and 1), run, call_id]
-    set environment to [concat("ECHO_EXECUTION_RUNTIME=" and runtime), concat("ECHO_WORKSPACE_ROOT=" and root), "PATH=/usr/bin:/bin"]
-    set added to append_list(environment and concat("ECHO_TOOL_REGISTRY_PATH=" and ptr_to_str(get_env("ECHO_TOOL_REGISTRY_PATH"))))
-    set added to append_list(environment and concat("ECHO_RESEARCH_CATALOG=" and ptr_to_str(get_env("ECHO_RESEARCH_CATALOG"))))
-    set added to append_list(environment and concat("ECHO_RESEARCH_CATALOG_SHA256=" and ptr_to_str(get_env("ECHO_RESEARCH_CATALOG_SHA256"))))
-    set compiler_runtime to ptr_to_str(get_env("ECHO_ERNOS_RUNTIME"))
-    if string_length(compiler_runtime) > 0:
-        set added to append_list(environment and concat("ECHO_ERNOS_RUNTIME=" and compiler_runtime))
-        set added to append_list(environment and concat("ECHO_ERNOS_COMPILER_SHA256=" and ptr_to_str(get_env("ECHO_ERNOS_COMPILER_SHA256"))))
-    if archive_list_text(authority and 5) equals "host_execute" or else archive_list_text(authority and 5) equals "host_git" or else archive_list_text(authority and 5) equals "registered-host":
-        set added to append_list(environment and concat("ECHO_HOST_PROTECTED_ROOTS=" and ptr_to_str(get_env("ECHO_HOST_PROTECTED_ROOTS"))))
-        set added to append_list(environment and concat("ECHO_HOST_SECRET_ROOTS=" and ptr_to_str(get_env("ECHO_HOST_SECRET_ROOTS"))))
-        set added to append_list(environment and concat("ECHO_PUBLIC_SOURCE_ROOT=" and ptr_to_str(get_env("ECHO_PUBLIC_SOURCE_ROOT"))))
-        set added to append_list(environment and concat("ECHO_PUBLIC_PRIVATE_ROOTS=" and ptr_to_str(get_env("ECHO_PUBLIC_PRIVATE_ROOTS"))))
-    set handle to workspace_process_start_owned(concat(runtime and "/execute_guardian") and arguments and environment and directory and output and output and get_list(owner and 0))
-    set closed to net_close(directory)
-    set closed to net_close(output)
-    set closed to net_close(get_list(owner and 0))
-    set changed to set_list(owner and 0 and -1)
-    if handle equals 0:
-        set closed to socket_cancellation_close(owner)
-        set closed to ep_dlclose(library)
-        return execution_guardian_failure("guardian-launch-failed" and "none")
-    set state to workspace_process_poll(handle)
-    repeat while state equals 0:
-        if get_list(owner and 1) >= 0 and agent_cancellation_pending(library and cancellation) is not equal to 0:
-            set closed to socket_cancel(owner)
-        set slept to sleep_ms(10)
-        set state to workspace_process_poll(handle)
-    set closed to socket_cancellation_close(owner)
-    set result to ""
-    if state equals 1:
-        set result to workspace_guardian_receipt(database and run and call_id)
-        set closed to workspace_process_close(handle)
-        if string_length(result) > 2 and string_index_of(result and "\"wait_status\":\"0\"") < 0:
-            set result to execution_attach_argv_hint_named(result and archive_list_text(authority and 5) and archive_list_text(authority and 3) and get_list(authority and 4))
-    # Missing receipt is uncertainty, never evidence that the command did not run.
-    if string_length(result) equals 0:
-        set result to execution_guardian_failure("guardian-receipt-unavailable" and "unknown")
-        if state equals 1:
-            set result to concat(substring(result and 0 and string_length(result) - 1) and concat(",\"guardian_wait_status\":" and concat(int_to_string(get_list(handle and 3)) and "}")))
-    if state < 0:
-        set result to execution_guardian_failure("guardian-wait-failed" and "unknown")
-    set closed to ep_dlclose(library)
-    return result
+To execution_tool_execute with database (Number), run (Text), call_id (Text), and cancellation (Number) returning Text.
+Let authority be workspace_execution_request(database, run, call_id).
+If not (archive_list_text(authority, 0) is "authorized").
+Let err_status be archive_list_text(authority, 0).
+If err_status is "invalid-arguments".
+Let call_row be history_collect_one(checkpoint_prepare(database, "SELECT COALESCE(json_extract(e.payload,'$.name'),'') FROM echo_tool_calls t JOIN echo_events e ON e.event=t.request_event WHERE t.run=?1 AND t.call_id=?2 LIMIT 1;", [run, call_id])).
+If archive_list_text(call_row, 0) is "found" and archive_list_text(call_row, 1) is "host_git".
+Give back "{\"audience\":\"public-system\",\"status\":\"invalid-arguments\",\"effects\":\"none\",\"explanation\":\"host_git requires repository='echo' (for the read-only Echo source repository) OR an absolute path starting with '/' (e.g. '/path/to/repo'), a lowercase git subcommand as 'operation' (e.g. 'status','log','diff','show','ls-files','rev-parse'), and an array of strings as 'arguments' (omit the subcommand itself from arguments).\",\"recovery\":\"For the Echo repository pass {\\\"repository\\\":\\\"echo\\\",\\\"operation\\\":\\\"ls-files\\\",\\\"arguments\\\":[\\\"--\\\",\\\"app\\\"]} or {\\\"repository\\\":\\\"echo\\\",\\\"operation\\\":\\\"log\\\",\\\"arguments\\\":[\\\"-n\\\",\\\"5\\\"]}.\"}".
+Done.
+Done.
+Give back execution_guardian_failure(err_status, "none").
+Done.
+Let runtime be ptr_to_str(get_env("ECHO_EXECUTION_RUNTIME")).
+Let root be ptr_to_str(get_env("ECHO_WORKSPACE_ROOT")).
+If the length of runtime is 0 or the length of root is 0.
+Give back execution_guardian_failure("not-configured", "none").
+Done.
+Let location be history_collect_one(archive_prepare(database, "SELECT file FROM pragma_database_list WHERE name='main';")).
+If not (archive_list_text(location, 0) is "found").
+Give back execution_guardian_failure("guardian-database-unavailable", "none").
+Done.
+Let library be ep_dlopen("/usr/lib/libSystem.B.dylib").
+If library is 0.
+Give back execution_guardian_failure("guardian-platform-unavailable", "none").
+Done.
+Let directory be workspace_root_open(library, runtime).
+Let output be native_open_mode(library, "/dev/null", 1, 0).
+Let owner be socket_cancellation_create(library).
+If directory is less than 0 or output is less than 0 or owner is 0.
+If directory is at least 0, let closed be net_close(directory).
+If output is at least 0, let closed be net_close(output).
+If owner is not 0, let closed be socket_cancellation_close(owner).
+Let closed be ep_dlclose(library).
+Give back execution_guardian_failure("guardian-resources-unavailable", "none").
+Done.
+Let arguments be [archive_list_text(location, 1), run, call_id].
+Let environment be ["ECHO_EXECUTION_RUNTIME=" joined with runtime, "ECHO_WORKSPACE_ROOT=" joined with root, "PATH=/usr/bin:/bin"].
+Let added be append_list(environment, "ECHO_TOOL_REGISTRY_PATH=" joined with ptr_to_str(get_env("ECHO_TOOL_REGISTRY_PATH"))).
+Change added to append_list(environment, "ECHO_RESEARCH_CATALOG=" joined with ptr_to_str(get_env("ECHO_RESEARCH_CATALOG"))).
+Change added to append_list(environment, "ECHO_RESEARCH_CATALOG_SHA256=" joined with ptr_to_str(get_env("ECHO_RESEARCH_CATALOG_SHA256"))).
+Let compiler_runtime be ptr_to_str(get_env("ECHO_ERNOS_RUNTIME")).
+If the length of compiler_runtime is greater than 0.
+Change added to append_list(environment, "ECHO_ERNOS_RUNTIME=" joined with compiler_runtime).
+Change added to append_list(environment, "ECHO_ERNOS_COMPILER_SHA256=" joined with ptr_to_str(get_env("ECHO_ERNOS_COMPILER_SHA256"))).
+Done.
+If archive_list_text(authority, 5) is "host_execute" or archive_list_text(authority, 5) is "host_git" or archive_list_text(authority, 5) is "registered-host".
+Change added to append_list(environment, "ECHO_HOST_PROTECTED_ROOTS=" joined with ptr_to_str(get_env("ECHO_HOST_PROTECTED_ROOTS"))).
+Change added to append_list(environment, "ECHO_HOST_SECRET_ROOTS=" joined with ptr_to_str(get_env("ECHO_HOST_SECRET_ROOTS"))).
+Change added to append_list(environment, "ECHO_PUBLIC_SOURCE_ROOT=" joined with ptr_to_str(get_env("ECHO_PUBLIC_SOURCE_ROOT"))).
+Change added to append_list(environment, "ECHO_PUBLIC_PRIVATE_ROOTS=" joined with ptr_to_str(get_env("ECHO_PUBLIC_PRIVATE_ROOTS"))).
+Done.
+Let handle be workspace_process_start_owned(runtime joined with "/execute_guardian", arguments, environment, directory, output, output, the first item of owner).
+Let closed be net_close(directory).
+Change closed to net_close(output).
+Change closed to net_close(the first item of owner).
+Let changed be set_list(owner, 0, -1).
+If handle is 0.
+Change closed to socket_cancellation_close(owner).
+Change closed to ep_dlclose(library).
+Give back execution_guardian_failure("guardian-launch-failed", "none").
+Done.
+Let state be workspace_process_poll(handle).
+Repeat while state is 0.
+If the item 1 of owner is at least 0 and agent_cancellation_pending(library, cancellation) is not 0.
+Change closed to socket_cancel(owner).
+Done.
+Let slept be sleep_ms(10).
+Change state to workspace_process_poll(handle).
+Done.
+Change closed to socket_cancellation_close(owner).
+Let result be "".
+If state is 1.
+Change result to workspace_guardian_receipt(database, run, call_id).
+Change closed to workspace_process_close(handle).
+If the length of result is greater than 2 and string_index_of(result, "\"wait_status\":\"0\"") is less than 0.
+Change result to execution_attach_argv_hint_named(result, archive_list_text(authority, 5), archive_list_text(authority, 3), the item 4 of authority).
+Done.
+Done.
+If the length of result is 0.
+Change result to execution_guardian_failure("guardian-receipt-unavailable", "unknown").
+If state is 1.
+Change result to substring(result, 0, the length of result - 1) joined with (",\"guardian_wait_status\":" joined with (int_to_string(the item 3 of handle) joined with "}")).
+Done.
+Done.
+If state is less than 0.
+Change result to execution_guardian_failure("guardian-wait-failed", "unknown").
+Done.
+Change closed to ep_dlclose(library).
+Give back result.
+Done.
 
 # Contains only fixed native diagnostic labels, no command output or arguments.
 # Safe for a public audience even when effects require reconciliation.
-define execution_guardian_failure with status as Str and effects as Str returning Str:
-    return concat("{\"audience\":\"public-system\",\"status\":" and concat(provider_quote(status) and concat(",\"effects\":" and concat(provider_quote(effects) and ",\"recovery\":\"Inspect the durable process and guardian receipts before repeating this command.\"}"))))
+To execution_guardian_failure with status (Text) and effects (Text) returning Text.
+Give back "{\"audience\":\"public-system\",\"status\":" joined with (provider_quote(status) joined with (",\"effects\":" joined with (provider_quote(effects) joined with ",\"recovery\":\"Inspect the durable process and guardian receipts before repeating this command.\"}"))).
+Done.
 
+To execution_attach_argv_hint with result (Text), program (Text), and args (List) returning Text.
+Give back execution_attach_argv_hint_named(result, "host_execute", program, args).
+Done.
 
-define execution_attach_argv_hint with result as Str and program as Str and args as List returning Str:
-    return execution_attach_argv_hint_named(result and "host_execute" and program and args)
-
-define execution_attach_argv_hint_named with result as Str and tool_name as Str and program as Str and args as List returning Str:
-    if string_length(result) < 2 or else not (substring(result and string_length(result) - 1 and 1) equals "}"):
-        return result
-    set label to tool_name
-    if string_length(label) equals 0:
-        set label to "host_execute"
-    set hint to ""
-    set is_grep to (program equals "grep" or else string_index_of(program and "/grep") >= 0 or else program equals "rg" or else string_index_of(program and "/rg") >= 0)
-    set is_ls_like to (program equals "ls" or else string_index_of(program and "/ls") >= 0 or else program equals "cat" or else string_index_of(program and "/cat") >= 0 or else program equals "head" or else string_index_of(program and "/head") >= 0 or else program equals "tail" or else string_index_of(program and "/tail") >= 0 or else program equals "stat" or else string_index_of(program and "/stat") >= 0 or else program equals "wc" or else string_index_of(program and "/wc") >= 0)
-    set is_shell_or_code to (program equals "sh" or else string_index_of(program and "/sh") >= 0 or else program equals "bash" or else string_index_of(program and "/bash") >= 0 or else program equals "zsh" or else string_index_of(program and "/zsh") >= 0 or else string_contains(program and "python") or else string_contains(program and "sqlite"))
-    if args is not equal to 0 and length_list(args) > 0:
-        set first_arg to archive_list_text(args and 0)
-        if not (label equals "host_git") and (first_arg equals program or else (string_index_of(program and concat("/" and first_arg)) >= 0 and string_length(first_arg) > 0)):
-            set hint to concat("arguments[0] repeated the program name. " and concat(label and " already sets argv[0] to program — omit the program name from arguments (for zero-arg runs pass arguments: [])."))
-        set idx to 0
-        repeat while idx < length_list(args):
-            set cur to archive_list_text(args and idx)
-            set clen to string_length(cur)
-            if string_index_of(cur and "\\ ") >= 0:
-                set hint to concat("An argument contained a literal backslash-space (\\ ). " and concat(label and " runs execve directly without a shell — pass spaces literally (e.g. '/Library/Application Support/...'), NEVER escaped with a backslash."))
-                break
-            if is_shell_or_code equals 0 and clen >= 2 and (get_character(cur and 0) equals 34 or else get_character(cur and 0) equals 39):
-                set hint to concat("An argument started with literal quote characters (double or single quote). " and concat(label and " invokes execve directly without a shell, so quotes are searched literally (matching zero lines in grep). Remove the extra quotes around the pattern/argument (e.g. pass discord_inbox, NOT \"discord_inbox\")."))
-                break
-            if is_ls_like equals 1 and (string_contains(cur and "*") or else string_contains(cur and "?")):
-                set hint to concat("An argument contained an unexpanded shell glob (* or ?). " and concat(label and " runs execve directly without a shell — pass the directory path directly (e.g. ls -la /path) or use program='/bin/sh', arguments=['-c','...'] if you need glob expansion."))
-                break
-            set idx to idx + 1
-    if string_length(hint) equals 0 and string_contains(result and "/etc/gitconfig"):
-        set hint to "git invoked inside /bin/sh cannot read /etc/gitconfig under the sandbox. Use the host_git tool (with repository='echo' or an absolute path) or host_execute with program='git' directly, which configures GIT_CONFIG_NOSYSTEM=1 automatically."
-    if string_length(hint) equals 0 and is_grep equals 1 and string_contains(result and "Permission denied"):
-        set hint to "grep hit unreadable build files (exit 2). Search the source/app subdirectory directly or pass '-s' / '--include=*.ep' to search Epilog sources cleanly."
-    if string_length(hint) equals 0 and is_grep equals 1 and string_index_of(result and "\"stdout_bytes\":") >= 0 and string_index_of(result and "\"stdout_bytes\":\"0\"") < 0:
-        set hint to "grep exited nonzero (e.g. exit 2 from an unreadable/symlinked path) BUT returned matching lines on stdout. Check stdout above — your matches are already present; pass -s if you want to suppress unreadable-path warnings."
-    if string_length(hint) equals 0:
-        return result
-    return concat(substring(result and 0 and string_length(result) - 1) and concat(",\"argv_hint\":" and concat(provider_quote(hint) and "}")))
+To execution_attach_argv_hint_named with result (Text), tool_name (Text), program (Text), and args (List) returning Text.
+If the length of result is less than 2 or not (substring(result, the length of result - 1, 1) is "}").
+Give back result.
+Done.
+Let label be tool_name.
+If the length of label is 0, change label to "host_execute".
+Let hint be "".
+Let is_grep be program is "grep" or else string_index_of(program, "/grep") is at least 0 or else program is "rg" or else string_index_of(program, "/rg") is at least 0.
+Let is_ls_like be program is "ls" or else string_index_of(program, "/ls") is at least 0 or else program is "cat" or else string_index_of(program, "/cat") is at least 0 or else program is "head" or else string_index_of(program, "/head") is at least 0 or else program is "tail" or else string_index_of(program, "/tail") is at least 0 or else program is "stat" or else string_index_of(program, "/stat") is at least 0 or else program is "wc" or else string_index_of(program, "/wc") is at least 0.
+Let is_shell_or_code be program is "sh" or else string_index_of(program, "/sh") is at least 0 or else program is "bash" or else string_index_of(program, "/bash") is at least 0 or else program is "zsh" or else string_index_of(program, "/zsh") is at least 0 or else program contains "python" or else program contains "sqlite".
+If args is not 0 and the length of args is greater than 0.
+Let first_arg be archive_list_text(args, 0).
+If not (label is "host_git") and (first_arg is program or string_index_of(program, "/" joined with first_arg) is at least 0 and the length of first_arg is greater than 0).
+Change hint to "arguments[0] repeated the program name. " joined with (label joined with " already sets argv[0] to program — omit the program name from arguments (for zero-arg runs pass arguments: []).").
+Done.
+Let idx be 0.
+Repeat while idx is less than the length of args.
+Let cur be archive_list_text(args, idx).
+Let clen be the length of cur.
+If string_index_of(cur, "\\ ") is at least 0.
+Change hint to "An argument contained a literal backslash-space (\\ ). " joined with (label joined with " runs execve directly without a shell — pass spaces literally (e.g. '/Library/Application Support/...'), NEVER escaped with a backslash.").
+Stop.
+Done.
+If is_shell_or_code is 0 and clen is at least 2 and (get_character(cur, 0) is 34 or get_character(cur, 0) is 39).
+Change hint to "An argument started with literal quote characters (double or single quote). " joined with (label joined with " invokes execve directly without a shell, so quotes are searched literally (matching zero lines in grep). Remove the extra quotes around the pattern/argument (e.g. pass discord_inbox, NOT \"discord_inbox\").").
+Stop.
+Done.
+If is_ls_like is 1 and (cur contains "*" or cur contains "?").
+Change hint to "An argument contained an unexpanded shell glob (* or ?). " joined with (label joined with " runs execve directly without a shell — pass the directory path directly (e.g. ls -la /path) or use program='/bin/sh', arguments=['-c','...'] if you need glob expansion.").
+Stop.
+Done.
+Increase idx by 1.
+Done.
+Done.
+If the length of hint is 0 and result contains "/etc/gitconfig".
+Change hint to "git invoked inside /bin/sh cannot read /etc/gitconfig under the sandbox. Use the host_git tool (with repository='echo' or an absolute path) or host_execute with program='git' directly, which configures GIT_CONFIG_NOSYSTEM=1 automatically.".
+Done.
+If the length of hint is 0 and is_grep is 1 and result contains "Permission denied".
+Change hint to "grep hit unreadable build files (exit 2). Search the source/app subdirectory directly or pass '-s' / '--include=*.ep' to search Epilog sources cleanly.".
+Done.
+If the length of hint is 0 and is_grep is 1 and string_index_of(result, "\"stdout_bytes\":") is at least 0 and string_index_of(result, "\"stdout_bytes\":\"0\"") is less than 0.
+Change hint to "grep exited nonzero (e.g. exit 2 from an unreadable/symlinked path) BUT returned matching lines on stdout. Check stdout above — your matches are already present; pass -s if you want to suppress unreadable-path warnings.".
+Done.
+If the length of hint is 0, give back result.
+Give back substring(result, 0, the length of result - 1) joined with (",\"argv_hint\":" joined with (provider_quote(hint) joined with "}")).
+Done.

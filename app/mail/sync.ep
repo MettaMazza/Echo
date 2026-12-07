@@ -1,245 +1,283 @@
-import "outbox"
-import "../providers/archived_stream"
-import "../providers/json_access"
+Use "outbox".
+Use "../providers/archived_stream".
+Use "../providers/json_access".
 
 # Private mailbox cache plus immutable source versions. A sync page is staged
 # durably, then each affected message is fetched without additional model turns.
 # Only after every fetch commits may the page/history checkpoint advance.
-define gmail_sync_schema with database as Int returning Int:
-    return sql_execute(database and "CREATE TABLE IF NOT EXISTS echo_mail_sync(account TEXT PRIMARY KEY REFERENCES echo_mail_accounts(identity),epoch INTEGER NOT NULL,mode TEXT NOT NULL CHECK(mode IN ('full','history','idle','full-required')),cursor TEXT NOT NULL,page TEXT NOT NULL DEFAULT '',pending_page TEXT NOT NULL DEFAULT '',pending_cursor TEXT NOT NULL DEFAULT '',applying INTEGER NOT NULL DEFAULT 0 CHECK(applying IN (0,1))); CREATE TABLE IF NOT EXISTS echo_mail_sync_work(account TEXT NOT NULL REFERENCES echo_mail_sync(account),message_id TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0 CHECK(done IN (0,1)),PRIMARY KEY(account,message_id)); CREATE TABLE IF NOT EXISTS echo_mail_sync_receipts(account TEXT NOT NULL,epoch INTEGER NOT NULL,mode TEXT NOT NULL,page TEXT NOT NULL,body TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(account,epoch,mode,page)); CREATE TABLE IF NOT EXISTS echo_mail_message_versions(sequence INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,message_id TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('stored','missing')),body TEXT NOT NULL,digest TEXT NOT NULL); CREATE TABLE IF NOT EXISTS echo_mail_cache(account TEXT NOT NULL,message_id TEXT NOT NULL,version INTEGER NOT NULL REFERENCES echo_mail_message_versions(sequence),epoch INTEGER NOT NULL,PRIMARY KEY(account,message_id)); CREATE TRIGGER IF NOT EXISTS echo_mail_versions_no_update BEFORE UPDATE ON echo_mail_message_versions BEGIN SELECT RAISE(ABORT,'Mail source versions are immutable'); END; CREATE TRIGGER IF NOT EXISTS echo_mail_versions_no_delete BEFORE DELETE ON echo_mail_message_versions BEGIN SELECT RAISE(ABORT,'Mail source versions are immutable'); END; CREATE TRIGGER IF NOT EXISTS echo_mail_sync_receipts_no_update BEFORE UPDATE ON echo_mail_sync_receipts BEGIN SELECT RAISE(ABORT,'Mail sync receipts are immutable'); END; CREATE TRIGGER IF NOT EXISTS echo_mail_sync_receipts_no_delete BEFORE DELETE ON echo_mail_sync_receipts BEGIN SELECT RAISE(ABORT,'Mail sync receipts are immutable'); END;")
+To gmail_sync_schema with database (Number) returning Number.
+Give back sql_execute(database, "CREATE TABLE IF NOT EXISTS echo_mail_sync(account TEXT PRIMARY KEY REFERENCES echo_mail_accounts(identity),epoch INTEGER NOT NULL,mode TEXT NOT NULL CHECK(mode IN ('full','history','idle','full-required')),cursor TEXT NOT NULL,page TEXT NOT NULL DEFAULT '',pending_page TEXT NOT NULL DEFAULT '',pending_cursor TEXT NOT NULL DEFAULT '',applying INTEGER NOT NULL DEFAULT 0 CHECK(applying IN (0,1))); CREATE TABLE IF NOT EXISTS echo_mail_sync_work(account TEXT NOT NULL REFERENCES echo_mail_sync(account),message_id TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0 CHECK(done IN (0,1)),PRIMARY KEY(account,message_id)); CREATE TABLE IF NOT EXISTS echo_mail_sync_receipts(account TEXT NOT NULL,epoch INTEGER NOT NULL,mode TEXT NOT NULL,page TEXT NOT NULL,body TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(account,epoch,mode,page)); CREATE TABLE IF NOT EXISTS echo_mail_message_versions(sequence INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,message_id TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('stored','missing')),body TEXT NOT NULL,digest TEXT NOT NULL); CREATE TABLE IF NOT EXISTS echo_mail_cache(account TEXT NOT NULL,message_id TEXT NOT NULL,version INTEGER NOT NULL REFERENCES echo_mail_message_versions(sequence),epoch INTEGER NOT NULL,PRIMARY KEY(account,message_id)); CREATE TRIGGER IF NOT EXISTS echo_mail_versions_no_update BEFORE UPDATE ON echo_mail_message_versions BEGIN SELECT RAISE(ABORT,'Mail source versions are immutable'); END; CREATE TRIGGER IF NOT EXISTS echo_mail_versions_no_delete BEFORE DELETE ON echo_mail_message_versions BEGIN SELECT RAISE(ABORT,'Mail source versions are immutable'); END; CREATE TRIGGER IF NOT EXISTS echo_mail_sync_receipts_no_update BEFORE UPDATE ON echo_mail_sync_receipts BEGIN SELECT RAISE(ABORT,'Mail sync receipts are immutable'); END; CREATE TRIGGER IF NOT EXISTS echo_mail_sync_receipts_no_delete BEFORE DELETE ON echo_mail_sync_receipts BEGIN SELECT RAISE(ABORT,'Mail sync receipts are immutable'); END;").
+Done.
 
-define gmail_history_valid with value as Str returning Int:
-    set size to string_length(value)
-    if size < 1 or else size > 20 or else (size > 1 and also get_character(value and 0) equals 48):
-        return 0
-    set index to 0
-    set compared to 0
-    repeat while index < size:
-        set code to get_character(value and index)
-        if code < 48 or else code > 57:
-            return 0
-        if size equals 20 and also compared equals 0:
-            set upper to get_character("18446744073709551615" and index)
-            if code > upper:
-                return 0
-            if code < upper:
-                set compared to 1
-        set index to index + 1
-    return 1
+To gmail_history_valid with value (Text) returning Number.
+Let size be the length of value.
+If size is less than 1 or size is greater than 20 or size is greater than 1 and get_character(value, 0) is 48.
+Give back 0.
+Done.
+Let index be 0.
+Let compared be 0.
+Repeat while index is less than size.
+Let code be get_character(value, index).
+If code is less than 48 or code is greater than 57, give back 0.
+If size is 20 and compared is 0.
+Let upper be get_character("18446744073709551615", index).
+If code is greater than upper, give back 0.
+If code is less than upper, change compared to 1.
+Done.
+Increase index by 1.
+Done.
+Give back 1.
+Done.
 
-define gmail_sync_state with database as Int and account as Str returning List:
-    return history_collect_one(checkpoint_prepare(database and "SELECT CAST(epoch AS TEXT),mode,cursor,page,CAST(applying AS TEXT),pending_page,pending_cursor FROM echo_mail_sync WHERE account=?1;" and [account]))
+To gmail_sync_state with database (Number) and account (Text) returning List.
+Give back history_collect_one(checkpoint_prepare(database, "SELECT CAST(epoch AS TEXT),mode,cursor,page,CAST(applying AS TEXT),pending_page,pending_cursor FROM echo_mail_sync WHERE account=?1;", [account])).
+Done.
 
 # baseline is observed from getProfile BEFORE listing messages, so changes
 # during a full scan are caught by subsequent history replay from that point.
-define gmail_sync_begin with database as Int and account as Str and baseline as Str returning Str:
-    if gmail_history_valid(baseline) equals 0:
-        return "invalid-history-cursor"
-    if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-        return "database-busy"
-    set state to gmail_sync_state(database and account)
-    if archive_list_text(state and 0) equals "found" and also not (archive_list_text(state and 2) equals "full-required"):
-        set ignored to archive_rollback(database)
-        return "sync-already-started"
-    if not (archive_list_text(state and 0) equals "found" or else archive_list_text(state and 0) equals "end"):
-        set ignored to archive_rollback(database)
-        return "database-error"
-    if archive_finish(checkpoint_prepare(database and "INSERT INTO echo_mail_sync(account,epoch,mode,cursor) VALUES(?1,1,'full',?2) ON CONFLICT(account) DO UPDATE SET epoch=epoch+1,mode='full',cursor=excluded.cursor,page='',pending_page='',pending_cursor='',applying=0;" and [account,baseline]) and 101) is not equal to 0 or else archive_finish(checkpoint_prepare(database and "DELETE FROM echo_mail_sync_work WHERE account=?1;" and [account]) and 101) is not equal to 0 or else sql_execute(database and "COMMIT;") is not equal to 0:
-        set ignored to archive_rollback(database)
-        return "database-error"
-    return "started"
+To gmail_sync_begin with database (Number), account (Text), and baseline (Text) returning Text.
+If gmail_history_valid(baseline) is 0, give back "invalid-history-cursor".
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0, give back "database-busy".
+Let state be gmail_sync_state(database, account).
+If archive_list_text(state, 0) is "found" and not (archive_list_text(state, 2) is "full-required").
+Let ignored be archive_rollback(database).
+Give back "sync-already-started".
+Done.
+If not (archive_list_text(state, 0) is "found" or else archive_list_text(state, 0) is "end").
+Let ignored be archive_rollback(database).
+Give back "database-error".
+Done.
+If archive_finish(checkpoint_prepare(database, "INSERT INTO echo_mail_sync(account,epoch,mode,cursor) VALUES(?1,1,'full',?2) ON CONFLICT(account) DO UPDATE SET epoch=epoch+1,mode='full',cursor=excluded.cursor,page='',pending_page='',pending_cursor='',applying=0;", [account, baseline]), 101) is not 0 or archive_finish(checkpoint_prepare(database, "DELETE FROM echo_mail_sync_work WHERE account=?1;", [account]), 101) is not 0 or sql_execute(database, "COMMIT;") is not 0.
+Let ignored be archive_rollback(database).
+Give back "database-error".
+Done.
+Give back "started".
+Done.
 
 # Message IDs are deduplicated by the work table. History messages is the
 # server's changed-message collection; typed changes are also read explicitly.
-define gmail_sync_ids with tokens as List and array as Int and nested as Int and ids as List returning Int:
-    if array equals -1:
-        return 1
-    if not (provider_kind(tokens and array) equals "["):
-        return 0
-    for each entry in provider_items(tokens and array):
-        set message to entry
-        if nested:
-            set message to provider_member(tokens and entry and "message")
-        set field to provider_member(tokens and message and "id")
-        if not (provider_kind(tokens and field) equals "string") or else string_length(provider_value(tokens and field)) equals 0:
-            return 0
-        set added to append_list(ids and provider_value(tokens and field))
-    return 1
+To gmail_sync_ids with tokens (List), array (Number), nested (Number), and ids (List) returning Number.
+If array is -1, give back 1.
+If not (provider_kind(tokens, array) is "["), give back 0.
+For each entry in provider_items(tokens, array).
+Let message be entry.
+If nested, change message to provider_member(tokens, entry, "message").
+Let field be provider_member(tokens, message, "id").
+If not (provider_kind(tokens, field) is "string") or the length of provider_value(tokens, field) is 0.
+Give back 0.
+Done.
+Let added be append_list(ids, provider_value(tokens, field)).
+Done.
+Give back 1.
+Done.
 
-define gmail_sync_stage with database as Int and account as Str and epoch as Str and mode as Str and page as Str and body as Str returning Str:
-    set tokens to provider_json_tokens(body)
-    if tokens equals 0 or else provider_unique_objects(tokens) equals 0 or else not (provider_kind(tokens and 0) equals "{") or else not (mode equals "full" or else mode equals "history"):
-        return "invalid-sync-page"
-    set next_field to provider_member(tokens and 0 and "nextPageToken")
-    if next_field >= 0 and also not (provider_kind(tokens and next_field) equals "string"):
-        return "invalid-sync-page"
-    set next_page to provider_value(tokens and next_field)
-    set target to ""
-    set ids to create_list()
-    if mode equals "full":
-        if gmail_sync_ids(tokens and provider_member(tokens and 0 and "messages") and 0 and ids) equals 0:
-            return "invalid-sync-page"
-    else:
-        set target to provider_value(tokens and provider_member(tokens and 0 and "historyId"))
-        if not (provider_kind(tokens and provider_member(tokens and 0 and "historyId")) equals "string") or else gmail_history_valid(target) equals 0:
-            return "invalid-sync-page"
-        set history to provider_member(tokens and 0 and "history")
-        if history >= 0:
-            if not (provider_kind(tokens and history) equals "["):
-                return "invalid-sync-page"
-            for each record in provider_items(tokens and history):
-                if gmail_sync_ids(tokens and provider_member(tokens and record and "messages") and 0 and ids) equals 0:
-                    return "invalid-sync-page"
-                for each kind in ["messagesAdded","messagesDeleted","labelsAdded","labelsRemoved"]:
-                    if gmail_sync_ids(tokens and provider_member(tokens and record and ptr_to_str(kind)) and 1 and ids) equals 0:
-                        return "invalid-sync-page"
-    if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-        return "database-busy"
-    set state to gmail_sync_state(database and account)
-    if not (archive_list_text(state and 0) equals "found") or else not (archive_list_text(state and 1) equals epoch) or else not (archive_list_text(state and 2) equals mode) or else not (archive_list_text(state and 4) equals page):
-        set ignored to archive_rollback(database)
-        return "stale-sync-page"
-    if mode equals "history" and also gmail_history_not_before(target and archive_list_text(state and 3)) equals 0:
-        set ignored to archive_rollback(database)
-        return "regressed-history-cursor"
-    set prior to history_collect_one(checkpoint_prepare(database and "SELECT digest FROM echo_mail_sync_receipts WHERE account=?1 AND epoch=CAST(?2 AS INTEGER) AND mode=?3 AND page=?4;" and [account,epoch,mode,page]))
-    if archive_list_text(state and 5) equals "1":
-        set ignored to archive_rollback(database)
-        if archive_list_text(prior and 0) equals "found" and also archive_list_text(prior and 1) equals ep_sha256(body):
-            return "staged"
-        return "sync-page-conflict"
-    if archive_finish(checkpoint_prepare(database and "INSERT INTO echo_mail_sync_receipts(account,epoch,mode,page,body,digest) VALUES(?1,CAST(?2 AS INTEGER),?3,?4,?5,?6);" and [account,epoch,mode,page,body,ep_sha256(body)]) and 101) is not equal to 0:
-        set ignored to archive_rollback(database)
-        return "database-error"
-    for each identity in ids:
-        if archive_finish(checkpoint_prepare(database and "INSERT OR IGNORE INTO echo_mail_sync_work(account,message_id) VALUES(?1,?2);" and [account,ptr_to_str(identity)]) and 101) is not equal to 0:
-            set ignored to archive_rollback(database)
-            return "database-error"
-    if archive_finish(checkpoint_prepare(database and "UPDATE echo_mail_sync SET applying=1,pending_page=?2,pending_cursor=?3 WHERE account=?1;" and [account,next_page,target]) and 101) is not equal to 0 or else sql_execute(database and "COMMIT;") is not equal to 0:
-        set ignored to archive_rollback(database)
-        return "database-error"
-    return "staged"
+To gmail_sync_stage with database (Number), account (Text), epoch (Text), mode (Text), page (Text), and body (Text) returning Text.
+Let tokens be provider_json_tokens(body).
+If tokens is 0 or provider_unique_objects(tokens) is 0 or not (provider_kind(tokens, 0) is "{") or not (mode is "full" or else mode is "history").
+Give back "invalid-sync-page".
+Done.
+Let next_field be provider_member(tokens, 0, "nextPageToken").
+If next_field is at least 0 and not (provider_kind(tokens, next_field) is "string").
+Give back "invalid-sync-page".
+Done.
+Let next_page be provider_value(tokens, next_field).
+Let target be "".
+Let ids be an empty list.
+If mode is "full":
+    If gmail_sync_ids(tokens, provider_member(tokens, 0, "messages"), 0, ids) is 0.
+    Give back "invalid-sync-page".
+    Done.
+Otherwise:
+    Change target to provider_value(tokens, provider_member(tokens, 0, "historyId")).
+    If not (provider_kind(tokens, provider_member(tokens, 0, "historyId")) is "string") or gmail_history_valid(target) is 0.
+    Give back "invalid-sync-page".
+    Done.
+    Let history be provider_member(tokens, 0, "history").
+    If history is at least 0.
+    If not (provider_kind(tokens, history) is "["), give back "invalid-sync-page".
+    For each record in provider_items(tokens, history).
+    If gmail_sync_ids(tokens, provider_member(tokens, record, "messages"), 0, ids) is 0.
+    Give back "invalid-sync-page".
+    Done.
+    For each kind in ["messagesAdded", "messagesDeleted", "labelsAdded", "labelsRemoved"].
+    If gmail_sync_ids(tokens, provider_member(tokens, record, ptr_to_str(kind)), 1, ids) is 0.
+    Give back "invalid-sync-page".
+    Done.
+    Done.
+    Done.
+    Done.
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0, give back "database-busy".
+Let state be gmail_sync_state(database, account).
+If not (archive_list_text(state, 0) is "found") or not (archive_list_text(state, 1) is epoch) or not (archive_list_text(state, 2) is mode) or not (archive_list_text(state, 4) is page).
+Let ignored be archive_rollback(database).
+Give back "stale-sync-page".
+Done.
+If mode is "history" and gmail_history_not_before(target, archive_list_text(state, 3)) is 0.
+Let ignored be archive_rollback(database).
+Give back "regressed-history-cursor".
+Done.
+Let prior be history_collect_one(checkpoint_prepare(database, "SELECT digest FROM echo_mail_sync_receipts WHERE account=?1 AND epoch=CAST(?2 AS INTEGER) AND mode=?3 AND page=?4;", [account, epoch, mode, page])).
+If archive_list_text(state, 5) is "1".
+Let ignored be archive_rollback(database).
+If archive_list_text(prior, 0) is "found" and archive_list_text(prior, 1) is ep_sha256(body).
+Give back "staged".
+Done.
+Give back "sync-page-conflict".
+Done.
+If archive_finish(checkpoint_prepare(database, "INSERT INTO echo_mail_sync_receipts(account,epoch,mode,page,body,digest) VALUES(?1,CAST(?2 AS INTEGER),?3,?4,?5,?6);", [account, epoch, mode, page, body, ep_sha256(body)]), 101) is not 0.
+Let ignored be archive_rollback(database).
+Give back "database-error".
+Done.
+For each identity in ids.
+If archive_finish(checkpoint_prepare(database, "INSERT OR IGNORE INTO echo_mail_sync_work(account,message_id) VALUES(?1,?2);", [account, ptr_to_str(identity)]), 101) is not 0.
+Let ignored be archive_rollback(database).
+Give back "database-error".
+Done.
+Done.
+If archive_finish(checkpoint_prepare(database, "UPDATE echo_mail_sync SET applying=1,pending_page=?2,pending_cursor=?3 WHERE account=?1;", [account, next_page, target]), 101) is not 0 or sql_execute(database, "COMMIT;") is not 0.
+Let ignored be archive_rollback(database).
+Give back "database-error".
+Done.
+Give back "staged".
+Done.
 
 # Only successful full message fetches or definite message-not-found responses
 # complete work. Network/auth failures leave the durable work pending.
-define gmail_sync_message with database as Int and account as Str and epoch as Str and mode as Str and page as Str and message_id as Str and code as Int and body as Str returning Str:
-    set message_state to "missing"
-    if code equals 200:
-        set tokens to provider_json_tokens(body)
-        if tokens equals 0 or else provider_unique_objects(tokens) equals 0 or else not (provider_kind(tokens and 0) equals "{") or else not (provider_value(tokens and provider_member(tokens and 0 and "id")) equals message_id):
-            return "invalid-message-result"
-        set message_state to "stored"
-    else if code is not equal to 404:
-        return "fetch-not-complete"
-    if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-        return "database-busy"
-    set state to gmail_sync_state(database and account)
-    set work to history_collect_one(checkpoint_prepare(database and "SELECT CAST(done AS TEXT) FROM echo_mail_sync_work WHERE account=?1 AND message_id=?2;" and [account,message_id]))
-    if not (archive_list_text(state and 0) equals "found") or else not (archive_list_text(state and 1) equals epoch) or else not (archive_list_text(state and 2) equals mode) or else not (archive_list_text(state and 4) equals page) or else not (archive_list_text(state and 5) equals "1") or else not (archive_list_text(work and 0) equals "found"):
-        set ignored to archive_rollback(database)
-        return "stale-message-result"
-    if archive_list_text(work and 1) equals "1":
-        set ignored to archive_rollback(database)
-        return "work-already-complete"
-    if archive_finish(checkpoint_prepare(database and "INSERT INTO echo_mail_message_versions(account,message_id,state,body,digest) VALUES(?1,?2,?3,?4,?5);" and [account,message_id,message_state,body,ep_sha256(body)]) and 101) is not equal to 0 or else archive_finish(checkpoint_prepare(database and "INSERT INTO echo_mail_cache(account,message_id,version,epoch) VALUES(?1,?2,last_insert_rowid(),CAST(?3 AS INTEGER)) ON CONFLICT(account,message_id) DO UPDATE SET version=excluded.version,epoch=excluded.epoch;" and [account,message_id,epoch]) and 101) is not equal to 0 or else archive_finish(checkpoint_prepare(database and "UPDATE echo_mail_sync_work SET done=1 WHERE account=?1 AND message_id=?2;" and [account,message_id]) and 101) is not equal to 0 or else sql_execute(database and "COMMIT;") is not equal to 0:
-        set ignored to archive_rollback(database)
-        return "database-error"
-    return "stored"
+To gmail_sync_message with database (Number), account (Text), epoch (Text), mode (Text), page (Text), message_id (Text), code (Number), and body (Text) returning Text.
+Let message_state be "missing".
+If code is 200.
+Let tokens be provider_json_tokens(body).
+If tokens is 0 or provider_unique_objects(tokens) is 0 or not (provider_kind(tokens, 0) is "{") or not (provider_value(tokens, provider_member(tokens, 0, "id")) is message_id).
+Give back "invalid-message-result".
+Done.
+Change message_state to "stored".
+Otherwise if code is not 404, give back "fetch-not-complete".
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0, give back "database-busy".
+Let state be gmail_sync_state(database, account).
+Let work be history_collect_one(checkpoint_prepare(database, "SELECT CAST(done AS TEXT) FROM echo_mail_sync_work WHERE account=?1 AND message_id=?2;", [account, message_id])).
+If not (archive_list_text(state, 0) is "found") or not (archive_list_text(state, 1) is epoch) or not (archive_list_text(state, 2) is mode) or not (archive_list_text(state, 4) is page) or not (archive_list_text(state, 5) is "1") or not (archive_list_text(work, 0) is "found").
+Let ignored be archive_rollback(database).
+Give back "stale-message-result".
+Done.
+If archive_list_text(work, 1) is "1".
+Let ignored be archive_rollback(database).
+Give back "work-already-complete".
+Done.
+If archive_finish(checkpoint_prepare(database, "INSERT INTO echo_mail_message_versions(account,message_id,state,body,digest) VALUES(?1,?2,?3,?4,?5);", [account, message_id, message_state, body, ep_sha256(body)]), 101) is not 0 or archive_finish(checkpoint_prepare(database, "INSERT INTO echo_mail_cache(account,message_id,version,epoch) VALUES(?1,?2,last_insert_rowid(),CAST(?3 AS INTEGER)) ON CONFLICT(account,message_id) DO UPDATE SET version=excluded.version,epoch=excluded.epoch;", [account, message_id, epoch]), 101) is not 0 or archive_finish(checkpoint_prepare(database, "UPDATE echo_mail_sync_work SET done=1 WHERE account=?1 AND message_id=?2;", [account, message_id]), 101) is not 0 or sql_execute(database, "COMMIT;") is not 0.
+Let ignored be archive_rollback(database).
+Give back "database-error".
+Done.
+Give back "stored".
+Done.
 
-define gmail_sync_advance with database as Int and account as Str and epoch as Str and mode as Str and page as Str returning Str:
-    if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-        return "database-busy"
-    set state to gmail_sync_state(database and account)
-    set pending to history_collect_one(checkpoint_prepare(database and "SELECT message_id FROM echo_mail_sync_work WHERE account=?1 AND done=0 LIMIT 1;" and [account]))
-    if not (archive_list_text(state and 0) equals "found") or else not (archive_list_text(state and 1) equals epoch) or else not (archive_list_text(state and 2) equals mode) or else not (archive_list_text(state and 4) equals page) or else not (archive_list_text(state and 5) equals "1"):
-        set ignored to archive_rollback(database)
-        return "stale-sync-page"
-    if not (archive_list_text(pending and 0) equals "end"):
-        set ignored to archive_rollback(database)
-        return "messages-pending"
-    set next_page to archive_list_text(state and 6)
-    set next_mode to mode
-    set cursor to archive_list_text(state and 3)
-    if string_length(next_page) equals 0:
-        if mode equals "full":
-            # Missing from a completed full inventory: retain prior originals
-            # and add tombstones. Replay changes from the pre-scan baseline.
-            if archive_finish(checkpoint_prepare(database and "INSERT INTO echo_mail_message_versions(account,message_id,state,body,digest) SELECT c.account,c.message_id,'missing','',?3 FROM echo_mail_cache c JOIN echo_mail_message_versions v ON v.sequence=c.version WHERE c.account=?1 AND c.epoch!=CAST(?2 AS INTEGER) AND v.state!='missing';" and [account,epoch,ep_sha256("")]) and 101) is not equal to 0 or else archive_finish(checkpoint_prepare(database and "UPDATE echo_mail_cache SET version=(SELECT MAX(sequence) FROM echo_mail_message_versions v WHERE v.account=echo_mail_cache.account AND v.message_id=echo_mail_cache.message_id),epoch=CAST(?2 AS INTEGER) WHERE account=?1 AND epoch!=CAST(?2 AS INTEGER);" and [account,epoch]) and 101) is not equal to 0:
-                set ignored to archive_rollback(database)
-                return "database-error"
-            set next_mode to "history"
-        else:
-            set cursor to archive_list_text(state and 7)
-            set next_mode to "idle"
-    if archive_finish(checkpoint_prepare(database and "DELETE FROM echo_mail_sync_work WHERE account=?1;" and [account]) and 101) is not equal to 0 or else archive_finish(checkpoint_prepare(database and "UPDATE echo_mail_sync SET mode=?2,cursor=?3,page=?4,pending_page='',pending_cursor='',applying=0 WHERE account=?1;" and [account,next_mode,cursor,next_page]) and 101) is not equal to 0 or else sql_execute(database and "COMMIT;") is not equal to 0:
-        set ignored to archive_rollback(database)
-        return "database-error"
-    return next_mode
+To gmail_sync_advance with database (Number), account (Text), epoch (Text), mode (Text), and page (Text) returning Text.
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0, give back "database-busy".
+Let state be gmail_sync_state(database, account).
+Let pending be history_collect_one(checkpoint_prepare(database, "SELECT message_id FROM echo_mail_sync_work WHERE account=?1 AND done=0 LIMIT 1;", [account])).
+If not (archive_list_text(state, 0) is "found") or not (archive_list_text(state, 1) is epoch) or not (archive_list_text(state, 2) is mode) or not (archive_list_text(state, 4) is page) or not (archive_list_text(state, 5) is "1").
+Let ignored be archive_rollback(database).
+Give back "stale-sync-page".
+Done.
+If not (archive_list_text(pending, 0) is "end").
+Let ignored be archive_rollback(database).
+Give back "messages-pending".
+Done.
+Let next_page be archive_list_text(state, 6).
+Let next_mode be mode.
+Let cursor be archive_list_text(state, 3).
+If the length of next_page is 0.
+If mode is "full".
+If archive_finish(checkpoint_prepare(database, "INSERT INTO echo_mail_message_versions(account,message_id,state,body,digest) SELECT c.account,c.message_id,'missing','',?3 FROM echo_mail_cache c JOIN echo_mail_message_versions v ON v.sequence=c.version WHERE c.account=?1 AND c.epoch!=CAST(?2 AS INTEGER) AND v.state!='missing';", [account, epoch, ep_sha256("")]), 101) is not 0 or archive_finish(checkpoint_prepare(database, "UPDATE echo_mail_cache SET version=(SELECT MAX(sequence) FROM echo_mail_message_versions v WHERE v.account=echo_mail_cache.account AND v.message_id=echo_mail_cache.message_id),epoch=CAST(?2 AS INTEGER) WHERE account=?1 AND epoch!=CAST(?2 AS INTEGER);", [account, epoch]), 101) is not 0.
+Let ignored be archive_rollback(database).
+Give back "database-error".
+Done.
+Change next_mode to "history".
+Otherwise.
+Change cursor to archive_list_text(state, 7).
+Change next_mode to "idle".
+Done.
+Done.
+If archive_finish(checkpoint_prepare(database, "DELETE FROM echo_mail_sync_work WHERE account=?1;", [account]), 101) is not 0 or archive_finish(checkpoint_prepare(database, "UPDATE echo_mail_sync SET mode=?2,cursor=?3,page=?4,pending_page='',pending_cursor='',applying=0 WHERE account=?1;", [account, next_mode, cursor, next_page]), 101) is not 0 or sql_execute(database, "COMMIT;") is not 0.
+Let ignored be archive_rollback(database).
+Give back "database-error".
+Done.
+Give back next_mode.
+Done.
 
-define gmail_sync_poll with database as Int and account as Str returning Str:
-    if archive_finish(checkpoint_prepare(database and "UPDATE echo_mail_sync SET epoch=epoch+1,mode='history' WHERE account=?1 AND mode='idle' AND applying=0;" and [account]) and 101) is not equal to 0:
-        return "database-error"
-    return "scheduled"
+To gmail_sync_poll with database (Number) and account (Text) returning Text.
+If archive_finish(checkpoint_prepare(database, "UPDATE echo_mail_sync SET epoch=epoch+1,mode='history' WHERE account=?1 AND mode='idle' AND applying=0;", [account]), 101) is not 0.
+Give back "database-error".
+Done.
+Give back "scheduled".
+Done.
 
 # A 404 on history.list means its old cursor is unavailable. Do not erase
 # cached mail or pretend the mailbox is empty; request a new profile baseline.
-define gmail_sync_history_expired with database as Int and account as Str and epoch as Str and page as Str returning Str:
-    if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-        return "database-busy"
-    set state to gmail_sync_state(database and account)
-    if not (archive_list_text(state and 0) equals "found") or else not (archive_list_text(state and 1) equals epoch) or else not (archive_list_text(state and 2) equals "history") or else not (archive_list_text(state and 4) equals page) or else not (archive_list_text(state and 5) equals "0"):
-        set ignored to archive_rollback(database)
-        return "stale-sync-page"
-    if archive_finish(checkpoint_prepare(database and "UPDATE echo_mail_sync SET mode='full-required' WHERE account=?1;" and [account]) and 101) is not equal to 0 or else sql_execute(database and "COMMIT;") is not equal to 0:
-        set ignored to archive_rollback(database)
-        return "database-error"
-    return "full-required"
+To gmail_sync_history_expired with database (Number), account (Text), epoch (Text), and page (Text) returning Text.
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0, give back "database-busy".
+Let state be gmail_sync_state(database, account).
+If not (archive_list_text(state, 0) is "found") or not (archive_list_text(state, 1) is epoch) or not (archive_list_text(state, 2) is "history") or not (archive_list_text(state, 4) is page) or not (archive_list_text(state, 5) is "0").
+Let ignored be archive_rollback(database).
+Give back "stale-sync-page".
+Done.
+If archive_finish(checkpoint_prepare(database, "UPDATE echo_mail_sync SET mode='full-required' WHERE account=?1;", [account]), 101) is not 0 or sql_execute(database, "COMMIT;") is not 0.
+Let ignored be archive_rollback(database).
+Give back "database-error".
+Done.
+Give back "full-required".
+Done.
 
 # This is a host worker plan, not an agent-facing message-by-message loop.
 # Result fields: disposition, API operation, parameters, epoch, mode, page.
-define gmail_sync_next with database as Int and account as Str returning List:
-    set state to gmail_sync_state(database and account)
-    if archive_list_text(state and 0) equals "end" or else archive_list_text(state and 2) equals "full-required":
-        return ["request","getProfile","{}","","full-required",""]
-    if not (archive_list_text(state and 0) equals "found"):
-        return ["database-error"]
-    set epoch to archive_list_text(state and 1)
-    set mode to archive_list_text(state and 2)
-    set page to archive_list_text(state and 4)
-    if mode equals "idle":
-        return ["idle"]
-    if archive_list_text(state and 5) equals "1":
-        set work to history_collect_one(checkpoint_prepare(database and "SELECT message_id FROM echo_mail_sync_work WHERE account=?1 AND done=0 ORDER BY message_id LIMIT 1;" and [account]))
-        if archive_list_text(work and 0) equals "end":
-            return ["advance","","",epoch,mode,page]
-        if not (archive_list_text(work and 0) equals "found"):
-            return ["database-error"]
-        set parameters to concat("{\"id\":" and concat(provider_quote(archive_list_text(work and 1)) and ",\"format\":\"full\"}"))
-        return ["request","messages.get",parameters,epoch,mode,page]
-    set parameters to "{\"maxResults\":500"
-    set operation to "messages.list"
-    if mode equals "full":
-        set parameters to concat(parameters and ",\"includeSpamTrash\":true")
-    else:
-        set operation to "history.list"
-        set parameters to concat(parameters and concat(",\"startHistoryId\":" and provider_quote(archive_list_text(state and 3))))
-    if string_length(page) > 0:
-        set parameters to concat(parameters and concat(",\"pageToken\":" and provider_quote(page)))
-    set parameters to concat(parameters and "}")
-    return ["request",operation,parameters,epoch,mode,page]
+To gmail_sync_next with database (Number) and account (Text) returning List.
+Let state be gmail_sync_state(database, account).
+If archive_list_text(state, 0) is "end" or archive_list_text(state, 2) is "full-required".
+Give back ["request", "getProfile", "{}", "", "full-required", ""].
+Done.
+If not (archive_list_text(state, 0) is "found"), give back ["database-error"].
+Let epoch be archive_list_text(state, 1).
+Let mode be archive_list_text(state, 2).
+Let page be archive_list_text(state, 4).
+If mode is "idle", give back ["idle"].
+If archive_list_text(state, 5) is "1".
+Let work be history_collect_one(checkpoint_prepare(database, "SELECT message_id FROM echo_mail_sync_work WHERE account=?1 AND done=0 ORDER BY message_id LIMIT 1;", [account])).
+If archive_list_text(work, 0) is "end".
+Give back ["advance", "", "", epoch, mode, page].
+Done.
+If not (archive_list_text(work, 0) is "found"), give back ["database-error"].
+Let parameters be "{\"id\":" joined with (provider_quote(archive_list_text(work, 1)) joined with ",\"format\":\"full\"}").
+Give back ["request", "messages.get", parameters, epoch, mode, page].
+Done.
+Let parameters be "{\"maxResults\":500".
+Let operation be "messages.list".
+If mode is "full".
+Change parameters to parameters joined with ",\"includeSpamTrash\":true".
+Otherwise.
+Change operation to "history.list".
+Change parameters to parameters joined with (",\"startHistoryId\":" joined with provider_quote(archive_list_text(state, 3))).
+Done.
+If the length of page is greater than 0.
+Change parameters to parameters joined with (",\"pageToken\":" joined with provider_quote(page)).
+Done.
+Change parameters to parameters joined with "}".
+Give back ["request", operation, parameters, epoch, mode, page].
+Done.
 
 # Compare unsigned decimal history identifiers without conversion to signed
 # machine integers and without assuming contiguous or fixed-increment IDs.
-define gmail_history_not_before with candidate as Str and baseline as Str returning Int:
-    if gmail_history_valid(candidate) equals 0 or else gmail_history_valid(baseline) equals 0:
-        return 0
-    if string_length(candidate) is not equal to string_length(baseline):
-        return string_length(candidate) > string_length(baseline)
-    set index to 0
-    repeat while index < string_length(candidate):
-        set left to get_character(candidate and index)
-        set right to get_character(baseline and index)
-        if left is not equal to right:
-            return left > right
-        set index to index + 1
-    return 1
+To gmail_history_not_before with candidate (Text) and baseline (Text) returning Number.
+If gmail_history_valid(candidate) is 0 or gmail_history_valid(baseline) is 0.
+Give back 0.
+Done.
+If the length of candidate is not the length of baseline.
+Give back the length of candidate is greater than the length of baseline.
+Done.
+Let index be 0.
+Repeat while index is less than the length of candidate.
+Let left be get_character(candidate, index).
+Let right be get_character(baseline, index).
+If left is not right, give back left is greater than right.
+Increase index by 1.
+Done.
+Give back 1.
+Done.

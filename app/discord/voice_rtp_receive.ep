@@ -1,104 +1,113 @@
-import "os"
-import "../archive/history"
-import "voice_packet_encryption"
+Use "os".
+Use "../archive/history".
+Use "voice_packet_encryption".
 
 # Borrowed UDP packet; structural validation grants no permission or identity.
 # rtpsize leaves the fixed RTP header, CSRCs and extension preamble clear and
 # authenticates them as associated data. Extension contents remain encrypted.
 # Result: header bytes, extension bytes, padding flag, sequence, timestamp, SSRC.
-define discord_voice_rtp_parse with pointer as Int and count as Int returning List:
-    if pointer equals 0 or else count < 33 or else count > 65507:
-        return 0
-    set flags to peek_byte(pointer and 0)
-    if flags / 64 is not equal to 2 or else peek_byte(pointer and 1) modulo 128 is not equal to 120:
-        return 0
-    set header_bytes to 12 + (flags modulo 16) * 4
-    set extension_bytes to 0
-    if (flags / 16) modulo 2 equals 1:
-        if count <= header_bytes + 24:
-            return 0
-        set extension_bytes to discord_voice_u16(pointer and header_bytes + 2) * 4
-        set header_bytes to header_bytes + 4
-    if count <= header_bytes + 20 + extension_bytes:
-        return 0
-    set ssrc to discord_voice_u32(pointer and 8)
-    if ssrc equals 0:
-        return 0
-    return [header_bytes,extension_bytes,(flags / 32) modulo 2,discord_voice_u16(pointer and 2),discord_voice_u32(pointer and 4),ssrc]
+To discord_voice_rtp_parse with pointer (Number) and count (Number) returning List.
+If pointer is 0 or count is less than 33 or count is greater than 65507.
+Give back 0.
+Done.
+Let flags be peek_byte(pointer, 0).
+If flags / 64 is not 2 or peek_byte(pointer, 1) % 128 is not 120, give back 0.
+Let header_bytes be 12 + flags % 16 * 4.
+Let extension_bytes be 0.
+If flags / 16 % 2 is 1.
+If count is at most header_bytes + 24, give back 0.
+Change extension_bytes to discord_voice_u16(pointer, header_bytes + 2) * 4.
+Increase header_bytes by 4.
+Done.
+If count is at most header_bytes + 20 + extension_bytes, give back 0.
+Let ssrc be discord_voice_u32(pointer, 8).
+If ssrc is 0, give back 0.
+Give back [header_bytes, extension_bytes, flags / 32 % 2, discord_voice_u16(pointer, 2), discord_voice_u32(pointer, 4), ssrc].
+Done.
 
 # One replay window per authenticated sender SSRC and transport key lifetime.
 # Reordering within 64 counters is allowed once; counters never wrap. RTP
 # sequence wrap does not reset this window. Retire it with the key/identity.
-define discord_voice_replay_new with ssrc as Int returning List:
-    if ssrc < 1 or else ssrc > 4294967295:
-        return 0
-    set slots to create_list()
-    set index to 0
-    repeat while index < 64:
-        set added to append_list(slots and -1)
-        set index to index + 1
-    return [ssrc,-1,slots]
+To discord_voice_replay_new with ssrc (Number) returning List.
+If ssrc is less than 1 or ssrc is greater than 4294967295, give back 0.
+Let slots be an empty list.
+Let index be 0.
+Repeat while index is less than 64.
+Let added be append_list(slots, -1).
+Increase index by 1.
+Done.
+Give back [ssrc, -1, slots].
+Done.
 
-define discord_voice_replay_available with state as List and nonce as Int returning Int:
-    if state equals 0 or else length_list(state) is not equal to 3 or else length_list(get_list(state and 2)) is not equal to 64 or else nonce < 0 or else nonce > 4294967295:
-        return 0
-    if nonce <= get_list(state and 1) - 64:
-        return 0
-    return get_list(get_list(state and 2) and nonce modulo 64) is not equal to nonce
+To discord_voice_replay_available with state (List) and nonce (Number) returning Number.
+If state is 0 or the length of state is not 3 or the length of (the item 2 of state) is not 64 or nonce is less than 0 or nonce is greater than 4294967295.
+Give back 0.
+Done.
+If nonce is at most the item 1 of state - 64, give back 0.
+Give back the item (nonce % 64) of (the item 2 of state) is not nonce.
+Done.
 
 # Call only after authentication and payload validation. Invalid packets never
 # advance the window or suppress a subsequent genuine packet with that counter.
-define discord_voice_replay_commit with state as List and nonce as Int returning Int:
-    if discord_voice_replay_available(state and nonce) equals 0:
-        return 0
-    set changed to set_list(get_list(state and 2) and nonce modulo 64 and nonce)
-    if nonce > get_list(state and 1):
-        set changed to set_list(state and 1 and nonce)
-    return 1
+To discord_voice_replay_commit with state (List) and nonce (Number) returning Number.
+If discord_voice_replay_available(state, nonce) is 0, give back 0.
+Let changed be set_list(the item 2 of state, nonce % 64, nonce).
+If nonce is greater than the item 1 of state.
+Change changed to set_list(state, 1, nonce).
+Done.
+Give back 1.
+Done.
 
 # No DAVE or PCM decoding here. Caller must establish current participant
 # mapping and explicit recording policy before invoking the receive pipeline.
 # Input is borrowed. Successful result owns only the stripped DAVE payload:
 # [rtp-audio, SSRC, sequence, timestamp, blob]. Never accepts plaintext fallback.
-define discord_voice_rtp_unwrap with cipher as List and replay as List and pointer as Int and count as Int returning List:
-    set parsed to discord_voice_rtp_parse(pointer and count)
-    if parsed equals 0:
-        return history_status("invalid-audio-rtp")
-    if replay equals 0 or else length_list(replay) is not equal to 3 or else get_list(replay and 0) is not equal to get_list(parsed and 5):
-        return history_status("audio-identity-mismatch")
-    set nonce to discord_voice_u32(pointer and count - 4)
-    if discord_voice_replay_available(replay and nonce) equals 0:
-        return history_status("audio-replay-denied")
-    set clear to discord_voice_crypto_unwrap(cipher and pointer and count and get_list(parsed and 0))
-    if clear equals 0:
-        return history_status("audio-authentication-failed")
-    set start to get_list(parsed and 1)
-    set end to get_list(clear and 1)
-    if get_list(parsed and 2) equals 1:
-        set padding to peek_byte(get_list(clear and 0) and end - 1)
-        if padding < 1 or else padding >= end - start:
-            set released to discord_voice_blob_release(clear)
-            return history_status("invalid-audio-padding")
-        set end to end - padding
-    if end <= start:
-        set released to discord_voice_blob_release(clear)
-        return history_status("invalid-audio-payload")
-    set output to alloc_bytes(end - start)
-    if output equals 0:
-        set released to discord_voice_blob_release(clear)
-        return history_status("audio-allocation-failed")
-    set index to start
-    repeat while index < end:
-        set copied to poke_byte(output and index - start and peek_byte(get_list(clear and 0) and index))
-        set index to index + 1
-    set released to discord_voice_blob_release(clear)
-    if discord_voice_replay_commit(replay and nonce) equals 0:
-        free_bytes(output)
-        return history_status("audio-replay-denied")
-    set payload to [output,end - start]
-    set result to history_status("rtp-audio")
-    set added to append_list(result and get_list(parsed and 5))
-    set added to append_list(result and get_list(parsed and 3))
-    set added to append_list(result and get_list(parsed and 4))
-    set added to append_list(result and payload)
-    return result
+To discord_voice_rtp_unwrap with cipher (List), replay (List), pointer (Number), and count (Number) returning List.
+Let parsed be discord_voice_rtp_parse(pointer, count).
+If parsed is 0, give back history_status("invalid-audio-rtp").
+If replay is 0 or the length of replay is not 3 or the first item of replay is not the item 5 of parsed.
+Give back history_status("audio-identity-mismatch").
+Done.
+Let nonce be discord_voice_u32(pointer, count - 4).
+If discord_voice_replay_available(replay, nonce) is 0.
+Give back history_status("audio-replay-denied").
+Done.
+Let clear be discord_voice_crypto_unwrap(cipher, pointer, count, the first item of parsed).
+If clear is 0, give back history_status("audio-authentication-failed").
+Let start be the item 1 of parsed.
+Let end be the item 1 of clear.
+If the item 2 of parsed is 1.
+Let padding be peek_byte(the first item of clear, end - 1).
+If padding is less than 1 or padding is at least end - start.
+Let released be discord_voice_blob_release(clear).
+Give back history_status("invalid-audio-padding").
+Done.
+Decrease end by padding.
+Done.
+If end is at most start.
+Let released be discord_voice_blob_release(clear).
+Give back history_status("invalid-audio-payload").
+Done.
+Let output be alloc_bytes(end - start).
+If output is 0.
+Let released be discord_voice_blob_release(clear).
+Give back history_status("audio-allocation-failed").
+Done.
+Let index be start.
+Repeat while index is less than end.
+Let copied be poke_byte(output, index - start, peek_byte(the first item of clear, index)).
+Increase index by 1.
+Done.
+Let released be discord_voice_blob_release(clear).
+If discord_voice_replay_commit(replay, nonce) is 0.
+free_bytes(output).
+Give back history_status("audio-replay-denied").
+Done.
+Let payload be [output, end - start].
+Let result be history_status("rtp-audio").
+Let added be append_list(result, the item 5 of parsed).
+Change added to append_list(result, the item 3 of parsed).
+Change added to append_list(result, the item 4 of parsed).
+Change added to append_list(result, payload).
+Give back result.
+Done.

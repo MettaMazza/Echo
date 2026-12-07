@@ -1,156 +1,166 @@
-import "qualification_plan"
-import "../workspace/sandbox_process"
-import "../workspace/native_process"
-import "../workspace/sandbox_profile"
-import "../archive/file_digest"
+Use "qualification_plan".
+Use "../workspace/sandbox_process".
+Use "../workspace/native_process".
+Use "../workspace/sandbox_profile".
+Use "../archive/file_digest".
 
 # Controller-only runner. No report supplied by the candidate/model is trusted.
 # Each installed check receives the candidate path as its final argument and
 # executes in a sandbox with no private host data or service/network access.
-define qualification_execute with plan as Str and plan_digest as Str and candidate as Str and candidate_digest as Str and workspace as Str and runtime as Str and output_directory as Str returning Str:
-    if qualification_plan_valid(plan and plan_digest) equals 0:
-        return ""
-    set prefix to concat(workspace and "/")
-    if output_directory equals workspace or else (string_length(output_directory) >= string_length(prefix) and ptr_to_str(substring(output_directory and 0 and string_length(prefix))) equals prefix):
-        return ""
-    set original to file_digest_durable(candidate and 65536)
-    if not (archive_list_text(original and 0) equals "verified") or else not (archive_list_text(original and 1) equals candidate_digest):
-        return ""
-    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
-    set directory to workspace_root_open(library and workspace)
-    if directory < 0:
-        set closed to ep_dlclose(library)
-        return ""
-    set tokens to provider_json_tokens(plan)
-    set checks to provider_items(tokens and provider_member(tokens and 0 and "checks"))
-    set report to concat("{\"plan_sha256\":" and provider_quote(plan_digest))
-    set report to concat(report and concat(",\"candidate_sha256\":" and provider_quote(candidate_digest)))
-    set report to concat(report and ",\"checks\":[")
-    set index to 0
-    for each check in checks:
-        set executable to provider_value(tokens and provider_member(tokens and check and "executable"))
-        set expected to provider_value(tokens and provider_member(tokens and check and "sha256"))
-        set actual to file_digest_durable(executable and 65536)
-        if not (archive_list_text(actual and 0) equals "verified") or else not (archive_list_text(actual and 1) equals expected):
-            set closed to net_close(directory)
-            set closed to ep_dlclose(library)
-            return ""
-        set arguments to create_list()
-        set configured to provider_items(tokens and provider_member(tokens and check and "arguments"))
-        for each argument in configured:
-            set added to append_list(arguments and provider_value(tokens and argument))
-        set added to append_list(arguments and candidate)
-        set output_path to concat(output_directory and concat("/check-" and concat(int_to_string(index) and ".log")))
-        # O_EXCL and O_NOFOLLOW: never overwrite or follow a candidate-created log.
-        set output to native_open_mode(library and output_path and 2817 and 384)
-        if output < 0:
-            set closed to net_close(directory)
-            set closed to ep_dlclose(library)
-            return ""
-        set profile to concat(concat(workspace_compiler_profile() and "(allow signal (target children))\n") and concat("(allow file-read* file-map-executable process-exec (literal " and concat(provider_quote(executable) and "))\n")))
-        set profile to concat(profile and concat("(allow file-read* file-map-executable process-exec (literal " and concat(provider_quote(candidate) and "))\n")))
-        set profile to concat(profile and concat("(deny file-write* (literal " and concat(provider_quote(candidate) and "))\n")))
-        # Only installed plans can grant these immutable acceptance inputs.
-        # The candidate tree is read/execute-only; test state stays in workspace.
-        if provider_kind(tokens and provider_member(tokens and check and "candidate_tree")) equals "true":
-            set release_fields to provider_json_tokens(file_read(candidate))
-            if release_fields equals 0 or else provider_unique_objects(release_fields) equals 0:
-                return ""
-            set tree to provider_value(release_fields and provider_member(release_fields and 0 and "source_root"))
-            if string_length(tree) < 8 or else get_character(tree and 0) is not equal to 47 or else not (substring(tree and string_length(tree) - 7 and 7) equals "/source"):
-                return ""
-            if workspace equals tree or else string_index_of(workspace and concat(tree and "/")) equals 0:
-                return ""
-            set tree_filter to concat("(subpath " and concat(provider_quote(tree) and ")"))
-            set profile to concat(profile and concat("(allow file-read* file-map-executable process-exec " and concat(tree_filter and ")\n")))
-            set profile to concat(profile and concat("(deny file-write* " and concat(tree_filter and ")\n")))
-            set release_root to substring(tree and 0 and string_length(tree) - 7)
-            set inputs to [provider_value(release_fields and provider_member(release_fields and 0 and "source_manifest"))]
-            set services to provider_items(release_fields and provider_member(release_fields and 0 and "services"))
-            if services equals 0:
-                return ""
-            # Candidate-linked acceptance tests must never inherit access to
-            # credential-bearing profiles. Only a separately pinned immutable
-            # integrity evaluator may receive this explicit installed grant.
-            if provider_kind(tokens and provider_member(tokens and check and "service_profiles")) equals "true":
-                for each service in services:
-                    set added to append_list(inputs and provider_value(release_fields and provider_member(release_fields and service and "profile")))
-            for each input in inputs:
-                set path to ptr_to_str(input)
-                set prefix to concat(release_root and "/")
-                if string_index_of(path and prefix) is not equal to 0:
-                    return ""
-                set leaf to substring(path and string_length(prefix) and string_length(path) - string_length(prefix))
-                set parts to workspace_path_parts(leaf)
-                if parts equals 0 or else length_list(parts) is not equal to 1:
-                    return ""
-                set profile to concat(profile and concat("(allow file-read* (literal " and concat(provider_quote(path) and "))\n")))
-                set profile to concat(profile and concat("(deny file-write* (literal " and concat(provider_quote(path) and "))\n")))
-        set read_files to provider_items(tokens and provider_member(tokens and check and "read_files"))
-        if read_files is not equal to 0:
-            for each item in read_files:
-                set path to provider_value(tokens and item)
-                set profile to concat(profile and concat("(allow file-read* (literal " and concat(provider_quote(path) and "))\n")))
-        # Only the installed pinned evaluator plan may expose immutable trees.
-        # Generated candidate code never supplies this plan or runs as evaluator.
-        set read_trees to provider_items(tokens and provider_member(tokens and check and "read_trees"))
-        if read_trees is not equal to 0:
-            for each item in read_trees:
-                set tree_filter to concat("(subpath " and concat(provider_quote(provider_value(tokens and item)) and ")"))
-                set profile to concat(profile and concat("(allow file-read* file-map-executable " and concat(tree_filter and ")\n")))
-                set ancestors to concat("(path-ancestors " and concat(provider_quote(provider_value(tokens and item)) and ")"))
-                set profile to concat(profile and concat("(allow file-read* " and concat(ancestors and ")\n")))
-                set profile to concat(profile and concat("(deny file-write* " and concat(tree_filter and ")\n")))
-        set environment to ["PATH=/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin",concat("TMPDIR=" and workspace),"SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"]
-        set handle to workspace_sandbox_start_profile(runtime and workspace and executable and arguments and environment and directory and output and output and profile)
-        set closed to net_close(output)
-        if handle equals 0:
-            set closed to net_close(directory)
-            set closed to ep_dlclose(library)
-            return ""
-        set timeout_ms to 900000
-        set timeout_field to provider_member(tokens and check and "timeout_ms")
-        if timeout_field >= 0:
-            set timeout_ms to string_to_int(provider_value(tokens and timeout_field))
-        set deadline to ep_time_now_ms() + timeout_ms
-        set timed_out to 0
-        set state to workspace_process_poll(handle)
-        repeat while state equals 0:
-            if ep_time_now_ms() >= deadline:
-                set timed_out to 1
-                repeat while workspace_process_abort(handle) is not equal to 0:
-                    set slept to sleep_ms(10)
-                set state to 1
-                break
-            set slept to sleep_ms(10)
-            set state to workspace_process_poll(handle)
-        if state is not equal to 1:
-            set closed to net_close(directory)
-            set closed to ep_dlclose(library)
-            return ""
-        set waited to get_list(handle and 3)
-        if timed_out equals 1:
-            set waited to 124
-        set descendants to workspace_process_group_cleanup(handle)
-        if descendants is not equal to 0:
-            set waited to 125
-        set closed to workspace_process_close(handle)
-        set captured to file_digest_durable(output_path and 65536)
-        set after to file_digest_durable(executable and 65536)
-        if not (archive_list_text(captured and 0) equals "verified") or else not (archive_list_text(after and 1) equals expected):
-            set closed to net_close(directory)
-            set closed to ep_dlclose(library)
-            return ""
-        if index > 0:
-            set report to concat(report and ",")
-        set report to concat(report and concat("{\"name\":" and provider_quote(provider_value(tokens and provider_member(tokens and check and "name")))))
-        set report to concat(report and concat(",\"sha256\":" and provider_quote(expected)))
-        set report to concat(report and concat(",\"wait_status\":" and int_to_string(waited)))
-        set report to concat(report and concat(",\"output_sha256\":" and concat(provider_quote(archive_list_text(captured and 1)) and "}")))
-        set index to index + 1
-    set closed to net_close(directory)
-    set closed to ep_dlclose(library)
-    set after to file_digest_durable(candidate and 65536)
-    if not (archive_list_text(after and 0) equals "verified") or else not (archive_list_text(after and 1) equals candidate_digest):
-        return ""
-    return concat(report and "]}")
+To qualification_execute with plan (Text), plan_digest (Text), candidate (Text), candidate_digest (Text), workspace (Text), runtime (Text), and output_directory (Text) returning Text.
+If qualification_plan_valid(plan, plan_digest) is 0, give back "".
+Let prefix be workspace joined with "/".
+If output_directory is workspace or the length of output_directory is at least the length of prefix and ptr_to_str(substring(output_directory, 0, the length of prefix)) is prefix.
+Give back "".
+Done.
+Let original be file_digest_durable(candidate, 65536).
+If not (archive_list_text(original, 0) is "verified") or not (archive_list_text(original, 1) is candidate_digest).
+Give back "".
+Done.
+Let library be ep_dlopen("/usr/lib/libSystem.B.dylib").
+Let directory be workspace_root_open(library, workspace).
+If directory is less than 0.
+Let closed be ep_dlclose(library).
+Give back "".
+Done.
+Let tokens be provider_json_tokens(plan).
+Let checks be provider_items(tokens, provider_member(tokens, 0, "checks")).
+Let report be "{\"plan_sha256\":" joined with provider_quote(plan_digest).
+Change report to report joined with (",\"candidate_sha256\":" joined with provider_quote(candidate_digest)).
+Change report to report joined with ",\"checks\":[".
+Let index be 0.
+For each check in checks.
+Let executable be provider_value(tokens, provider_member(tokens, check, "executable")).
+Let expected be provider_value(tokens, provider_member(tokens, check, "sha256")).
+Let actual be file_digest_durable(executable, 65536).
+If not (archive_list_text(actual, 0) is "verified") or not (archive_list_text(actual, 1) is expected).
+Let closed be net_close(directory).
+Change closed to ep_dlclose(library).
+Give back "".
+Done.
+Let arguments be an empty list.
+Let configured be provider_items(tokens, provider_member(tokens, check, "arguments")).
+For each argument in configured.
+Change added to append_list(arguments, provider_value(tokens, argument)).
+Done.
+Let added be append_list(arguments, candidate).
+Let output_path be output_directory joined with ("/check-" joined with (int_to_string(index) joined with ".log")).
+Let output be native_open_mode(library, output_path, 2817, 384).
+If output is less than 0.
+Let closed be net_close(directory).
+Change closed to ep_dlclose(library).
+Give back "".
+Done.
+Let profile be workspace_compiler_profile() joined with "(allow signal (target children))\n" joined with ("(allow file-read* file-map-executable process-exec (literal " joined with (provider_quote(executable) joined with "))\n")).
+Change profile to profile joined with ("(allow file-read* file-map-executable process-exec (literal " joined with (provider_quote(candidate) joined with "))\n")).
+Change profile to profile joined with ("(deny file-write* (literal " joined with (provider_quote(candidate) joined with "))\n")).
+If provider_kind(tokens, provider_member(tokens, check, "candidate_tree")) is "true".
+Let release_fields be provider_json_tokens(file_read(candidate)).
+If release_fields is 0 or provider_unique_objects(release_fields) is 0.
+Give back "".
+Done.
+Let tree be provider_value(release_fields, provider_member(release_fields, 0, "source_root")).
+If the length of tree is less than 8 or get_character(tree, 0) is not 47 or not (substring(tree, the length of tree - 7, 7) is "/source").
+Give back "".
+Done.
+If workspace is tree or string_index_of(workspace, tree joined with "/") is 0.
+Give back "".
+Done.
+Let tree_filter be "(subpath " joined with (provider_quote(tree) joined with ")").
+Change profile to profile joined with ("(allow file-read* file-map-executable process-exec " joined with (tree_filter joined with ")\n")).
+Change profile to profile joined with ("(deny file-write* " joined with (tree_filter joined with ")\n")).
+Let release_root be substring(tree, 0, the length of tree - 7).
+Let inputs be [provider_value(release_fields, provider_member(release_fields, 0, "source_manifest"))].
+Let services be provider_items(release_fields, provider_member(release_fields, 0, "services")).
+If services is 0, give back "".
+If provider_kind(tokens, provider_member(tokens, check, "service_profiles")) is "true".
+For each service in services.
+Change added to append_list(inputs, provider_value(release_fields, provider_member(release_fields, service, "profile"))).
+Done.
+Done.
+For each input in inputs.
+Let path be ptr_to_str(input).
+Change prefix to release_root joined with "/".
+If string_index_of(path, prefix) is not 0, give back "".
+Let leaf be substring(path, the length of prefix, the length of path - the length of prefix).
+Let parts be workspace_path_parts(leaf).
+If parts is 0 or the length of parts is not 1, give back "".
+Change profile to profile joined with ("(allow file-read* (literal " joined with (provider_quote(path) joined with "))\n")).
+Change profile to profile joined with ("(deny file-write* (literal " joined with (provider_quote(path) joined with "))\n")).
+Done.
+Done.
+Let read_files be provider_items(tokens, provider_member(tokens, check, "read_files")).
+If read_files is not 0.
+For each item in read_files.
+Let path be provider_value(tokens, item).
+Change profile to profile joined with ("(allow file-read* (literal " joined with (provider_quote(path) joined with "))\n")).
+Done.
+Done.
+Let read_trees be provider_items(tokens, provider_member(tokens, check, "read_trees")).
+If read_trees is not 0.
+For each item in read_trees.
+Let tree_filter be "(subpath " joined with (provider_quote(provider_value(tokens, item)) joined with ")").
+Change profile to profile joined with ("(allow file-read* file-map-executable " joined with (tree_filter joined with ")\n")).
+Let ancestors be "(path-ancestors " joined with (provider_quote(provider_value(tokens, item)) joined with ")").
+Change profile to profile joined with ("(allow file-read* " joined with (ancestors joined with ")\n")).
+Change profile to profile joined with ("(deny file-write* " joined with (tree_filter joined with ")\n")).
+Done.
+Done.
+Let environment be ["PATH=/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin", "TMPDIR=" joined with workspace, "SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"].
+Let handle be workspace_sandbox_start_profile(runtime, workspace, executable, arguments, environment, directory, output, output, profile).
+Let closed be net_close(output).
+If handle is 0.
+Change closed to net_close(directory).
+Change closed to ep_dlclose(library).
+Give back "".
+Done.
+Let timeout_ms be 900000.
+Let timeout_field be provider_member(tokens, check, "timeout_ms").
+If timeout_field is at least 0.
+Change timeout_ms to string_to_int(provider_value(tokens, timeout_field)).
+Done.
+Let deadline be ep_time_now_ms() + timeout_ms.
+Let timed_out be 0.
+Let state be workspace_process_poll(handle).
+Repeat while state is 0.
+If ep_time_now_ms() is at least deadline.
+Change timed_out to 1.
+Repeat while workspace_process_abort(handle) is not 0, let slept be sleep_ms(10).
+Change state to 1.
+Stop.
+Done.
+Let slept be sleep_ms(10).
+Change state to workspace_process_poll(handle).
+Done.
+If state is not 1.
+Change closed to net_close(directory).
+Change closed to ep_dlclose(library).
+Give back "".
+Done.
+Let waited be the item 3 of handle.
+If timed_out is 1, change waited to 124.
+Let descendants be workspace_process_group_cleanup(handle).
+If descendants is not 0, change waited to 125.
+Change closed to workspace_process_close(handle).
+Let captured be file_digest_durable(output_path, 65536).
+Let after be file_digest_durable(executable, 65536).
+If not (archive_list_text(captured, 0) is "verified") or not (archive_list_text(after, 1) is expected).
+Change closed to net_close(directory).
+Change closed to ep_dlclose(library).
+Give back "".
+Done.
+If index is greater than 0, change report to report joined with ",".
+Change report to report joined with ("{\"name\":" joined with provider_quote(provider_value(tokens, provider_member(tokens, check, "name")))).
+Change report to report joined with (",\"sha256\":" joined with provider_quote(expected)).
+Change report to report joined with (",\"wait_status\":" joined with int_to_string(waited)).
+Change report to report joined with (",\"output_sha256\":" joined with (provider_quote(archive_list_text(captured, 1)) joined with "}")).
+Increase index by 1.
+Done.
+Let closed be net_close(directory).
+Change closed to ep_dlclose(library).
+Let after be file_digest_durable(candidate, 65536).
+If not (archive_list_text(after, 0) is "verified") or not (archive_list_text(after, 1) is candidate_digest).
+Give back "".
+Done.
+Give back report joined with "]}".
+Done.

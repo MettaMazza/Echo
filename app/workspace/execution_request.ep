@@ -1,115 +1,125 @@
-import "git_arguments"
-import "database_arguments"
-import "build_arguments"
-import "../security/principals"
-import "../retained_text"
-import "sessions"
-import "../security/tool_policy"
-import "../agent/run_state"
+Use "git_arguments".
+Use "database_arguments".
+Use "build_arguments".
+Use "../security/principals".
+Use "../retained_text".
+Use "sessions".
+Use "../security/tool_policy".
+Use "../agent/run_state".
 
-define workspace_execution_denied with status as Str returning List:
-    set result to create_list()
-    set added to append_list(result and status)
-    return result
+To workspace_execution_denied with status (Text) returning List.
+Let result be an empty list.
+Let added be append_list(result, status).
+Give back result.
+Done.
 
 # Resolve an execution request from its original immutable tool event. No caller
 # or model arguments can override session, device, workspace root or environment.
 # Result: status, session, device, program, argv list. This grants no launch on
 # its own: the dispatcher must pin the workspace and recheck owner at dispatch.
-define workspace_execution_request with database as Int and run as Str and call_id as Str returning List:
-    set restored to history_collect_one(archive_prepare(database and "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_attachment_restore_receipt';"))
-    if not (archive_list_text(restored and 0) equals "end"):
-        return workspace_execution_denied("review-required")
-    set values to tool_ledger_identity(run and call_id)
-    set row to history_collect_one(checkpoint_prepare(database and concat("SELECT r.session,d.device,e.payload FROM echo_tool_calls t JOIN echo_runs r ON r.run=t.run AND r.session=t.session JOIN echo_events e ON e.event=t.request_event AND e.session=r.session JOIN echo_session_owners o ON o.session=r.session JOIN echo_devices d ON d.device=o.device WHERE " and concat(principal_session_sql(database and "o.session" and "o.device") and " AND t.run=?1 AND t.call_id=?2 AND t.state='running' AND r.state='tools' AND d.revoked=0 AND e.kind='tool_call';")) and values))
-    if group_run_session_allows(database and run and archive_list_text(agent_run_read(database and run) and 0)) equals 1:
-        set row to history_collect_one(checkpoint_prepare(database and "SELECT r.session,a.device,e.payload FROM echo_tool_calls t JOIN echo_runs r ON r.run=t.run AND r.session=t.session JOIN echo_tool_authority a ON a.run=t.run AND a.call_id=t.call_id JOIN echo_events e ON e.event=t.request_event AND e.session=r.session WHERE t.run=?1 AND t.call_id=?2 AND t.state='running' AND r.state='tools' AND e.kind='tool_call';" and values))
-    if not (archive_list_text(row and 0) equals "found"):
-        return workspace_execution_denied("not-authorized")
-    set tokens to provider_json_tokens(archive_list_text(row and 3))
-    if tokens equals 0 or else provider_unique_objects(tokens) equals 0:
-        return workspace_execution_denied("invalid-request")
-    set name to provider_member(tokens and 0 and "name")
-    set original_run to provider_member(tokens and 0 and "run_id")
-    set original_call to provider_member(tokens and 0 and "call_id")
-    set field to provider_member(tokens and 0 and "arguments")
-    set registered_name to provider_value(tokens and name)
-    set generated to string_length(tool_capability(registered_name)) equals 0
-    if not (provider_kind(tokens and name) equals "string") or else not (provider_value(tokens and name) equals "workspace_database" or else provider_value(tokens and name) equals "workspace_build" or else provider_value(tokens and name) equals "workspace_execute" or else provider_value(tokens and name) equals "host_execute" or else provider_value(tokens and name) equals "host_git" or else generated) or else not (provider_kind(tokens and original_run) equals "string") or else not (provider_value(tokens and original_run) equals run) or else not (provider_kind(tokens and original_call) equals "string") or else not (provider_value(tokens and original_call) equals call_id) or else not (provider_kind(tokens and field) equals "string"):
-        return workspace_execution_denied("invalid-request")
-    if tool_policy_allows(database and run and call_id and provider_value(tokens and name)) equals 0:
-        # Capture SQLite's error before any later query can replace it. This
-        # distinguishes a failed authority lookup from a real revocation.
-        set code to sqlite3_extended_errcode(database)
-        if code is not equal to 0:
-            set library to ep_dlopen("/usr/lib/libsqlite3.dylib")
-            if library is not equal to 0:
-                set diagnostic to concat(ptr_to_str(ep_dlcall1(ep_dlsym(library and "sqlite3_errmsg") and database)) and "")
-                set payload to concat("{\"run_id\":" and provider_quote(run))
-                set payload to concat(payload and concat(",\"call_id\":" and provider_quote(call_id)))
-                set payload to concat(payload and concat(",\"diagnostic\":" and provider_quote(diagnostic)))
-                set payload to concat(payload and concat(",\"sqlite_code\":" and concat(int_to_string(code) and "}")))
-                set recorded to archive_append(database and archive_list_text(row and 1) and concat("authority-query:" and agent_identity()) and "process_authority_query_failed" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms())))
-                set closed to ep_dlclose(library)
-        return workspace_execution_denied("authorization-changed")
-    set arguments to provider_json_tokens(provider_value(tokens and field))
-    if arguments equals 0 or else provider_unique_objects(arguments) equals 0 or else not (provider_kind(arguments and 0) equals "{"):
-        return workspace_execution_denied("invalid-arguments")
-    set program to "ernos"
-    set argv to create_list()
-    set generated_mode to ""
-    if generated:
-        set binding to registered_call_binding(database and run and call_id and registered_name)
-        if not (archive_list_text(binding and 0) equals "registered"):
-            return workspace_execution_denied(archive_list_text(binding and 0))
-        set program to archive_list_text(binding and 3)
-        set argv to [provider_value(tokens and field)]
-        set generated_mode to concat("registered-" and archive_list_text(binding and 4))
-    else if provider_value(tokens and name) equals "host_git":
-        set program to "/usr/bin/git"
-        set argv to host_git_arguments(arguments)
-        if argv equals 0:
-            return workspace_execution_denied("invalid-arguments")
-    else if provider_value(tokens and name) equals "workspace_database":
-        set program to "__echo_database"
-        set argv to workspace_database_arguments(arguments)
-        if argv equals 0:
-            return workspace_execution_denied("invalid-arguments")
-    else if provider_value(tokens and name) equals "workspace_build":
-        set argv to workspace_build_arguments(arguments)
-        if argv equals 0:
-            return workspace_execution_denied("invalid-arguments")
-    else:
-        set index to 1
-        repeat while not (provider_kind(arguments and index) equals "}"):
-            set key to provider_value(arguments and index)
-            if not (key equals "program" or else key equals "arguments"):
-                return workspace_execution_denied("invalid-arguments")
-            set index to provider_after(arguments and index + 2)
-            if provider_kind(arguments and index) equals ",":
-                set index to index + 1
-        set program_field to provider_member(arguments and 0 and "program")
-        set argv_field to provider_member(arguments and 0 and "arguments")
-        if not (provider_kind(arguments and program_field) equals "string") or else string_length(provider_value(arguments and program_field)) equals 0 or else not (provider_kind(arguments and argv_field) equals "["):
-            return workspace_execution_denied("invalid-arguments")
-        set items to provider_items(arguments and argv_field)
-        set index to 0
-        repeat while index is less than length_list(items):
-            set item to get_list(items and index)
-            if not (provider_kind(arguments and item) equals "string"):
-                return workspace_execution_denied("invalid-arguments")
-            set added to append_list(argv and provider_value(arguments and item))
-            set index to index + 1
-        set program to provider_value(arguments and program_field)
-    set result to create_list()
-    set added to append_list(result and "authorized")
-    set added to append_list(result and get_list(row and 1))
-    set added to append_list(result and get_list(row and 2))
-    set added to append_list(result and program)
-    set added to append_list(result and argv)
-    if generated:
-        set added to append_list(result and generated_mode)
-        set added to append_list(result and registered_name)
-    else:
-        set added to append_list(result and provider_value(tokens and name))
-    return result
+To workspace_execution_request with database (Number), run (Text), and call_id (Text) returning List.
+Let restored be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_attachment_restore_receipt';")).
+If not (archive_list_text(restored, 0) is "end").
+Give back workspace_execution_denied("review-required").
+Done.
+Let values be tool_ledger_identity(run, call_id).
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT r.session,d.device,e.payload FROM echo_tool_calls t JOIN echo_runs r ON r.run=t.run AND r.session=t.session JOIN echo_events e ON e.event=t.request_event AND e.session=r.session JOIN echo_session_owners o ON o.session=r.session JOIN echo_devices d ON d.device=o.device WHERE " joined with (principal_session_sql(database, "o.session", "o.device") joined with " AND t.run=?1 AND t.call_id=?2 AND t.state='running' AND r.state='tools' AND d.revoked=0 AND e.kind='tool_call';"), values)).
+If group_run_session_allows(database, run, archive_list_text(agent_run_read(database, run), 0)) is 1.
+Change row to history_collect_one(checkpoint_prepare(database, "SELECT r.session,a.device,e.payload FROM echo_tool_calls t JOIN echo_runs r ON r.run=t.run AND r.session=t.session JOIN echo_tool_authority a ON a.run=t.run AND a.call_id=t.call_id JOIN echo_events e ON e.event=t.request_event AND e.session=r.session WHERE t.run=?1 AND t.call_id=?2 AND t.state='running' AND r.state='tools' AND e.kind='tool_call';", values)).
+Done.
+If not (archive_list_text(row, 0) is "found").
+Give back workspace_execution_denied("not-authorized").
+Done.
+Let tokens be provider_json_tokens(archive_list_text(row, 3)).
+If tokens is 0 or provider_unique_objects(tokens) is 0.
+Give back workspace_execution_denied("invalid-request").
+Done.
+Let name be provider_member(tokens, 0, "name").
+Let original_run be provider_member(tokens, 0, "run_id").
+Let original_call be provider_member(tokens, 0, "call_id").
+Let field be provider_member(tokens, 0, "arguments").
+Let registered_name be provider_value(tokens, name).
+Let generated be the length of tool_capability(registered_name) is 0.
+If not (provider_kind(tokens, name) is "string") or not (provider_value(tokens, name) is "workspace_database" or else provider_value(tokens, name) is "workspace_build" or else provider_value(tokens, name) is "workspace_execute" or else provider_value(tokens, name) is "host_execute" or else provider_value(tokens, name) is "host_git" or else generated) or not (provider_kind(tokens, original_run) is "string") or not (provider_value(tokens, original_run) is run) or not (provider_kind(tokens, original_call) is "string") or not (provider_value(tokens, original_call) is call_id) or not (provider_kind(tokens, field) is "string").
+Give back workspace_execution_denied("invalid-request").
+Done.
+If tool_policy_allows(database, run, call_id, provider_value(tokens, name)) is 0.
+Let code be sqlite3_extended_errcode(database).
+If code is not 0.
+Let library be ep_dlopen("/usr/lib/libsqlite3.dylib").
+If library is not 0.
+Let diagnostic be ptr_to_str(ep_dlcall1(ep_dlsym(library, "sqlite3_errmsg"), database)) joined with "".
+Let payload be "{\"run_id\":" joined with provider_quote(run).
+Change payload to payload joined with (",\"call_id\":" joined with provider_quote(call_id)).
+Change payload to payload joined with (",\"diagnostic\":" joined with provider_quote(diagnostic)).
+Change payload to payload joined with (",\"sqlite_code\":" joined with (int_to_string(code) joined with "}")).
+Let recorded be archive_append(database, archive_list_text(row, 1), "authority-query:" joined with agent_identity(), "process_authority_query_failed", payload, "unix-ms:" joined with int_to_string(ep_time_now_ms())).
+Let closed be ep_dlclose(library).
+Done.
+Done.
+Give back workspace_execution_denied("authorization-changed").
+Done.
+Let arguments be provider_json_tokens(provider_value(tokens, field)).
+If arguments is 0 or provider_unique_objects(arguments) is 0 or not (provider_kind(arguments, 0) is "{").
+Give back workspace_execution_denied("invalid-arguments").
+Done.
+Let program be "ernos".
+Let argv be an empty list.
+Let generated_mode be "".
+If generated.
+Let binding be registered_call_binding(database, run, call_id, registered_name).
+If not (archive_list_text(binding, 0) is "registered").
+Give back workspace_execution_denied(archive_list_text(binding, 0)).
+Done.
+Change program to archive_list_text(binding, 3).
+Change argv to [provider_value(tokens, field)].
+Change generated_mode to "registered-" joined with archive_list_text(binding, 4).
+Otherwise if provider_value(tokens, name) is "host_git":
+    Change program to "/usr/bin/git".
+    Change argv to host_git_arguments(arguments).
+    If argv is 0, give back workspace_execution_denied("invalid-arguments").
+Otherwise if provider_value(tokens, name) is "workspace_database":
+    Change program to "__echo_database".
+    Change argv to workspace_database_arguments(arguments).
+    If argv is 0, give back workspace_execution_denied("invalid-arguments").
+Otherwise if provider_value(tokens, name) is "workspace_build":
+    Change argv to workspace_build_arguments(arguments).
+    If argv is 0, give back workspace_execution_denied("invalid-arguments").
+Otherwise:
+    Let index be 1.
+    Repeat while not (provider_kind(arguments, index) is "}").
+    Let key be provider_value(arguments, index).
+    If not (key is "program" or else key is "arguments").
+    Give back workspace_execution_denied("invalid-arguments").
+    Done.
+    Change index to provider_after(arguments, index + 2).
+    If provider_kind(arguments, index) is ",", increase index by 1.
+    Done.
+    Let program_field be provider_member(arguments, 0, "program").
+    Let argv_field be provider_member(arguments, 0, "arguments").
+    If not (provider_kind(arguments, program_field) is "string") or the length of provider_value(arguments, program_field) is 0 or not (provider_kind(arguments, argv_field) is "[").
+    Give back workspace_execution_denied("invalid-arguments").
+    Done.
+    Let items be provider_items(arguments, argv_field).
+    Change index to 0.
+    Repeat while index is less than the length of items.
+    Let item be the item index of items.
+    If not (provider_kind(arguments, item) is "string").
+    Give back workspace_execution_denied("invalid-arguments").
+    Done.
+    Let added be append_list(argv, provider_value(arguments, item)).
+    Increase index by 1.
+    Done.
+    Change program to provider_value(arguments, program_field).
+Let result be an empty list.
+Let added be append_list(result, "authorized").
+Change added to append_list(result, the item 1 of row).
+Change added to append_list(result, the item 2 of row).
+Change added to append_list(result, program).
+Change added to append_list(result, argv).
+If generated.
+Change added to append_list(result, generated_mode).
+Change added to append_list(result, registered_name).
+Otherwise, change added to append_list(result, provider_value(tokens, name)).
+Give back result.
+Done.

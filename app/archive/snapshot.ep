@@ -1,206 +1,206 @@
-import "event_store"
-import "fs"
-import "location"
-import "runtime_lock"
-import "../lifecycle/maintenance"
+Use "event_store".
+Use "fs".
+Use "location".
+Use "runtime_lock".
+Use "../lifecycle/maintenance".
 
 # Verify the database structure and every session without loading all events.
-define archive_verify_all with database as Int returning Int:
-    return archive_verify_all_mode(database and 0)
+To archive_verify_all with database (Number) returning Number, give back archive_verify_all_mode(database, 0).
 
-define archive_verify_all_mode with database as Int and background as Int returning Int:
-    if background is not equal to 0 and echo_maintenance_active() is not equal to 0:
-        return 2
-    set statement to archive_prepare(database and "PRAGMA integrity_check;")
-    if statement equals 0:
-        return 1
-    set result to ep_sqlite3_step(statement)
-    set healthy to 0
-    if result equals 100:
-        set message to ptr_to_str(ep_sqlite3_column_text(statement and 0))
-        if message equals "ok":
-            set healthy to 1
-    set next_result to ep_sqlite3_step(statement)
-    set finished to ep_sqlite3_finalize(statement)
-    if healthy equals 0 or else next_result is not equal to 101 or else finished is not equal to 0:
-        return 1
-    if background is not equal to 0 and echo_maintenance_active() is not equal to 0:
-        return 2
-    set statement to archive_prepare(database and "PRAGMA foreign_key_check;")
-    if statement equals 0:
-        return 1
-    set result to ep_sqlite3_step(statement)
-    set finished to ep_sqlite3_finalize(statement)
-    if result is not equal to 101 or else finished is not equal to 0:
-        return 1
-    set statement to archive_prepare(database and "SELECT DISTINCT session FROM echo_events;")
-    if statement equals 0:
-        return 1
-    set result to ep_sqlite3_step(statement)
-    repeat while result equals 100:
-        if background is not equal to 0 and echo_maintenance_active() is not equal to 0:
-            set finished to ep_sqlite3_finalize(statement)
-            return 2
-        set session to ptr_to_str(ep_sqlite3_column_text(statement and 0))
-        if archive_verify(database and session) is not equal to 0:
-            set finished to ep_sqlite3_finalize(statement)
-            return 1
-        set result to ep_sqlite3_step(statement)
-    set finished to ep_sqlite3_finalize(statement)
-    if result is not equal to 101 or else finished is not equal to 0:
-        return 1
-    return 0
+To archive_verify_all_mode with database (Number) and background (Number) returning Number.
+If background is not 0 and echo_maintenance_active() is not 0, give back 2.
+Let statement be archive_prepare(database, "PRAGMA integrity_check;").
+If statement is 0, give back 1.
+Let result be ep_sqlite3_step(statement).
+Let healthy be 0.
+If result is 100.
+Let message be ptr_to_str(ep_sqlite3_column_text(statement, 0)).
+If message is "ok", change healthy to 1.
+Done.
+Let next_result be ep_sqlite3_step(statement).
+Let finished be ep_sqlite3_finalize(statement).
+If healthy is 0 or next_result is not 101 or finished is not 0, give back 1.
+If background is not 0 and echo_maintenance_active() is not 0, give back 2.
+Change statement to archive_prepare(database, "PRAGMA foreign_key_check;").
+If statement is 0, give back 1.
+Change result to ep_sqlite3_step(statement).
+Change finished to ep_sqlite3_finalize(statement).
+If result is not 101 or finished is not 0, give back 1.
+Change statement to archive_prepare(database, "SELECT DISTINCT session FROM echo_events;").
+If statement is 0, give back 1.
+Change result to ep_sqlite3_step(statement).
+Repeat while result is 100.
+If background is not 0 and echo_maintenance_active() is not 0.
+Change finished to ep_sqlite3_finalize(statement).
+Give back 2.
+Done.
+Let session be ptr_to_str(ep_sqlite3_column_text(statement, 0)).
+If archive_verify(database, session) is not 0.
+Change finished to ep_sqlite3_finalize(statement).
+Give back 1.
+Done.
+Change result to ep_sqlite3_step(statement).
+Done.
+Change finished to ep_sqlite3_finalize(statement).
+If result is not 101 or finished is not 0, give back 1.
+Give back 0.
+Done.
 
 # SQLite takes a consistent snapshot while the application can keep its own
 # connection. The destination must be new; an earlier backup is never replaced.
 # A FULL-synchronous receipt transaction flushes the output before success.
 # A failed or interrupted candidate must not be advertised as a usable backup.
-define archive_snapshot with database as Int and destination as Str returning Int:
-    return archive_snapshot_mode(database and destination and 0)
+To archive_snapshot with database (Number) and destination (Text) returning Number, give back archive_snapshot_mode(database, destination, 0).
 
 # Background is the owner journal handle, or zero for an explicit copy.
 # Background copies yield between bounded SQLite backup steps. A newly active
 # foreground run cancels only this unverified candidate; the durable source and
 # last verified backups remain untouched. Explicit restores do not use this gate.
-define archive_snapshot_mode with database as Int and destination as Str and background as Int returning Int:
-    if string_length(destination) equals 0 or else file_exists(destination):
-        display "Snapshot needs a new destination."
-        return 1
-    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
-    if library equals 0:
-        return 1
-    set anchor to archive_runtime_anchor(database and library)
-    set closed to ep_dlclose(library)
-    if string_length(anchor) equals 0 or else closed is not equal to 0:
-        return 1
-    set snapshot to sql_open(destination)
-    if snapshot equals 0:
-        return 1
-    # Destination is an exclusive, unverified candidate until archive_verify_all
-    # and the FULL-synchronous echo_snapshot_receipt transaction succeed below.
-    # Avoid per-step rollback-journal fsyncs on external media during bulk copy.
-    set tuned to sql_execute(snapshot and "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA locking_mode=EXCLUSIVE; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;")
-    set copied to archive_snapshot_copy(database and snapshot and background)
-    if copied is not equal to 0:
-        set closed to sql_close(snapshot)
-        return copied
-    if sql_execute(snapshot and "PRAGMA locking_mode=NORMAL; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;") is not equal to 0:
-        set closed to sql_close(snapshot)
-        return 1
-    set verified to archive_verify_all_mode(snapshot and background)
-    if verified is not equal to 0:
-        set closed to sql_close(snapshot)
-        return verified
-    set receipt to "PRAGMA synchronous=FULL; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS echo_snapshot_receipt (identity INTEGER PRIMARY KEY CHECK(identity=1), event_count INTEGER NOT NULL, last_sequence INTEGER NOT NULL); INSERT OR REPLACE INTO echo_snapshot_receipt SELECT 1,COUNT(*),COALESCE(MAX(sequence),0) FROM echo_events; COMMIT;"
-    if sql_execute(snapshot and receipt) is not equal to 0:
-        set closed to sql_close(snapshot)
-        return 1
-    return sql_close(snapshot)
+To archive_snapshot_mode with database (Number), destination (Text), and background (Number) returning Number.
+If the length of destination is 0 or file_exists(destination).
+Say "Snapshot needs a new destination.".
+Give back 1.
+Done.
+Let library be ep_dlopen("/usr/lib/libSystem.B.dylib").
+If library is 0, give back 1.
+Let anchor be archive_runtime_anchor(database, library).
+Let closed be ep_dlclose(library).
+If the length of anchor is 0 or closed is not 0, give back 1.
+Let snapshot be sql_open(destination).
+If snapshot is 0, give back 1.
+Let tuned be sql_execute(snapshot, "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA locking_mode=EXCLUSIVE; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;").
+Let copied be archive_snapshot_copy(database, snapshot, background).
+If copied is not 0.
+Change closed to sql_close(snapshot).
+Give back copied.
+Done.
+If sql_execute(snapshot, "PRAGMA locking_mode=NORMAL; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;") is not 0.
+Change closed to sql_close(snapshot).
+Give back 1.
+Done.
+Let verified be archive_verify_all_mode(snapshot, background).
+If verified is not 0.
+Change closed to sql_close(snapshot).
+Give back verified.
+Done.
+Let receipt be "PRAGMA synchronous=FULL; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS echo_snapshot_receipt (identity INTEGER PRIMARY KEY CHECK(identity=1), event_count INTEGER NOT NULL, last_sequence INTEGER NOT NULL); INSERT OR REPLACE INTO echo_snapshot_receipt SELECT 1,COUNT(*),COALESCE(MAX(sequence),0) FROM echo_events; COMMIT;".
+If sql_execute(snapshot, receipt) is not 0.
+Change closed to sql_close(snapshot).
+Give back 1.
+Done.
+Give back sql_close(snapshot).
+Done.
 
 # A restore is a fresh snapshot into an explicitly chosen internal destination.
 # Validate completion, row coverage and original hashes before copying anything.
-define archive_restore with source as Str and destination as Str returning Int:
-    if not file_exists(source):
-        return 1
-    set snapshot to sql_open(source)
-    if snapshot equals 0:
-        return 1
-    set statement to archive_prepare(snapshot and "SELECT identity FROM echo_snapshot_receipt WHERE identity=1 AND event_count=(SELECT COUNT(*) FROM echo_events) AND last_sequence=(SELECT COALESCE(MAX(sequence),0) FROM echo_events);")
-    if statement equals 0:
-        set closed to sql_close(snapshot)
-        return 1
-    set result to ep_sqlite3_step(statement)
-    set finished to ep_sqlite3_finalize(statement)
-    if result is not equal to 100 or else finished is not equal to 0:
-        set closed to sql_close(snapshot)
-        return 1
-    if archive_verify_all(snapshot) is not equal to 0:
-        set closed to sql_close(snapshot)
-        return 1
-    set result to archive_snapshot(snapshot and destination)
-    set closed to sql_close(snapshot)
-    if closed is not equal to 0:
-        return 1
-    return result
+To archive_restore with source (Text) and destination (Text) returning Number.
+If not file_exists(source), give back 1.
+Let snapshot be sql_open(source).
+If snapshot is 0, give back 1.
+Let statement be archive_prepare(snapshot, "SELECT identity FROM echo_snapshot_receipt WHERE identity=1 AND event_count=(SELECT COUNT(*) FROM echo_events) AND last_sequence=(SELECT COALESCE(MAX(sequence),0) FROM echo_events);").
+If statement is 0.
+Let closed be sql_close(snapshot).
+Give back 1.
+Done.
+Let result be ep_sqlite3_step(statement).
+Let finished be ep_sqlite3_finalize(statement).
+If result is not 100 or finished is not 0.
+Let closed be sql_close(snapshot).
+Give back 1.
+Done.
+If archive_verify_all(snapshot) is not 0.
+Let closed be sql_close(snapshot).
+Give back 1.
+Done.
+Change result to archive_snapshot(snapshot, destination).
+Let closed be sql_close(snapshot).
+If closed is not 0, give back 1.
+Give back result.
+Done.
 
 # sqlite3_backup_step releases the source read lock between calls. Bound the
 # write batch to 64 pages, preserving SQLite's consistent-snapshot semantics
 # when concurrent commits restart a copy. No live inference waits for a backup.
-define archive_snapshot_copy with source as Int and destination as Int and background as Int returning Int:
-    set library to ep_dlopen("/usr/lib/libsqlite3.dylib")
-    if library equals 0:
-        return 1
-    set initialize to ep_dlsym(library and "sqlite3_backup_init")
-    set step to ep_dlsym(library and "sqlite3_backup_step")
-    set finish to ep_dlsym(library and "sqlite3_backup_finish")
-    if initialize equals 0 or else step equals 0 or else finish equals 0:
-        set closed to ep_dlclose(library)
-        return 1
-    # A dedicated read transaction fixes the backup snapshot. Incidental source
-    # commits must not restart a multi-gigabyte copy indefinitely. The original
-    # source connection remains live for foreground/preemption checks.
-    set copy_source to sql_open(archive_main_path(source))
-    if copy_source equals 0:
-        set closed to ep_dlclose(library)
-        return 1
-    if sql_execute(copy_source and "BEGIN;") is not equal to 0:
-        set closed to sql_close(copy_source)
-        set closed to ep_dlclose(library)
-        return 1
-    set pinned to history_collect_one(archive_prepare(copy_source and "SELECT COUNT(*) FROM sqlite_master;"))
-    if not (archive_list_text(pinned and 0) equals "found"):
-        set rolled to sql_execute(copy_source and "ROLLBACK;")
-        set closed to sql_close(copy_source)
-        set closed to ep_dlclose(library)
-        return 1
-    set backup to ep_dlcall4(initialize and destination and str_to_ptr("main") and copy_source and str_to_ptr("main"))
-    if backup equals 0:
-        set rolled to sql_execute(copy_source and "ROLLBACK;")
-        set closed to sql_close(copy_source)
-        set closed to ep_dlclose(library)
-        return 1
-    set result to 1
-    set retries to 0
-    set idle to channel
-    set waits to [idle]
-    repeat while 1 equals 1:
-        if background:
-            if echo_maintenance_active() is not equal to 0:
-                set result to 2
-                break
-            if get_argument_count() equals 15 and also get_argument(13) equals "--turn" and also file_exists(get_argument(6)):
-                set result to 2
-                break
-            set active to history_collect_one(archive_prepare(source and "SELECT EXISTS(SELECT 1 FROM echo_runs WHERE state IN ('generating','tools')) OR EXISTS(SELECT 1 FROM echo_tool_calls WHERE state IN ('running','uncertain'));"))
-            if not (archive_list_text(active and 0) equals "found"):
-                break
-            if archive_list_text(active and 1) equals "1":
-                set result to 2
-                break
-            set claimed to history_collect_one(archive_prepare(background and "SELECT EXISTS(SELECT 1 FROM discord_agent_jobs WHERE state='claimed');"))
-            if not (archive_list_text(claimed and 0) equals "found"):
-                break
-            if archive_list_text(claimed and 1) equals "1":
-                set result to 2
-                break
-        set status to ep_dlcall2(step and backup and 4096)
-        if status equals 101:
-            set result to 0
-            break
-        if status equals 5 or else status equals 6:
-            set retries to retries + 1
-            if retries > 100:
-                break
-            set waited to select(waits and 10)
-        else if status is not equal to 0:
-            break
-        else:
-            set retries to 0
-            set waited to select(waits and 1)
-    set finished to ep_dlcall1(finish and backup)
-    set rolled to sql_execute(copy_source and "ROLLBACK;")
-    set source_closed to sql_close(copy_source)
-    set closed to ep_dlclose(library)
-    if finished is not equal to 0 or else rolled is not equal to 0 or else source_closed is not equal to 0:
-        return 1
-    return result
+To archive_snapshot_copy with source (Number), destination (Number), and background (Number) returning Number.
+Let library be ep_dlopen("/usr/lib/libsqlite3.dylib").
+If library is 0, give back 1.
+Let initialize be ep_dlsym(library, "sqlite3_backup_init").
+Let step be ep_dlsym(library, "sqlite3_backup_step").
+Let finish be ep_dlsym(library, "sqlite3_backup_finish").
+If initialize is 0 or step is 0 or finish is 0.
+Let closed be ep_dlclose(library).
+Give back 1.
+Done.
+Let copy_source be sql_open(archive_main_path(source)).
+If copy_source is 0.
+Let closed be ep_dlclose(library).
+Give back 1.
+Done.
+If sql_execute(copy_source, "BEGIN;") is not 0.
+Let closed be sql_close(copy_source).
+Change closed to ep_dlclose(library).
+Give back 1.
+Done.
+Let pinned be history_collect_one(archive_prepare(copy_source, "SELECT COUNT(*) FROM sqlite_master;")).
+If not (archive_list_text(pinned, 0) is "found").
+Let rolled be sql_execute(copy_source, "ROLLBACK;").
+Let closed be sql_close(copy_source).
+Change closed to ep_dlclose(library).
+Give back 1.
+Done.
+Let backup be ep_dlcall4(initialize, destination, str_to_ptr("main"), copy_source, str_to_ptr("main")).
+If backup is 0.
+Let rolled be sql_execute(copy_source, "ROLLBACK;").
+Let closed be sql_close(copy_source).
+Change closed to ep_dlclose(library).
+Give back 1.
+Done.
+Let result be 1.
+Let retries be 0.
+Let idle be channel.
+Let waits be [idle].
+Repeat while 1 is 1.
+If background.
+If echo_maintenance_active() is not 0.
+Change result to 2.
+Stop.
+Done.
+If get_argument_count() is 15 and get_argument(13) is "--turn" and file_exists(get_argument(6)).
+Change result to 2.
+Stop.
+Done.
+Let active be history_collect_one(archive_prepare(source, "SELECT EXISTS(SELECT 1 FROM echo_runs WHERE state IN ('generating','tools')) OR EXISTS(SELECT 1 FROM echo_tool_calls WHERE state IN ('running','uncertain'));")).
+If not (archive_list_text(active, 0) is "found"), stop.
+If archive_list_text(active, 1) is "1".
+Change result to 2.
+Stop.
+Done.
+Let claimed be history_collect_one(archive_prepare(background, "SELECT EXISTS(SELECT 1 FROM discord_agent_jobs WHERE state='claimed');")).
+If not (archive_list_text(claimed, 0) is "found"), stop.
+If archive_list_text(claimed, 1) is "1".
+Change result to 2.
+Stop.
+Done.
+Done.
+Let status be ep_dlcall2(step, backup, 4096).
+If status is 101.
+Change result to 0.
+Stop.
+Done.
+If status is 5 or status is 6.
+Increase retries by 1.
+If retries is greater than 100, stop.
+Let waited be select(waits, 10).
+Otherwise if status is not 0, stop.
+Otherwise.
+Change retries to 0.
+Let waited be select(waits, 1).
+Done.
+Done.
+Let finished be ep_dlcall1(finish, backup).
+Let rolled be sql_execute(copy_source, "ROLLBACK;").
+Let source_closed be sql_close(copy_source).
+Let closed be ep_dlclose(library).
+If finished is not 0 or rolled is not 0 or source_closed is not 0, give back 1.
+Give back result.
+Done.

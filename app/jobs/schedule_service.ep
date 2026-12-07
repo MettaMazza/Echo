@@ -1,125 +1,139 @@
-import "../lifecycle/maintenance"
-import "../sleep/consolidation"
-import "delegation_return"
-import "../archive/attachment_restore"
-import "schedule_run"
-import "dispatch"
-import "../transport/diagnostics"
-import "select"
+Use "../lifecycle/maintenance".
+Use "../sleep/consolidation".
+Use "delegation_return".
+Use "../archive/attachment_restore".
+Use "schedule_run".
+Use "dispatch".
+Use "../transport/diagnostics".
+Use "select".
 
 # Status changes are durable; identical polling observations do not flood history.
-define schedule_dispatch_status with database as Int and session as Str and identity as Str and status as Str returning Int:
-    if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-        return 1
-    set values to [session,identity]
-    set prior to history_collect_one(checkpoint_prepare(database and "SELECT json_extract(payload,'$.status') FROM echo_events WHERE session=?1 AND kind='schedule_dispatch_status' AND json_extract(payload,'$.identity')=?2 ORDER BY sequence DESC LIMIT 1;" and values))
-    if archive_list_text(prior and 0) equals "error":
-        return archive_rollback(database)
-    if not (archive_list_text(prior and 0) equals "found" and archive_list_text(prior and 1) equals status):
-        set payload to concat("{\"identity\":" and concat(provider_quote(identity) and concat(",\"status\":" and concat(provider_quote(status) and "}"))))
-        if archive_append_pending(database and session and concat("schedule-status:" and agent_identity()) and "schedule_dispatch_status" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0:
-            return archive_rollback(database)
-    if sql_execute(database and "COMMIT;") is not equal to 0:
-        return archive_rollback(database)
-    return 0
+To schedule_dispatch_status with database (Number), session (Text), identity (Text), and status (Text) returning Number.
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0, give back 1.
+Let values be [session, identity].
+Let prior be history_collect_one(checkpoint_prepare(database, "SELECT json_extract(payload,'$.status') FROM echo_events WHERE session=?1 AND kind='schedule_dispatch_status' AND json_extract(payload,'$.identity')=?2 ORDER BY sequence DESC LIMIT 1;", values)).
+If archive_list_text(prior, 0) is "error", give back archive_rollback(database).
+If not (archive_list_text(prior, 0) is "found" and also archive_list_text(prior, 1) is status).
+Let payload be "{\"identity\":" joined with (provider_quote(identity) joined with (",\"status\":" joined with (provider_quote(status) joined with "}"))).
+If archive_append_pending(database, session, "schedule-status:" joined with agent_identity(), "schedule_dispatch_status", payload, "unix-ms:" joined with int_to_string(ep_time_now_ms())) is not 0.
+Give back archive_rollback(database).
+Done.
+Done.
+If sql_execute(database, "COMMIT;") is not 0.
+Give back archive_rollback(database).
+Done.
+Give back 0.
+Done.
 
-define schedule_dispatch_occurrence with database as Int and database_path as Str and occurrence as Str and profile as Str and reserve as Int and batch as Int returning Str:
-    set admitted to schedule_materialize(database and occurrence)
-    if not (admitted equals "materialized" or else admitted equals "already-materialized"):
-        return admitted
-    return job_dispatch_admitted(database and database_path and occurrence and profile and reserve and batch)
+To schedule_dispatch_occurrence with database (Number), database_path (Text), occurrence (Text), profile (Text), reserve (Number), and batch (Number) returning Text.
+Let admitted be schedule_materialize(database, occurrence).
+If not (admitted is "materialized" or else admitted is "already-materialized").
+Give back admitted.
+Done.
+Give back job_dispatch_admitted(database, database_path, occurrence, profile, reserve, batch).
+Done.
 
 # One pass over a snapshot. New schedules wait for the next pass. Each schedule
 # retains at most one outstanding occurrence before reserving another interval;
 # catch-up preserves every due time without flooding the inference queue.
-define schedule_tick with database as Int and database_path as Str and profile as Str and reserve as Int and batch as Int and now as Int returning Int:
-    if echo_maintenance_active():
-        return 0
-    if attachment_restore_start_allowed(database) equals 0 or else node_admission_allows(database) equals 0:
-        return 1
-    set values to [int_to_string(now)]
-    set due to history_collect_one(checkpoint_prepare(database and "SELECT COALESCE(json_group_array(identity),'[]') FROM (SELECT s.identity FROM echo_schedules s JOIN echo_schedule_state c ON c.identity=s.identity WHERE c.status='enabled' AND c.next_due<=CAST(?1 AS INTEGER) AND NOT EXISTS(SELECT 1 FROM echo_schedule_occurrences o LEFT JOIN echo_runs r ON r.run=o.identity WHERE o.schedule=s.identity AND (r.run IS NULL OR r.state NOT IN ('completed','cancelled','failed') OR EXISTS(SELECT 1 FROM echo_tool_calls t WHERE t.run=r.run AND t.state<>'observed'))) ORDER BY c.next_due,s.rowid);" and values))
-    if not (archive_list_text(due and 0) equals "found"):
-        return 1
-    set tokens to provider_json_tokens(archive_list_text(due and 1))
-    set items to provider_items(tokens and 0)
-    for each item in items:
-        set identity to provider_value(tokens and item)
-        set result to schedule_take_due(database and identity and now)
-        set lookup to [identity]
-        set session to history_collect_one(checkpoint_prepare(database and "SELECT r.session FROM echo_schedules s JOIN echo_runs r ON r.run=s.origin_run WHERE s.identity=?1;" and lookup))
-        if not (archive_list_text(session and 0) equals "found") or else schedule_dispatch_status(database and archive_list_text(session and 1) and identity and result) is not equal to 0:
-            return 1
-    set pending to history_collect_one(archive_prepare(database and "SELECT COALESCE(json_group_array(identity),'[]') FROM (SELECT o.identity FROM echo_schedule_occurrences o LEFT JOIN echo_runs r ON r.run=o.identity WHERE r.run IS NULL OR (r.state='ready' AND (NOT EXISTS(SELECT 1 FROM echo_web_workers w WHERE w.run=r.run) OR EXISTS(SELECT 1 FROM echo_web_workers w WHERE w.run=r.run AND w.status='launch-failed'))) ORDER BY o.rowid);"))
-    if not (archive_list_text(pending and 0) equals "found"):
-        return 1
-    set tokens to provider_json_tokens(archive_list_text(pending and 1))
-    set items to provider_items(tokens and 0)
-    for each item in items:
-        set occurrence to provider_value(tokens and item)
-        set result to schedule_dispatch_occurrence(database and database_path and occurrence and profile and reserve and batch)
-        set lookup to [occurrence]
-        set session to history_collect_one(checkpoint_prepare(database and "SELECT r.session FROM echo_schedule_occurrences o JOIN echo_schedules s ON s.identity=o.schedule JOIN echo_runs r ON r.run=s.origin_run WHERE o.identity=?1;" and lookup))
-        if not (archive_list_text(session and 0) equals "found") or else schedule_dispatch_status(database and archive_list_text(session and 1) and occurrence and result) is not equal to 0:
-            return 1
-    set delegation to history_collect_one(archive_prepare(database and "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_delegations';"))
-    if archive_list_text(delegation and 0) equals "found":
-        set parents to history_collect_one(archive_prepare(database and "SELECT COALESCE(json_group_array(run),'[]') FROM (SELECT DISTINCT p.run FROM echo_delegations d JOIN echo_runs p ON p.run=d.parent LEFT JOIN echo_web_workers w ON w.run=p.run WHERE p.state='completed' OR (p.state='ready' AND w.status='completed'));"))
-        set parent_tokens to provider_json_tokens(archive_list_text(parents and 1))
-        if parent_tokens is not equal to 0:
-            for each item in provider_items(parent_tokens and 0):
-                set parent_run to provider_value(parent_tokens and item)
-                set collected to delegation_collect(database and parent_run)
-                if collected equals "collected" or else collected equals "none":
-                    set dispatched to job_dispatch_admitted(database and database_path and parent_run and profile and reserve and batch)
-        set pending to history_collect_one(archive_prepare(database and "SELECT COALESCE(json_group_array(child),'[]') FROM (SELECT d.child FROM echo_delegations d JOIN echo_runs r ON r.run=d.child WHERE r.state='ready' AND (NOT EXISTS(SELECT 1 FROM echo_web_workers w WHERE w.run=r.run) OR EXISTS(SELECT 1 FROM echo_web_workers w WHERE w.run=r.run AND w.status='launch-failed')) ORDER BY d.rowid);"))
-        if not (archive_list_text(pending and 0) equals "found"):
-            return 1
-        set tokens to provider_json_tokens(archive_list_text(pending and 1))
-        set items to provider_items(tokens and 0)
-        for each item in items:
-            set child to provider_value(tokens and item)
-            set result to job_dispatch_admitted(database and database_path and child and profile and reserve and batch)
-            set lookup to [child]
-            set parent to history_collect_one(checkpoint_prepare(database and "SELECT r.session FROM echo_delegations d JOIN echo_runs r ON r.run=d.parent WHERE d.child=?1;" and lookup))
-            if not (archive_list_text(parent and 0) equals "found") or else schedule_dispatch_status(database and archive_list_text(parent and 1) and child and result) is not equal to 0:
-                return 1
-    else if not (archive_list_text(delegation and 0) equals "end"):
-        return 1
-    return 0
+To schedule_tick with database (Number), database_path (Text), profile (Text), reserve (Number), batch (Number), and now (Number) returning Number.
+If echo_maintenance_active(), give back 0.
+If attachment_restore_start_allowed(database) is 0 or node_admission_allows(database) is 0.
+Give back 1.
+Done.
+Let values be [int_to_string(now)].
+Let due be history_collect_one(checkpoint_prepare(database, "SELECT COALESCE(json_group_array(identity),'[]') FROM (SELECT s.identity FROM echo_schedules s JOIN echo_schedule_state c ON c.identity=s.identity WHERE c.status='enabled' AND c.next_due<=CAST(?1 AS INTEGER) AND NOT EXISTS(SELECT 1 FROM echo_schedule_occurrences o LEFT JOIN echo_runs r ON r.run=o.identity WHERE o.schedule=s.identity AND (r.run IS NULL OR r.state NOT IN ('completed','cancelled','failed') OR EXISTS(SELECT 1 FROM echo_tool_calls t WHERE t.run=r.run AND t.state<>'observed'))) ORDER BY c.next_due,s.rowid);", values)).
+If not (archive_list_text(due, 0) is "found"), give back 1.
+Let tokens be provider_json_tokens(archive_list_text(due, 1)).
+Let items be provider_items(tokens, 0).
+For each item in items.
+Let identity be provider_value(tokens, item).
+Let result be schedule_take_due(database, identity, now).
+Let lookup be [identity].
+Let session be history_collect_one(checkpoint_prepare(database, "SELECT r.session FROM echo_schedules s JOIN echo_runs r ON r.run=s.origin_run WHERE s.identity=?1;", lookup)).
+If not (archive_list_text(session, 0) is "found") or schedule_dispatch_status(database, archive_list_text(session, 1), identity, result) is not 0.
+Give back 1.
+Done.
+Done.
+Let pending be history_collect_one(archive_prepare(database, "SELECT COALESCE(json_group_array(identity),'[]') FROM (SELECT o.identity FROM echo_schedule_occurrences o LEFT JOIN echo_runs r ON r.run=o.identity WHERE r.run IS NULL OR (r.state='ready' AND (NOT EXISTS(SELECT 1 FROM echo_web_workers w WHERE w.run=r.run) OR EXISTS(SELECT 1 FROM echo_web_workers w WHERE w.run=r.run AND w.status='launch-failed'))) ORDER BY o.rowid);")).
+If not (archive_list_text(pending, 0) is "found"), give back 1.
+Change tokens to provider_json_tokens(archive_list_text(pending, 1)).
+Change items to provider_items(tokens, 0).
+For each item in items.
+Let occurrence be provider_value(tokens, item).
+Let result be schedule_dispatch_occurrence(database, database_path, occurrence, profile, reserve, batch).
+Let lookup be [occurrence].
+Let session be history_collect_one(checkpoint_prepare(database, "SELECT r.session FROM echo_schedule_occurrences o JOIN echo_schedules s ON s.identity=o.schedule JOIN echo_runs r ON r.run=s.origin_run WHERE o.identity=?1;", lookup)).
+If not (archive_list_text(session, 0) is "found") or schedule_dispatch_status(database, archive_list_text(session, 1), occurrence, result) is not 0.
+Give back 1.
+Done.
+Done.
+Let delegation be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_delegations';")).
+If archive_list_text(delegation, 0) is "found".
+Let parents be history_collect_one(archive_prepare(database, "SELECT COALESCE(json_group_array(run),'[]') FROM (SELECT DISTINCT p.run FROM echo_delegations d JOIN echo_runs p ON p.run=d.parent LEFT JOIN echo_web_workers w ON w.run=p.run WHERE p.state='completed' OR (p.state='ready' AND w.status='completed'));")).
+Let parent_tokens be provider_json_tokens(archive_list_text(parents, 1)).
+If parent_tokens is not 0.
+For each item in provider_items(parent_tokens, 0).
+Let parent_run be provider_value(parent_tokens, item).
+Let collected be delegation_collect(database, parent_run).
+If collected is "collected" or collected is "none".
+Let dispatched be job_dispatch_admitted(database, database_path, parent_run, profile, reserve, batch).
+Done.
+Done.
+Done.
+Change pending to history_collect_one(archive_prepare(database, "SELECT COALESCE(json_group_array(child),'[]') FROM (SELECT d.child FROM echo_delegations d JOIN echo_runs r ON r.run=d.child WHERE r.state='ready' AND (NOT EXISTS(SELECT 1 FROM echo_web_workers w WHERE w.run=r.run) OR EXISTS(SELECT 1 FROM echo_web_workers w WHERE w.run=r.run AND w.status='launch-failed')) ORDER BY d.rowid);")).
+If not (archive_list_text(pending, 0) is "found"), give back 1.
+Change tokens to provider_json_tokens(archive_list_text(pending, 1)).
+Change items to provider_items(tokens, 0).
+For each item in items.
+Let child be provider_value(tokens, item).
+Let result be job_dispatch_admitted(database, database_path, child, profile, reserve, batch).
+Let lookup be [child].
+Let parent be history_collect_one(checkpoint_prepare(database, "SELECT r.session FROM echo_delegations d JOIN echo_runs r ON r.run=d.parent WHERE d.child=?1;", lookup)).
+If not (archive_list_text(parent, 0) is "found") or schedule_dispatch_status(database, archive_list_text(parent, 1), child, result) is not 0.
+Give back 1.
+Done.
+Done.
+Otherwise if not (archive_list_text(delegation, 0) is "end"), give back 1.
+Give back 0.
+Done.
 
 # Dedicated process: no model runs or mutable UI state share this heap.
 # It exits when its launching server exits; the server reaps/restarts it.
-define schedule_service with database_path as Str and profile as Str and reserve as Int and batch as Int and parent as Int returning Int:
-    set database to archive_open(database_path)
-    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
-    if database equals 0 or else library equals 0:
-        return 1
-    set owner to compaction_lock_acquire(database and "schedule-service" and library)
-    if owner < 0:
-        set closed to sql_close(database)
-        set closed to ep_dlclose(library)
-        return 1
-    set parent_function to ep_dlsym(library and "getppid")
-    if parent <= 1:
-        set closed to net_close(owner)
-        set closed to sql_close(database)
-        set closed to ep_dlclose(library)
-        return 1
-    set idle to channel
-    set waits to [idle]
-    set last_sleep_ms to 0
-    repeat while ep_dlcall0(parent_function) equals parent:
-        set result to schedule_tick(database and database_path and profile and reserve and batch and ep_time_now_ms())
-        if result is not equal to 0:
-            set recorded to echo_diagnostic("schedule-tick-deferred" and "archive-or-authority" and result)
-        set reaped to echo_reap_requests()
-        set sleep_now to ep_time_now_ms()
-        if echo_maintenance_active() equals 0 and sleep_now - last_sleep_ms >= 60000:
-            set last_sleep_ms to sleep_now
-            set sleep_tick_result to sleep_consolidation_idle_tick(database)
-        # Polling cadence, not a turn, token, context or number-of-jobs limit.
-        set waited to select(waits and 1000)
-    set closed to net_close(owner)
-    set closed to sql_close(database)
-    return ep_dlclose(library)
+To schedule_service with database_path (Text), profile (Text), reserve (Number), batch (Number), and parent (Number) returning Number.
+Let database be archive_open(database_path).
+Let library be ep_dlopen("/usr/lib/libSystem.B.dylib").
+If database is 0 or library is 0, give back 1.
+Let owner be compaction_lock_acquire(database, "schedule-service", library).
+If owner is less than 0.
+Let closed be sql_close(database).
+Change closed to ep_dlclose(library).
+Give back 1.
+Done.
+Let parent_function be ep_dlsym(library, "getppid").
+If parent is at most 1.
+Let closed be net_close(owner).
+Change closed to sql_close(database).
+Change closed to ep_dlclose(library).
+Give back 1.
+Done.
+Let idle be channel.
+Let waits be [idle].
+Let last_sleep_ms be 0.
+Repeat while ep_dlcall0(parent_function) is parent.
+Let result be schedule_tick(database, database_path, profile, reserve, batch, ep_time_now_ms()).
+If result is not 0.
+Let recorded be echo_diagnostic("schedule-tick-deferred", "archive-or-authority", result).
+Done.
+Let reaped be echo_reap_requests().
+Let sleep_now be ep_time_now_ms().
+If echo_maintenance_active() is 0 and sleep_now - last_sleep_ms is at least 60000.
+Change last_sleep_ms to sleep_now.
+Let sleep_tick_result be sleep_consolidation_idle_tick(database).
+Done.
+Let waited be select(waits, 1000).
+Done.
+Let closed be net_close(owner).
+Change closed to sql_close(database).
+Give back ep_dlclose(library).
+Done.

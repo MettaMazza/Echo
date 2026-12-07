@@ -1,125 +1,148 @@
-import "../jobs/task_checklist"
-import "../jobs/delegation_run"
-import "../security/tool_policy"
-import "../security/group_history"
-import "../web/cancellation"
-import "../web/activity"
-import "history_tools"
+Use "../jobs/task_checklist".
+Use "../jobs/delegation_run".
+Use "../security/tool_policy".
+Use "../security/group_history".
+Use "../web/cancellation".
+Use "../web/activity".
+Use "history_tools".
 
 # Workers are launched by the durable scheduler, outside this tool's process.
-define delegation_tool_execute with database as Int and run as Str and call_id as Str returning Str:
-    if tool_policy_allows(database and run and call_id and "delegate_task") equals 0:
-        return "{\"status\":\"not-authorized\"}"
-    set status to delegation_materialize(database and run and call_id)
-    set result to concat("{\"status\":" and provider_quote(status))
-    if status equals "materialized" or else status equals "already-materialized":
-        set result to concat(result and concat(",\"run\":" and provider_quote(concat(run and concat(":delegate:" and call_id)))))
-        set result to concat(result and ",\"execution\":\"Task accepted for independent execution; admission is not completion. The scheduler automatically delivers terminal results and wakes the parent to report them. Inspect delegation_status when progress inspection is needed; repeated polling is unnecessary.\"")
-    return concat(result and "}")
+To delegation_tool_execute with database (Number), run (Text), and call_id (Text) returning Text.
+If tool_policy_allows(database, run, call_id, "delegate_task") is 0.
+Give back "{\"status\":\"not-authorized\"}".
+Done.
+Let status be delegation_materialize(database, run, call_id).
+Let result be "{\"status\":" joined with provider_quote(status).
+If status is "materialized" or status is "already-materialized".
+Change result to result joined with (",\"run\":" joined with provider_quote(run joined with (":delegate:" joined with call_id))).
+Change result to result joined with ",\"execution\":\"Task accepted for independent execution; admission is not completion. The scheduler automatically delivers terminal results and wakes the parent to report them. Inspect delegation_status when progress inspection is needed; repeated polling is unnecessary.\"".
+Done.
+Give back result joined with "}".
+Done.
 
-define delegation_status_execute with database as Int and run as Str and call_id as Str and arguments as Str returning Str:
-    if tool_policy_allows(database and run and call_id and "delegation_status") equals 0:
-        return "{\"status\":\"not-authorized\"}"
-    set tokens to provider_json_tokens(arguments)
-    if tokens equals 0 or else provider_unique_objects(tokens) equals 0 or else not (provider_kind(tokens and 0) equals "{"):
-        return "{\"status\":\"invalid-arguments\"}"
-    set target_field to provider_member(tokens and 0 and "run")
-    if not (provider_kind(tokens and target_field) equals "string"):
-        return "{\"status\":\"invalid-arguments\"}"
-    set index to 1
-    repeat while not (provider_kind(tokens and index) equals "}"):
-        set key to provider_value(tokens and index)
-        if not (key equals "run" or else key equals "history"):
-            return "{\"status\":\"invalid-arguments\"}"
-        set index to provider_after(tokens and index + 2)
-        if provider_kind(tokens and index) equals ",":
-            set index to index + 1
-    set target to provider_value(tokens and target_field)
-    if sql_execute(database and "BEGIN;") is not equal to 0:
-        return "{\"status\":\"database-busy\"}"
-    # Later turns in the same conversation may inspect the same owner's child.
-    set values to [run,target]
-    set row to history_collect_one(checkpoint_prepare(database and "SELECT r.session,r.state,r.last_event,COALESCE((SELECT w.status FROM echo_web_workers w WHERE w.run=r.run),'unclaimed'),(SELECT COUNT(*) FROM echo_events g WHERE g.kind='guidance_received' AND json_extract(g.payload,'$.run_id')=r.run AND NOT EXISTS(SELECT 1 FROM echo_events a WHERE a.kind='user_guidance' AND json_extract(a.payload,'$.source_event')=g.event)),COALESCE((SELECT a.event FROM echo_events a WHERE a.kind='user_guidance' AND json_extract(a.payload,'$.run_id')=r.run ORDER BY a.sequence DESC LIMIT 1),'') FROM echo_delegations d JOIN echo_runs r ON r.run=d.child WHERE d.child=?2 AND EXISTS(SELECT 1 FROM echo_runs origin JOIN echo_runs current ON current.session=origin.session JOIN echo_run_authority oa ON oa.run=origin.run JOIN echo_run_authority ca ON ca.run=current.run AND ca.principal=oa.principal WHERE origin.run=d.parent AND current.run=?1);" and values))
-    set result to "{\"status\":\"not-found\"}"
-    if archive_list_text(row and 0) equals "found":
-        if run_authority_allows(database and target and "user") equals 0 or else group_history_allows(database and archive_list_text(row and 1)) equals 0:
-            set result to "{\"status\":\"authority-changed\"}"
-        else:
-            set result to concat("{\"status\":\"found\",\"run\":" and provider_quote(target))
-            set checklist to task_checklist_read(database and target)
-            if string_length(checklist) > 0:
-                set result to concat(result and concat(",\"checklist\":" and checklist))
-            set result to concat(result and concat(",\"activity\":" and provider_quote(web_run_activity(database and target))))
-            set result to concat(result and concat(",\"compaction\":" and web_run_compaction(database and target)))
-            set latest_values to create_list()
-            set added to append_list(latest_values and archive_list_text(row and 1))
-            set latest to history_collect_one(checkpoint_prepare(database and "SELECT event FROM echo_events WHERE session=? AND kind='model_request' ORDER BY sequence DESC LIMIT 1;" and latest_values))
-            set result to concat(result and concat(",\"latest_context_event\":" and provider_quote(archive_list_text(latest and 1))))
-            set history_field to provider_member(tokens and 0 and "history")
-            if history_field >= 0:
-                set history_arguments to provider_value(tokens and history_field)
-                set history_tokens to provider_json_tokens(history_arguments)
-                set operation to "history_search"
-                if provider_member(history_tokens and 0 and "event") >= 0:
-                    set operation to "history_read"
-                set history_result to history_tool_execute_snapshot(database and archive_list_text(row and 1) and operation and history_arguments)
-                set result to concat(result and concat(",\"history\":" and history_result))
-            set result to concat(result and concat(",\"state\":" and provider_quote(archive_list_text(row and 2))))
-            set result to concat(result and concat(",\"last_event\":" and provider_quote(archive_list_text(row and 3))))
-            set result to concat(result and concat(",\"worker_status\":" and provider_quote(archive_list_text(row and 4))))
-            set result to concat(result and concat(",\"pending_messages\":" and archive_list_text(row and 5)))
-            set result to concat(result and concat(",\"last_applied_message\":" and provider_quote(archive_list_text(row and 6))))
-            if archive_list_text(row and 2) equals "completed" or else archive_list_text(row and 2) equals "failed" or else archive_list_text(row and 2) equals "cancelled":
-                set event to archive_read_event(database and archive_list_text(row and 3))
-                if event equals 0:
-                    set ignored to sql_execute(database and "ROLLBACK;")
-                    return "{\"status\":\"archive-error\"}"
-                set result to concat(result and concat(",\"result_kind\":" and provider_quote(archive_list_text(event and 2))))
-                set result to concat(result and concat(",\"result_payload\":" and provider_quote(archive_list_text(event and 3))))
-                set result to concat(result and concat(",\"result_digest\":" and provider_quote(archive_list_text(event and 6))))
-            set result to concat(result and "}")
-    else if not (archive_list_text(row and 0) equals "end"):
-        set result to "{\"status\":\"database-error\"}"
-    if sql_execute(database and "COMMIT;") is not equal to 0:
-        set ignored to sql_execute(database and "ROLLBACK;")
-        return "{\"status\":\"database-error\"}"
-    return result
+To delegation_status_execute with database (Number), run (Text), call_id (Text), and arguments (Text) returning Text.
+If tool_policy_allows(database, run, call_id, "delegation_status") is 0.
+Give back "{\"status\":\"not-authorized\"}".
+Done.
+Let tokens be provider_json_tokens(arguments).
+If tokens is 0 or provider_unique_objects(tokens) is 0 or not (provider_kind(tokens, 0) is "{").
+Give back "{\"status\":\"invalid-arguments\"}".
+Done.
+Let target_field be provider_member(tokens, 0, "run").
+If not (provider_kind(tokens, target_field) is "string").
+Give back "{\"status\":\"invalid-arguments\"}".
+Done.
+Let index be 1.
+Repeat while not (provider_kind(tokens, index) is "}").
+Let key be provider_value(tokens, index).
+If not (key is "run" or else key is "history").
+Give back "{\"status\":\"invalid-arguments\"}".
+Done.
+Change index to provider_after(tokens, index + 2).
+If provider_kind(tokens, index) is ",", increase index by 1.
+Done.
+Let target be provider_value(tokens, target_field).
+If sql_execute(database, "BEGIN;") is not 0.
+Give back "{\"status\":\"database-busy\"}".
+Done.
+Let values be [run, target].
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT r.session,r.state,r.last_event,COALESCE((SELECT w.status FROM echo_web_workers w WHERE w.run=r.run),'unclaimed'),(SELECT COUNT(*) FROM echo_events g WHERE g.kind='guidance_received' AND json_extract(g.payload,'$.run_id')=r.run AND NOT EXISTS(SELECT 1 FROM echo_events a WHERE a.kind='user_guidance' AND json_extract(a.payload,'$.source_event')=g.event)),COALESCE((SELECT a.event FROM echo_events a WHERE a.kind='user_guidance' AND json_extract(a.payload,'$.run_id')=r.run ORDER BY a.sequence DESC LIMIT 1),'') FROM echo_delegations d JOIN echo_runs r ON r.run=d.child WHERE d.child=?2 AND EXISTS(SELECT 1 FROM echo_runs origin JOIN echo_runs current ON current.session=origin.session JOIN echo_run_authority oa ON oa.run=origin.run JOIN echo_run_authority ca ON ca.run=current.run AND ca.principal=oa.principal WHERE origin.run=d.parent AND current.run=?1);", values)).
+Let result be "{\"status\":\"not-found\"}".
+If archive_list_text(row, 0) is "found".
+If run_authority_allows(database, target, "user") is 0 or group_history_allows(database, archive_list_text(row, 1)) is 0.
+Change result to "{\"status\":\"authority-changed\"}".
+Otherwise.
+Change result to "{\"status\":\"found\",\"run\":" joined with provider_quote(target).
+Let checklist be task_checklist_read(database, target).
+If the length of checklist is greater than 0.
+Change result to result joined with (",\"checklist\":" joined with checklist).
+Done.
+Change result to result joined with (",\"activity\":" joined with provider_quote(web_run_activity(database, target))).
+Change result to result joined with (",\"compaction\":" joined with web_run_compaction(database, target)).
+Let latest_values be an empty list.
+Let added be append_list(latest_values, archive_list_text(row, 1)).
+Let latest be history_collect_one(checkpoint_prepare(database, "SELECT event FROM echo_events WHERE session=? AND kind='model_request' ORDER BY sequence DESC LIMIT 1;", latest_values)).
+Change result to result joined with (",\"latest_context_event\":" joined with provider_quote(archive_list_text(latest, 1))).
+Let history_field be provider_member(tokens, 0, "history").
+If history_field is at least 0.
+Let history_arguments be provider_value(tokens, history_field).
+Let history_tokens be provider_json_tokens(history_arguments).
+Let operation be "history_search".
+If provider_member(history_tokens, 0, "event") is at least 0.
+Change operation to "history_read".
+Done.
+Let history_result be history_tool_execute_snapshot(database, archive_list_text(row, 1), operation, history_arguments).
+Change result to result joined with (",\"history\":" joined with history_result).
+Done.
+Change result to result joined with (",\"state\":" joined with provider_quote(archive_list_text(row, 2))).
+Change result to result joined with (",\"last_event\":" joined with provider_quote(archive_list_text(row, 3))).
+Change result to result joined with (",\"worker_status\":" joined with provider_quote(archive_list_text(row, 4))).
+Change result to result joined with (",\"pending_messages\":" joined with archive_list_text(row, 5)).
+Change result to result joined with (",\"last_applied_message\":" joined with provider_quote(archive_list_text(row, 6))).
+If archive_list_text(row, 2) is "completed" or archive_list_text(row, 2) is "failed" or archive_list_text(row, 2) is "cancelled".
+Let event be archive_read_event(database, archive_list_text(row, 3)).
+If event is 0.
+Let ignored be sql_execute(database, "ROLLBACK;").
+Give back "{\"status\":\"archive-error\"}".
+Done.
+Change result to result joined with (",\"result_kind\":" joined with provider_quote(archive_list_text(event, 2))).
+Change result to result joined with (",\"result_payload\":" joined with provider_quote(archive_list_text(event, 3))).
+Change result to result joined with (",\"result_digest\":" joined with provider_quote(archive_list_text(event, 6))).
+Done.
+Change result to result joined with "}".
+Done.
+Otherwise if not (archive_list_text(row, 0) is "end").
+Change result to "{\"status\":\"database-error\"}".
+Done.
+If sql_execute(database, "COMMIT;") is not 0.
+Let ignored be sql_execute(database, "ROLLBACK;").
+Give back "{\"status\":\"database-error\"}".
+Done.
+Give back result.
+Done.
 
 # Messages remain inside the existing child run. The tool call identity is the
 # delivery identity, so repeating an interrupted dispatch cannot enqueue twice.
-define delegation_message_execute with database as Int and run as Str and call_id as Str and arguments as Str returning Str:
-    if tool_policy_allows(database and run and call_id and "delegation_message") equals 0:
-        return "{\"status\":\"not-authorized\"}"
-    set tokens to provider_json_tokens(arguments)
-    if tokens equals 0 or else provider_unique_objects(tokens) equals 0 or else not (provider_kind(tokens and 0) equals "{"):
-        return "{\"status\":\"invalid-arguments\"}"
-    set target_field to provider_member(tokens and 0 and "run")
-    set message_field to provider_member(tokens and 0 and "message")
-    if not (provider_kind(tokens and target_field) equals "string") or else not (provider_kind(tokens and message_field) equals "string") or else string_length(string_trim(provider_value(tokens and message_field))) equals 0:
-        return "{\"status\":\"invalid-arguments\"}"
-    set index to 1
-    repeat while not (provider_kind(tokens and index) equals "}"):
-        if not (provider_value(tokens and index) equals "run" or else provider_value(tokens and index) equals "message"):
-            return "{\"status\":\"invalid-arguments\"}"
-        set index to provider_after(tokens and index + 2)
-        if provider_kind(tokens and index) equals ",":
-            set index to index + 1
-    set target to provider_value(tokens and target_field)
-    set values to [run,target]
-    set origin to history_collect_one(checkpoint_prepare(database and "SELECT a.device FROM echo_delegations d JOIN echo_run_authority a ON a.run=?1 WHERE d.child=?2 AND EXISTS(SELECT 1 FROM echo_runs origin JOIN echo_runs current ON current.session=origin.session JOIN echo_run_authority oa ON oa.run=origin.run JOIN echo_run_authority ca ON ca.run=current.run AND ca.principal=oa.principal WHERE origin.run=d.parent AND current.run=?1);" and values))
-    if not (archive_list_text(origin and 0) equals "found"):
-        return "{\"status\":\"not-found\"}"
-    set identity to concat(run and concat(":delegation-message:" and call_id))
-    if web_guidance_request(database and archive_list_text(origin and 1) and target and identity and provider_value(tokens and message_field)) is not equal to 0:
-        return "{\"status\":\"not-delivered\",\"recovery\":\"Inspect child state and authority. Terminal tasks cannot accept new guidance.\"}"
-    set event to concat(target and concat(":guidance:" and identity))
-    set applied_values to [concat(event and ":applied")]
-    set applied to history_collect_one(checkpoint_prepare(database and "SELECT event FROM echo_events WHERE event=?1 AND kind='user_guidance';" and applied_values))
-    set status to "queued"
-    if archive_list_text(applied and 0) equals "found":
-        set status to "applied"
-    else if not (archive_list_text(applied and 0) equals "end"):
-        set status to "accepted-status-unavailable"
-    set result to concat("{\"status\":" and provider_quote(status))
-    set result to concat(result and concat(",\"run\":" and provider_quote(target)))
-    return concat(result and concat(",\"guidance_event\":" and concat(provider_quote(event) and "}")))
+To delegation_message_execute with database (Number), run (Text), call_id (Text), and arguments (Text) returning Text.
+If tool_policy_allows(database, run, call_id, "delegation_message") is 0.
+Give back "{\"status\":\"not-authorized\"}".
+Done.
+Let tokens be provider_json_tokens(arguments).
+If tokens is 0 or provider_unique_objects(tokens) is 0 or not (provider_kind(tokens, 0) is "{").
+Give back "{\"status\":\"invalid-arguments\"}".
+Done.
+Let target_field be provider_member(tokens, 0, "run").
+Let message_field be provider_member(tokens, 0, "message").
+If not (provider_kind(tokens, target_field) is "string") or not (provider_kind(tokens, message_field) is "string") or the length of (the trimmed of provider_value(tokens, message_field)) is 0.
+Give back "{\"status\":\"invalid-arguments\"}".
+Done.
+Let index be 1.
+Repeat while not (provider_kind(tokens, index) is "}").
+If not (provider_value(tokens, index) is "run" or else provider_value(tokens, index) is "message").
+Give back "{\"status\":\"invalid-arguments\"}".
+Done.
+Change index to provider_after(tokens, index + 2).
+If provider_kind(tokens, index) is ",", increase index by 1.
+Done.
+Let target be provider_value(tokens, target_field).
+Let values be [run, target].
+Let origin be history_collect_one(checkpoint_prepare(database, "SELECT a.device FROM echo_delegations d JOIN echo_run_authority a ON a.run=?1 WHERE d.child=?2 AND EXISTS(SELECT 1 FROM echo_runs origin JOIN echo_runs current ON current.session=origin.session JOIN echo_run_authority oa ON oa.run=origin.run JOIN echo_run_authority ca ON ca.run=current.run AND ca.principal=oa.principal WHERE origin.run=d.parent AND current.run=?1);", values)).
+If not (archive_list_text(origin, 0) is "found").
+Give back "{\"status\":\"not-found\"}".
+Done.
+Let identity be run joined with (":delegation-message:" joined with call_id).
+If web_guidance_request(database, archive_list_text(origin, 1), target, identity, provider_value(tokens, message_field)) is not 0.
+Give back "{\"status\":\"not-delivered\",\"recovery\":\"Inspect child state and authority. Terminal tasks cannot accept new guidance.\"}".
+Done.
+Let event be target joined with (":guidance:" joined with identity).
+Let applied_values be [event joined with ":applied"].
+Let applied be history_collect_one(checkpoint_prepare(database, "SELECT event FROM echo_events WHERE event=?1 AND kind='user_guidance';", applied_values)).
+Let status be "queued".
+If archive_list_text(applied, 0) is "found", change status to "applied".
+Otherwise if not (archive_list_text(applied, 0) is "end").
+Change status to "accepted-status-unavailable".
+Done.
+Let result be "{\"status\":" joined with provider_quote(status).
+Change result to result joined with (",\"run\":" joined with provider_quote(target)).
+Give back result joined with (",\"guidance_event\":" joined with (provider_quote(event) joined with "}")).
+Done.

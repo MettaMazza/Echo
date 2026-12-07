@@ -1,220 +1,236 @@
-import "../../app/web/attachments"
-import "fs"
-import "../../app/context/recap_sources"
-import "../../app/context/attachment_revision"
-import "../../app/context/recap_repair"
-import "../../app/context/recap_merge"
-import "../../app/web/attachment_visibility"
-import "../../app/jobs/delegation_schema"
-import "../../app/agent/run_messages"
-import "../../app/archive/history"
-import "../fixtures/generation_fixture"
-import "../fixtures/recap_candidate_fixture"
+Use "../../app/web/attachments".
+Use "fs".
+Use "../../app/context/recap_sources".
+Use "../../app/context/attachment_revision".
+Use "../../app/context/recap_repair".
+Use "../../app/context/recap_merge".
+Use "../../app/web/attachment_visibility".
+Use "../../app/jobs/delegation_schema".
+Use "../../app/agent/run_messages".
+Use "../../app/archive/history".
+Use "../fixtures/generation_fixture".
+Use "../fixtures/recap_candidate_fixture".
 
-define main returning Int:
-    if get_argument_count() is not equal to 3:
-        return 1
-    set path to get_argument(1)
-    set database to archive_open(path)
-    if database equals 0 or else web_run_schema(database) is not equal to 0 or else web_attachment_schema(database) is not equal to 0 or else not (delegation_schema(database) equals "applied"):
-        return 1
-    if web_pairing_invite(database and "invite") is not equal to 0 or else web_device_pair(database and "invite" and "owner" and "Fixture" and "secret") is not equal to 0:
-        return 1
-    set submitted to web_submit_owned(database and "owner" and "request" and "" and "Read the attached note and cite its source.")
-    set session to ptr_to_str(get_list(submitted and 1))
-    set run to ptr_to_str(get_list(submitted and 2))
-    if write_file(get_argument(2) and "The attached word is café ☕.") is not equal to 1 or else web_attachment_register(database and "owner" and session and "note" and get_argument(2) and "note.txt" and "text/plain") is not equal to 0:
-        return 1
-    set listener to local_socket_listen(0)
-    if listener equals 0:
-        return 1
-    set delta to "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"read-original\",\"function\":{\"name\":\"attachment_read_text\",\"arguments\":\"{\\\"attachment\\\":\\\"note\\\",\\\"offset\\\":0,\\\"characters\\\":100}\"}}]},\"finish_reason\":\"tool_calls\"}]}"
-    set completed to channel
-    spawn generation_fixture(listener and delta and completed)
-    set messages to agent_run_messages(database and run)
-    set body to concat("{\"model\":\"fixture\",\"stream\":true,\"messages\":" and concat(messages and concat(",\"tools\":" and concat(session_tool_schemas() and "}"))))
-    set generated to agent_generate_local(database and run and "first-request" and body and get_list(listener and 2) and "/v1/chat/completions" and -1 and 65536 and "0")
-    set fixture_result to receive from completed
-    if generated is not equal to 0 or else fixture_result is not equal to 0:
-        return 1
-    if agent_tool_step(database and run) is not equal to 0:
-        return 1
-    if sql_execute(database and "CREATE TRIGGER reject_ready BEFORE UPDATE OF state ON echo_runs WHEN NEW.state='ready' BEGIN SELECT RAISE(ABORT,'fixture transition failure'); END;") is not equal to 0 or else agent_tool_step(database and run) equals 0:
-        return 1
-    set count to history_collect_one(archive_prepare(database and "SELECT COUNT(*) FROM echo_events WHERE kind='agent_observation';"))
-    if not (ptr_to_str(get_list(count and 1)) equals "0") or else sql_execute(database and "DROP TRIGGER reject_ready;") is not equal to 0:
-        display "FAIL: failed transition left an orphan observation."
-        return 1
-    repeat while 1 equals 1:
-        set row to agent_run_read(database and run)
-        if row equals 0:
-            return 1
-        if ptr_to_str(get_list(row and 2)) equals "ready":
-            break
-        if agent_tool_step(database and run) is not equal to 0:
-            return 1
-    # Restart the database connection before constructing the next request.
-    if sql_close(database) is not equal to 0:
-        return 1
-    set database to archive_open(path)
-    set messages to agent_run_messages(database and run)
-    set tokens to provider_json_tokens(messages)
-    if tokens equals 0:
-        return 1
-    set items to provider_items(tokens and 0)
-    set observation to ""
-    for each item in items:
-        if provider_value(tokens and provider_member(tokens and item and "role")) equals "tool":
-            set observation to provider_value(tokens and provider_member(tokens and item and "content"))
-    set observation_tokens to provider_json_tokens(observation)
-    if observation_tokens equals 0:
-        return 1
-    # Tool observations are now inside the runtime's source-boundary envelope.
-    # Assert that boundary rather than weakening production output for this test.
-    if string_length(provider_value(observation_tokens and provider_member(observation_tokens and 0 and "source_boundary"))) equals 0:
-        return 2
-    set observation to agent_json_source(observation and observation_tokens and provider_member(observation_tokens and 0 and "observation"))
-    set observation_tokens to provider_json_tokens(observation)
-    if observation_tokens equals 0:
-        return 3
-    if not (provider_value(observation_tokens and provider_member(observation_tokens and 0 and "text")) equals "The attached word is café ☕."):
-        return 1
-    if not (provider_value(observation_tokens and provider_member(observation_tokens and 0 and "event")) equals "note:attachment") or else not (provider_value(observation_tokens and provider_member(observation_tokens and 0 and "sha256")) equals ep_sha256("The attached word is café ☕.")):
-        return 1
-    # Complete a synthetic note manifest before exclusion, then prove it is refused.
-    set before_run to agent_run_read(database and run)
-    set before_end to archive_list_text(before_run and 3)
-    if recap_job_create(database and session and before_end and "pre-exclusion-job") is not equal to 0:
-        return 50
-    set manifest to archive_read_event(database and "pre-exclusion-job")
-    set manifest_tokens to provider_json_tokens(archive_list_text(manifest and 3))
-    set manifest_records to provider_items(manifest_tokens and provider_member(manifest_tokens and 0 and "records"))
-    for each record in manifest_records:
-        set identity to provider_value(manifest_tokens and provider_member(manifest_tokens and record and "event"))
-        set piece to history_read_piece(database and session and identity and 0 and 1)
-        set payload to concat("{\"job\":\"pre-exclusion-job\",\"source_end\":" and provider_quote(before_end))
-        set payload to concat(payload and concat(",\"source_event\":" and provider_quote(identity)))
-        set payload to concat(payload and concat(",\"source_digest\":" and provider_quote(archive_list_text(piece and 5))))
-        set payload to concat(payload and concat(",\"offset\":0,\"next_offset\":" and archive_list_text(piece and 4)))
-        set payload to concat(payload and ",\"notes\":\"Synthetic preserved café source detail\"}")
-        if archive_append(database and session and concat("old-note:" and identity) and "recap_fragment_notes" and payload and "fixture") is not equal to 0:
-            return 51
-    if string_length(recap_merge_sources(database and session and "pre-exclusion-job")) equals 0:
-        return 52
-    if not (attachment_context_revision(database and session) equals "0"):
-        return 42
-    set legacy_checkpoint to ["", "", "", "", "", "", "{}"]
-    if attachment_checkpoint_current(database and session and legacy_checkpoint) is not equal to 1:
-        return 43
-    set unrelated to web_submit_owned(database and "owner" and "unrelated" and "" and "Separate conversation.")
-    set unrelated_session to archive_list_text(unrelated and 1)
-    set change to provider_json_tokens("{\"action\":\"exclude\",\"attachment\":\"note\",\"identity\":\"exclude-note\",\"previous\":\"\"}")
-    if not (web_attachment_visibility(database and "owner" and change) equals "recorded"):
-        return 30
-    if string_length(recap_merge_sources(database and session and "pre-exclusion-job")) is not equal to 0:
-        return 53
-    set withheld to recap_read_piece(database and session and "first-request:call:0:result" and 0 and 10000)
-    if not (archive_list_text(withheld and 0) equals "found") or else string_contains(archive_list_text(withheld and 7) and "café") > 0 or else not (archive_list_text(withheld and 8) equals "excluded"):
-        return 54
-    set fragment to recap_fragment_source(before_end and withheld and 0 and http_decimal(archive_list_text(withheld and 4)))
-    if string_contains(fragment and "withholding-notice") equals 0 or else string_contains(fragment and "retained-original") equals 0:
-        return 55
-    set second_piece to recap_read_piece(database and session and "first-request:call:0:result" and 11 and 17)
-    if not (archive_list_text(second_piece and 7) equals ptr_to_str(substring(archive_list_text(withheld and 7) and 11 and 17))):
-        return 56
-    set revision to attachment_context_revision(database and session)
-    if revision equals "0" or else string_length(revision) equals 0 or else attachment_checkpoint_current(database and session and legacy_checkpoint) is not equal to 0:
-        return 44
-    if not (attachment_context_revision(database and unrelated_session) equals "0"):
-        return 45
-    set checkpoint to ["", "", "", "", "", "", concat("{\"attachment_context_revision\":" and concat(provider_quote(revision) and "}"))]
-    if attachment_checkpoint_current(database and session and checkpoint) is not equal to 1:
-        return 46
-    set hidden to agent_run_messages(database and run)
-    if provider_json_tokens(hidden) equals 0 or else string_contains(hidden and "café") is not equal to 0 or else string_contains(hidden and "excluded-from-context") equals 0 or else string_contains(hidden and "read-original") equals 0:
-        display hidden
-        return 31
-    set current to agent_run_read(database and run)
-    set sources to recap_sources(database and session and archive_list_text(current and 3))
-    if provider_json_tokens(sources) equals 0 or else string_contains(sources and "café") is not equal to 0 or else string_contains(sources and "context_visibility") equals 0 or else string_contains(sources and "first-request:call:0:result") equals 0:
-        return 40
-    # A deterministic repaired draft must carry the same nonzero visibility revision.
-    set source_tokens to provider_json_tokens(sources)
-    set records to provider_items(source_tokens and provider_member(source_tokens and 0 and "records"))
-    set references to ""
-    set judgments to ""
-    set comma to ""
-    for each record in records:
-        set identity to provider_value(source_tokens and provider_member(source_tokens and record and "event"))
-        set references to concat(references and concat(comma and provider_quote(identity)))
-        set judgment to concat("{\"event\":" and provider_quote(identity))
-        set judgment to concat(judgment and ",\"verdict\":\"covered\",\"explanation\":\"Fixture record\"}")
-        set judgments to concat(judgments and concat(comma and judgment))
-        set comma to ","
-    set endpoint to archive_list_text(current and 3)
-    set candidate to concat("{\"source_end\":" and provider_quote(endpoint))
-    set candidate to concat(candidate and concat(",\"summary\":\"Fixture recap\",\"summary_sources\":[" and concat(references and "],\"state\":{")))
-    set comma to ""
-    for each category in recap_categories():
-        set candidate to concat(candidate and concat(comma and concat(provider_quote(category) and ":[]")))
-        set comma to ","
-    set candidate to concat(candidate and "}}")
-    set feedback to concat("{\"candidate_digest\":" and provider_quote(ep_sha256(candidate)))
-    set feedback to concat(feedback and concat(",\"source_end\":" and provider_quote(endpoint)))
-    set feedback to concat(feedback and concat(",\"records\":[" and concat(judgments and "],\"findings\":[\"Keep the original request pending.\"]}")))
-    set repair_listener to local_socket_listen(0)
-    set repair_completed to channel
-    set repair_port to get_list(repair_listener and 2)
-    set fixture_candidate to concat(candidate and "")
-    spawn recap_candidate_fixture(repair_listener and fixture_candidate and "café" and repair_completed)
-    set repaired to recap_repair_provider(database and session and endpoint and candidate and feedback and "revision-repair" and provider_llama_profile("fixture" and repair_port) and 1 and -1 and 65536)
-    if not (archive_list_text(repaired and 0) equals "structure-valid"):
-        display archive_list_text(repaired and 0)
-        return 48
-    set fixture_status to receive from repair_completed
-    if fixture_status is not equal to 0:
-        return 57
-    set receipt to archive_read_event(database and "revision-repair:candidate")
-    set receipt_tokens to provider_json_tokens(archive_list_text(receipt and 3))
-    if not (provider_value(receipt_tokens and provider_member(receipt_tokens and 0 and "attachment_context_revision")) equals revision):
-        return 49
-    set original to history_collect_one(checkpoint_prepare(database and "SELECT payload FROM echo_events WHERE kind='tool_result' AND session=?;" and [session]))
-    if string_contains(archive_list_text(original and 1) and "café") equals 0:
-        return 32
-    set change to provider_json_tokens("{\"action\":\"restore\",\"attachment\":\"note\",\"identity\":\"restore-note\",\"previous\":\"attachment-visibility:owner:exclude-note\"}")
-    if not (web_attachment_visibility(database and "owner" and change) equals "recorded") or else not (agent_run_messages(database and run) equals messages):
-        return 33
-    set restored_piece to recap_read_piece(database and session and "first-request:call:0:result" and 0 and 10000)
-    if string_contains(archive_list_text(restored_piece and 7) and "café") equals 0:
-        return 57
-    if attachment_checkpoint_current(database and session and checkpoint) is not equal to 0:
-        return 47
-    set sources to recap_sources(database and session and archive_list_text(current and 3))
-    if string_contains(sources and "café") equals 0:
-        return 41
-    # Exclusion blocks automatic replay, but a fresh explicit read stays usable.
-    set change to provider_json_tokens("{\"action\":\"exclude\",\"attachment\":\"note\",\"identity\":\"exclude-again\",\"previous\":\"attachment-visibility:owner:restore-note\"}")
-    if not (web_attachment_visibility(database and "owner" and change) equals "recorded"):
-        return 58
-    set reread_delta to "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"read-again\",\"function\":{\"name\":\"attachment_read_text\",\"arguments\":\"{\\\"attachment\\\":\\\"note\\\",\\\"offset\\\":0,\\\"characters\\\":100}\"}}]},\"finish_reason\":\"tool_calls\"}]}"
-    spawn generation_fixture(listener and reread_delta and completed)
-    set body to concat("{\"model\":\"fixture\",\"stream\":true,\"messages\":" and concat(agent_run_messages(database and run) and concat(",\"tools\":" and concat(session_tool_schemas() and "}"))))
-    if agent_generate_local(database and run and "reread-request" and body and get_list(listener and 2) and "/v1/chat/completions" and -1 and 65536 and "0") is not equal to 0:
-        return 59
-    set fixture_result to receive from completed
-    if fixture_result is not equal to 0:
-        return 60
-    repeat while not (archive_list_text(agent_run_read(database and run) and 2) equals "ready"):
-        if agent_tool_step(database and run) is not equal to 0:
-            return 61
-    if string_contains(agent_run_messages(database and run) and "café") equals 0 or else attachment_context_included(database and "note") is not equal to 0:
-        return 62
-    if string_contains(agent_run_messages_scoped(database and run and 0 and 0) and "café") is not equal to 0:
-        return 64
-    set endpoint to archive_list_text(agent_run_read(database and run) and 3)
-    if string_contains(recap_sources(database and session and endpoint) and "café") is not equal to 0:
-        return 63
-    if archive_verify(database and session) is not equal to 0 or else local_socket_close(listener) is not equal to 0 or else sql_close(database) is not equal to 0:
-        return 34
-    display "PASS: visibility revisions invalidate legacy and restored-policy checkpoints without affecting an unrelated session; recap source package withholds excluded tool content while preserving original event/digest references; restoration recovers original source text and archive remains intact."
-    return 0
+To start returning Number.
+If get_argument_count() is not 3, give back 1.
+Let path be get_argument(1).
+Let database be archive_open(path).
+If database is 0 or web_run_schema(database) is not 0 or web_attachment_schema(database) is not 0 or not (delegation_schema(database) is "applied").
+Give back 1.
+Done.
+If web_pairing_invite(database, "invite") is not 0 or web_device_pair(database, "invite", "owner", "Fixture", "secret") is not 0.
+Give back 1.
+Done.
+Let submitted be web_submit_owned(database, "owner", "request", "", "Read the attached note and cite its source.").
+Let session be ptr_to_str(the item 1 of submitted).
+Let run be ptr_to_str(the item 2 of submitted).
+If write_file(get_argument(2), "The attached word is café ☕.") is not 1 or web_attachment_register(database, "owner", session, "note", get_argument(2), "note.txt", "text/plain") is not 0.
+Give back 1.
+Done.
+Let listener be local_socket_listen(0).
+If listener is 0, give back 1.
+Let delta be "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"read-original\",\"function\":{\"name\":\"attachment_read_text\",\"arguments\":\"{\\\"attachment\\\":\\\"note\\\",\\\"offset\\\":0,\\\"characters\\\":100}\"}}]},\"finish_reason\":\"tool_calls\"}]}".
+Let completed be channel.
+Spawn generation_fixture(listener, delta, completed).
+Let messages be agent_run_messages(database, run).
+Let body be "{\"model\":\"fixture\",\"stream\":true,\"messages\":" joined with (messages joined with (",\"tools\":" joined with (session_tool_schemas() joined with "}"))).
+Let generated be agent_generate_local(database, run, "first-request", body, the item 2 of listener, "/v1/chat/completions", -1, 65536, "0").
+Let fixture_result be receive from completed.
+If generated is not 0 or fixture_result is not 0, give back 1.
+If agent_tool_step(database, run) is not 0, give back 1.
+If sql_execute(database, "CREATE TRIGGER reject_ready BEFORE UPDATE OF state ON echo_runs WHEN NEW.state='ready' BEGIN SELECT RAISE(ABORT,'fixture transition failure'); END;") is not 0 or agent_tool_step(database, run) is 0.
+Give back 1.
+Done.
+Let count be history_collect_one(archive_prepare(database, "SELECT COUNT(*) FROM echo_events WHERE kind='agent_observation';")).
+If not (ptr_to_str(the item 1 of count) is "0") or sql_execute(database, "DROP TRIGGER reject_ready;") is not 0.
+Say "FAIL: failed transition left an orphan observation.".
+Give back 1.
+Done.
+Repeat while 1 is 1.
+Let row be agent_run_read(database, run).
+If row is 0, give back 1.
+If ptr_to_str(the item 2 of row) is "ready", stop.
+If agent_tool_step(database, run) is not 0, give back 1.
+Done.
+If sql_close(database) is not 0, give back 1.
+Change database to archive_open(path).
+Change messages to agent_run_messages(database, run).
+Let tokens be provider_json_tokens(messages).
+If tokens is 0, give back 1.
+Let items be provider_items(tokens, 0).
+Let observation be "".
+For each item in items.
+If provider_value(tokens, provider_member(tokens, item, "role")) is "tool".
+Change observation to provider_value(tokens, provider_member(tokens, item, "content")).
+Done.
+Done.
+Let observation_tokens be provider_json_tokens(observation).
+If observation_tokens is 0, give back 1.
+If the length of provider_value(observation_tokens, provider_member(observation_tokens, 0, "source_boundary")) is 0.
+Give back 2.
+Done.
+Change observation to agent_json_source(observation, observation_tokens, provider_member(observation_tokens, 0, "observation")).
+Change observation_tokens to provider_json_tokens(observation).
+If observation_tokens is 0, give back 3.
+If not (provider_value(observation_tokens, provider_member(observation_tokens, 0, "text")) is "The attached word is café ☕.").
+Give back 1.
+Done.
+If not (provider_value(observation_tokens, provider_member(observation_tokens, 0, "event")) is "note:attachment") or not (provider_value(observation_tokens, provider_member(observation_tokens, 0, "sha256")) is ep_sha256("The attached word is café ☕.")).
+Give back 1.
+Done.
+Let before_run be agent_run_read(database, run).
+Let before_end be archive_list_text(before_run, 3).
+If recap_job_create(database, session, before_end, "pre-exclusion-job") is not 0.
+Give back 50.
+Done.
+Let manifest be archive_read_event(database, "pre-exclusion-job").
+Let manifest_tokens be provider_json_tokens(archive_list_text(manifest, 3)).
+Let manifest_records be provider_items(manifest_tokens, provider_member(manifest_tokens, 0, "records")).
+For each record in manifest_records.
+Let identity be provider_value(manifest_tokens, provider_member(manifest_tokens, record, "event")).
+Let piece be history_read_piece(database, session, identity, 0, 1).
+Let payload be "{\"job\":\"pre-exclusion-job\",\"source_end\":" joined with provider_quote(before_end).
+Change payload to payload joined with (",\"source_event\":" joined with provider_quote(identity)).
+Change payload to payload joined with (",\"source_digest\":" joined with provider_quote(archive_list_text(piece, 5))).
+Change payload to payload joined with (",\"offset\":0,\"next_offset\":" joined with archive_list_text(piece, 4)).
+Change payload to payload joined with ",\"notes\":\"Synthetic preserved café source detail\"}".
+If archive_append(database, session, "old-note:" joined with identity, "recap_fragment_notes", payload, "fixture") is not 0.
+Give back 51.
+Done.
+Done.
+If the length of recap_merge_sources(database, session, "pre-exclusion-job") is 0.
+Give back 52.
+Done.
+If not (attachment_context_revision(database, session) is "0"), give back 42.
+Let legacy_checkpoint be ["", "", "", "", "", "", "{}"].
+If attachment_checkpoint_current(database, session, legacy_checkpoint) is not 1.
+Give back 43.
+Done.
+Let unrelated be web_submit_owned(database, "owner", "unrelated", "", "Separate conversation.").
+Let unrelated_session be archive_list_text(unrelated, 1).
+Let change be provider_json_tokens("{\"action\":\"exclude\",\"attachment\":\"note\",\"identity\":\"exclude-note\",\"previous\":\"\"}").
+If not (web_attachment_visibility(database, "owner", change) is "recorded").
+Give back 30.
+Done.
+If the length of recap_merge_sources(database, session, "pre-exclusion-job") is not 0.
+Give back 53.
+Done.
+Let withheld be recap_read_piece(database, session, "first-request:call:0:result", 0, 10000).
+If not (archive_list_text(withheld, 0) is "found") or (archive_list_text(withheld, 7) contains "café") is greater than 0 or not (archive_list_text(withheld, 8) is "excluded").
+Give back 54.
+Done.
+Let fragment be recap_fragment_source(before_end, withheld, 0, http_decimal(archive_list_text(withheld, 4))).
+If (fragment contains "withholding-notice") is 0 or (fragment contains "retained-original") is 0.
+Give back 55.
+Done.
+Let second_piece be recap_read_piece(database, session, "first-request:call:0:result", 11, 17).
+If not (archive_list_text(second_piece, 7) is ptr_to_str(substring(archive_list_text(withheld, 7), 11, 17))).
+Give back 56.
+Done.
+Let revision be attachment_context_revision(database, session).
+If revision is "0" or the length of revision is 0 or attachment_checkpoint_current(database, session, legacy_checkpoint) is not 0.
+Give back 44.
+Done.
+If not (attachment_context_revision(database, unrelated_session) is "0").
+Give back 45.
+Done.
+Let checkpoint be ["", "", "", "", "", "", "{\"attachment_context_revision\":" joined with (provider_quote(revision) joined with "}")].
+If attachment_checkpoint_current(database, session, checkpoint) is not 1.
+Give back 46.
+Done.
+Let hidden be agent_run_messages(database, run).
+If provider_json_tokens(hidden) is 0 or (hidden contains "café") is not 0 or (hidden contains "excluded-from-context") is 0 or (hidden contains "read-original") is 0.
+Say hidden.
+Give back 31.
+Done.
+Let current be agent_run_read(database, run).
+Let sources be recap_sources(database, session, archive_list_text(current, 3)).
+If provider_json_tokens(sources) is 0 or (sources contains "café") is not 0 or (sources contains "context_visibility") is 0 or (sources contains "first-request:call:0:result") is 0.
+Give back 40.
+Done.
+Let source_tokens be provider_json_tokens(sources).
+Let records be provider_items(source_tokens, provider_member(source_tokens, 0, "records")).
+Let references be "".
+Let judgments be "".
+Let comma be "".
+For each record in records.
+Let identity be provider_value(source_tokens, provider_member(source_tokens, record, "event")).
+Change references to references joined with (comma joined with provider_quote(identity)).
+Let judgment be "{\"event\":" joined with provider_quote(identity).
+Change judgment to judgment joined with ",\"verdict\":\"covered\",\"explanation\":\"Fixture record\"}".
+Change judgments to judgments joined with (comma joined with judgment).
+Change comma to ",".
+Done.
+Let endpoint be archive_list_text(current, 3).
+Let candidate be "{\"source_end\":" joined with provider_quote(endpoint).
+Change candidate to candidate joined with (",\"summary\":\"Fixture recap\",\"summary_sources\":[" joined with (references joined with "],\"state\":{")).
+Change comma to "".
+For each category in recap_categories().
+Change candidate to candidate joined with (comma joined with (provider_quote(category) joined with ":[]")).
+Change comma to ",".
+Done.
+Change candidate to candidate joined with "}}".
+Let feedback be "{\"candidate_digest\":" joined with provider_quote(ep_sha256(candidate)).
+Change feedback to feedback joined with (",\"source_end\":" joined with provider_quote(endpoint)).
+Change feedback to feedback joined with (",\"records\":[" joined with (judgments joined with "],\"findings\":[\"Keep the original request pending.\"]}")).
+Let repair_listener be local_socket_listen(0).
+Let repair_completed be channel.
+Let repair_port be the item 2 of repair_listener.
+Let fixture_candidate be candidate joined with "".
+Spawn recap_candidate_fixture(repair_listener, fixture_candidate, "café", repair_completed).
+Let repaired be recap_repair_provider(database, session, endpoint, candidate, feedback, "revision-repair", provider_llama_profile("fixture", repair_port), 1, -1, 65536).
+If not (archive_list_text(repaired, 0) is "structure-valid").
+Say archive_list_text(repaired, 0).
+Give back 48.
+Done.
+Let fixture_status be receive from repair_completed.
+If fixture_status is not 0, give back 57.
+Let receipt be archive_read_event(database, "revision-repair:candidate").
+Let receipt_tokens be provider_json_tokens(archive_list_text(receipt, 3)).
+If not (provider_value(receipt_tokens, provider_member(receipt_tokens, 0, "attachment_context_revision")) is revision).
+Give back 49.
+Done.
+Let original be history_collect_one(checkpoint_prepare(database, "SELECT payload FROM echo_events WHERE kind='tool_result' AND session=?;", [session])).
+If (archive_list_text(original, 1) contains "café") is 0, give back 32.
+Change change to provider_json_tokens("{\"action\":\"restore\",\"attachment\":\"note\",\"identity\":\"restore-note\",\"previous\":\"attachment-visibility:owner:exclude-note\"}").
+If not (web_attachment_visibility(database, "owner", change) is "recorded") or not (agent_run_messages(database, run) is messages).
+Give back 33.
+Done.
+Let restored_piece be recap_read_piece(database, session, "first-request:call:0:result", 0, 10000).
+If (archive_list_text(restored_piece, 7) contains "café") is 0, give back 57.
+If attachment_checkpoint_current(database, session, checkpoint) is not 0.
+Give back 47.
+Done.
+Change sources to recap_sources(database, session, archive_list_text(current, 3)).
+If (sources contains "café") is 0, give back 41.
+Change change to provider_json_tokens("{\"action\":\"exclude\",\"attachment\":\"note\",\"identity\":\"exclude-again\",\"previous\":\"attachment-visibility:owner:restore-note\"}").
+If not (web_attachment_visibility(database, "owner", change) is "recorded").
+Give back 58.
+Done.
+Let reread_delta be "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"read-again\",\"function\":{\"name\":\"attachment_read_text\",\"arguments\":\"{\\\"attachment\\\":\\\"note\\\",\\\"offset\\\":0,\\\"characters\\\":100}\"}}]},\"finish_reason\":\"tool_calls\"}]}".
+Spawn generation_fixture(listener, reread_delta, completed).
+Change body to "{\"model\":\"fixture\",\"stream\":true,\"messages\":" joined with (agent_run_messages(database, run) joined with (",\"tools\":" joined with (session_tool_schemas() joined with "}"))).
+If agent_generate_local(database, run, "reread-request", body, the item 2 of listener, "/v1/chat/completions", -1, 65536, "0") is not 0.
+Give back 59.
+Done.
+Change fixture_result to receive from completed.
+If fixture_result is not 0, give back 60.
+Repeat while not (archive_list_text(agent_run_read(database, run), 2) is "ready").
+If agent_tool_step(database, run) is not 0, give back 61.
+Done.
+If (agent_run_messages(database, run) contains "café") is 0 or attachment_context_included(database, "note") is not 0.
+Give back 62.
+Done.
+If (agent_run_messages_scoped(database, run, 0, 0) contains "café") is not 0.
+Give back 64.
+Done.
+Change endpoint to archive_list_text(agent_run_read(database, run), 3).
+If (recap_sources(database, session, endpoint) contains "café") is not 0.
+Give back 63.
+Done.
+If archive_verify(database, session) is not 0 or local_socket_close(listener) is not 0 or sql_close(database) is not 0.
+Give back 34.
+Done.
+Say "PASS: visibility revisions invalidate legacy and restored-policy checkpoints without affecting an unrelated session; recap source package withholds excluded tool content while preserving original event/digest references; restoration recovers original source text and archive remains intact.".
+Give back 0.
+Done.

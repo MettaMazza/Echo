@@ -1,342 +1,393 @@
-import "secret_redaction"
-import "receipt_spool"
-import "store"
-import "gateway_owner"
-import "string"
+Use "secret_redaction".
+Use "receipt_spool".
+Use "store".
+Use "gateway_owner".
+Use "string".
 
-define discord_delivery_schema with database as Int returning Int:
-    return sql_execute(database and "CREATE TABLE IF NOT EXISTS discord_rate_routes(route TEXT NOT NULL,major TEXT NOT NULL,bucket TEXT NOT NULL,PRIMARY KEY(route,major)); CREATE TABLE IF NOT EXISTS discord_rate_deadlines(bucket TEXT PRIMARY KEY,until_ms INTEGER NOT NULL);")
+To discord_delivery_schema with database (Number) returning Number.
+Give back sql_execute(database, "CREATE TABLE IF NOT EXISTS discord_rate_routes(route TEXT NOT NULL,major TEXT NOT NULL,bucket TEXT NOT NULL,PRIMARY KEY(route,major)); CREATE TABLE IF NOT EXISTS discord_rate_deadlines(bucket TEXT PRIMARY KEY,until_ms INTEGER NOT NULL);").
+Done.
 
 # curl may retain interim HTTP blocks. Only the final block is authoritative.
-define discord_response_header with headers as Str and name as Str returning Str:
-    # Scan the retained input directly: the runtime string_split implementation
-    # can collect its own in-progress list before returning it to a caller.
-    set found to ""
-    set offset to 0
-    set size to string_length(headers)
-    repeat while offset < size:
-        set ending to offset
-        repeat while ending < size and char_at(headers and ending) is not equal to 10:
-            set ending to ending + 1
-        set text to string_trim(substring(headers and offset and ending - offset))
-        set offset to ending + 1
-        if string_index_of(text and "HTTP/") equals 0:
-            set found to ""
-        else:
-            set colon to string_index_of(text and ":")
-            if colon > 0:
-                if ptr_to_str(string_to_lower(substring(text and 0 and colon))) equals name:
-                    set value to string_trim(substring(text and colon + 1 and string_length(text) - colon - 1))
-                    if string_length(found) > 0 and not (found equals value):
-                        return "!conflicting-header"
-                    set found to value
-    return found
+To discord_response_header with headers (Text) and name (Text) returning Text.
+Let found be "".
+Let offset be 0.
+Let size be the length of headers.
+Repeat while offset is less than size.
+Let ending be offset.
+Repeat while ending is less than size and char_at(headers, ending) is not 10.
+Increase ending by 1.
+Done.
+Let text be the trimmed of substring(headers, offset, ending - offset).
+Change offset to ending + 1.
+If string_index_of(text, "HTTP/") is 0, change found to "".
+Otherwise.
+Let colon be string_index_of(text, ":").
+If colon is greater than 0.
+If ptr_to_str(string_to_lower(substring(text, 0, colon))) is name.
+Let value be the trimmed of substring(text, colon + 1, the length of text - colon - 1).
+If the length of found is greater than 0 and not (found is value).
+Give back "!conflicting-header".
+Done.
+Change found to value.
+Done.
+Done.
+Done.
+Done.
+Give back found.
+Done.
 
-define discord_rate_deadline with database as Int and route as Str and major as Str returning Int:
-    set rooted_literal_1 to create_list()
-    set retained_value_added to append_list(rooted_literal_1 and route)
-    set retained_value_added to append_list(rooted_literal_1 and major)
-    set row to history_collect_one(checkpoint_prepare(database and "SELECT COALESCE(MAX(until_ms),0) FROM discord_rate_deadlines WHERE bucket='global' OR bucket=json_array(?1,?2) OR bucket=(SELECT bucket FROM discord_rate_routes WHERE route=?1 AND major=?2);" and rooted_literal_1))
-    if not (archive_list_text(row and 0) equals "found"):
-        return -1
-    return string_to_int(archive_list_text(row and 1))
+To discord_rate_deadline with database (Number), route (Text), and major (Text) returning Number.
+Let rooted_literal_1 be an empty list.
+Let retained_value_added be append_list(rooted_literal_1, route).
+Change retained_value_added to append_list(rooted_literal_1, major).
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT COALESCE(MAX(until_ms),0) FROM discord_rate_deadlines WHERE bucket='global' OR bucket=json_array(?1,?2) OR bucket=(SELECT bucket FROM discord_rate_routes WHERE route=?1 AND major=?2);", rooted_literal_1)).
+If not (archive_list_text(row, 0) is "found"), give back -1.
+Give back string_to_int(archive_list_text(row, 1)).
+Done.
 
 # Response-derived buckets include the major resource, so unrelated channels
 # are not merged. Shared routes reuse their advertised bucket identity.
-define discord_rate_observe with database as Int and route as Str and major as Str and status as Str and headers as Str and body as Str and now as Int returning Str:
-    set bucket to discord_response_header(headers and "x-ratelimit-bucket")
-    set remaining to discord_response_header(headers and "x-ratelimit-remaining")
-    set reset to discord_response_header(headers and "x-ratelimit-reset-after")
-    set global_header to discord_response_header(headers and "x-ratelimit-global")
-    set global to global_header equals "true"
-    set seconds to 0
-    if bucket equals "!conflicting-header" or else remaining equals "!conflicting-header" or else global_header equals "!conflicting-header":
-        return "invalid-rate-headers"
-    if remaining equals "0":
-        set seconds to discord_retry_seconds(reset)
-        if seconds < 0:
-            return "invalid-rate-reset"
-    if status equals "429":
-        set tokens to provider_json_tokens(body)
-        if tokens equals 0 or else provider_unique_objects(tokens) equals 0:
-            return "invalid-rate-response"
-        set retry to discord_retry_seconds(provider_value(tokens and provider_member(tokens and 0 and "retry_after")))
-        set retry_header to discord_response_header(headers and "retry-after")
-        if string_length(retry_header) > 0:
-            set header_seconds to discord_retry_seconds(retry_header)
-            if header_seconds < 0:
-                return "invalid-retry-header"
-            if header_seconds > retry:
-                set retry to header_seconds
-        if retry < 0:
-            return "invalid-retry-after"
-        if retry > seconds:
-            set seconds to retry
-        if provider_value(tokens and provider_member(tokens and 0 and "global")) equals "true":
-            set global to 1
-    if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-        return "writer-unavailable"
-    set rooted_literal_2 to create_list()
-    set retained_value_added to append_list(rooted_literal_2 and route)
-    set retained_value_added to append_list(rooted_literal_2 and major)
-    set key_row to history_collect_one(checkpoint_prepare(database and "SELECT json_array(?1,?2);" and rooted_literal_2))
-    if not (archive_list_text(key_row and 0) equals "found"):
-        return migration_fail(database and "bucket-read-failed")
-    set key to archive_list_text(key_row and 1)
-    if string_length(bucket) > 0:
-        set rooted_literal_3 to create_list()
-        set retained_value_added to append_list(rooted_literal_3 and bucket)
-        set retained_value_added to append_list(rooted_literal_3 and major)
-        set key_row to history_collect_one(checkpoint_prepare(database and "SELECT json_array(?1,?2);" and rooted_literal_3))
-        if not (archive_list_text(key_row and 0) equals "found"):
-            return migration_fail(database and "bucket-read-failed")
-        set key to archive_list_text(key_row and 1)
-        set rooted_literal_4 to create_list()
-        set retained_value_added to append_list(rooted_literal_4 and route)
-        set retained_value_added to append_list(rooted_literal_4 and major)
-        set retained_value_added to append_list(rooted_literal_4 and key)
-        if archive_finish(checkpoint_prepare(database and "INSERT INTO discord_rate_routes VALUES(?,?,?) ON CONFLICT(route,major) DO UPDATE SET bucket=excluded.bucket;" and rooted_literal_4) and 101) is not equal to 0:
-            return migration_fail(database and "bucket-write-failed")
-    if global equals 1:
-        set key to "global"
-    if seconds > 0:
-        set retained_values_1 to create_list()
-        set retained_value_added to append_list(retained_values_1 and key)
-        set retained_value_added to append_list(retained_values_1 and int_to_string(now + seconds * 1000))
-        if archive_finish(checkpoint_prepare(database and "INSERT INTO discord_rate_deadlines VALUES(?,CAST(? AS INTEGER)) ON CONFLICT(bucket) DO UPDATE SET until_ms=MAX(discord_rate_deadlines.until_ms,excluded.until_ms);" and retained_values_1) and 101) is not equal to 0:
-            return migration_fail(database and "deadline-write-failed")
-    if sql_execute(database and "COMMIT;") is not equal to 0:
-        return migration_fail(database and "commit-failed")
-    return "recorded"
+To discord_rate_observe with database (Number), route (Text), major (Text), status (Text), headers (Text), body (Text), and now (Number) returning Text.
+Let bucket be discord_response_header(headers, "x-ratelimit-bucket").
+Let remaining be discord_response_header(headers, "x-ratelimit-remaining").
+Let reset be discord_response_header(headers, "x-ratelimit-reset-after").
+Let global_header be discord_response_header(headers, "x-ratelimit-global").
+Let global be global_header is "true".
+Let seconds be 0.
+If bucket is "!conflicting-header" or remaining is "!conflicting-header" or global_header is "!conflicting-header".
+Give back "invalid-rate-headers".
+Done.
+If remaining is "0".
+Change seconds to discord_retry_seconds(reset).
+If seconds is less than 0, give back "invalid-rate-reset".
+Done.
+If status is "429".
+Let tokens be provider_json_tokens(body).
+If tokens is 0 or provider_unique_objects(tokens) is 0.
+Give back "invalid-rate-response".
+Done.
+Let retry be discord_retry_seconds(provider_value(tokens, provider_member(tokens, 0, "retry_after"))).
+Let retry_header be discord_response_header(headers, "retry-after").
+If the length of retry_header is greater than 0.
+Let header_seconds be discord_retry_seconds(retry_header).
+If header_seconds is less than 0, give back "invalid-retry-header".
+If header_seconds is greater than retry, change retry to header_seconds.
+Done.
+If retry is less than 0, give back "invalid-retry-after".
+If retry is greater than seconds, change seconds to retry.
+If provider_value(tokens, provider_member(tokens, 0, "global")) is "true".
+Change global to 1.
+Done.
+Done.
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0.
+Give back "writer-unavailable".
+Done.
+Let rooted_literal_2 be an empty list.
+Let retained_value_added be append_list(rooted_literal_2, route).
+Change retained_value_added to append_list(rooted_literal_2, major).
+Let key_row be history_collect_one(checkpoint_prepare(database, "SELECT json_array(?1,?2);", rooted_literal_2)).
+If not (archive_list_text(key_row, 0) is "found").
+Give back migration_fail(database, "bucket-read-failed").
+Done.
+Let key be archive_list_text(key_row, 1).
+If the length of bucket is greater than 0.
+Let rooted_literal_3 be an empty list.
+Change retained_value_added to append_list(rooted_literal_3, bucket).
+Change retained_value_added to append_list(rooted_literal_3, major).
+Change key_row to history_collect_one(checkpoint_prepare(database, "SELECT json_array(?1,?2);", rooted_literal_3)).
+If not (archive_list_text(key_row, 0) is "found").
+Give back migration_fail(database, "bucket-read-failed").
+Done.
+Change key to archive_list_text(key_row, 1).
+Let rooted_literal_4 be an empty list.
+Change retained_value_added to append_list(rooted_literal_4, route).
+Change retained_value_added to append_list(rooted_literal_4, major).
+Change retained_value_added to append_list(rooted_literal_4, key).
+If archive_finish(checkpoint_prepare(database, "INSERT INTO discord_rate_routes VALUES(?,?,?) ON CONFLICT(route,major) DO UPDATE SET bucket=excluded.bucket;", rooted_literal_4), 101) is not 0.
+Give back migration_fail(database, "bucket-write-failed").
+Done.
+Done.
+If global is 1, change key to "global".
+If seconds is greater than 0.
+Let retained_values_1 be an empty list.
+Change retained_value_added to append_list(retained_values_1, key).
+Change retained_value_added to append_list(retained_values_1, int_to_string(now + seconds * 1000)).
+If archive_finish(checkpoint_prepare(database, "INSERT INTO discord_rate_deadlines VALUES(?,CAST(? AS INTEGER)) ON CONFLICT(bucket) DO UPDATE SET until_ms=MAX(discord_rate_deadlines.until_ms,excluded.until_ms);", retained_values_1), 101) is not 0.
+Give back migration_fail(database, "deadline-write-failed").
+Done.
+Done.
+If sql_execute(database, "COMMIT;") is not 0.
+Give back migration_fail(database, "commit-failed").
+Done.
+Give back "recorded".
+Done.
 
-define discord_delivery_body with body as Str and nonce as Str returning Str:
-    set tokens to provider_json_tokens(body)
-    if tokens equals 0 or else provider_unique_objects(tokens) equals 0 or else not (provider_kind(tokens and 0) equals "{") or else provider_member(tokens and 0 and "nonce") >= 0 or else provider_member(tokens and 0 and "enforce_nonce") >= 0:
-        return ""
-    set clean to string_trim(body)
-    set prefix to substring(clean and 0 and string_length(clean) - 1)
-    if not (string_trim(prefix) equals "{"):
-        set prefix to concat(prefix and ",")
-    return concat(prefix and concat("\"nonce\":" and concat(provider_quote(nonce) and ",\"enforce_nonce\":true}")))
+To discord_delivery_body with body (Text) and nonce (Text) returning Text.
+Let tokens be provider_json_tokens(body).
+If tokens is 0 or provider_unique_objects(tokens) is 0 or not (provider_kind(tokens, 0) is "{") or provider_member(tokens, 0, "nonce") is at least 0 or provider_member(tokens, 0, "enforce_nonce") is at least 0.
+Give back "".
+Done.
+Let clean be the trimmed of body.
+Let prefix be substring(clean, 0, the length of clean - 1).
+If not (the trimmed of prefix is "{"), change prefix to prefix joined with ",".
+Give back prefix joined with ("\"nonce\":" joined with (provider_quote(nonce) joined with ",\"enforce_nonce\":true}")).
+Done.
 
 # Only authenticated Discord API/Gateway results reach this verifier.
-define discord_delivery_message with database as Int and identity as Str and body as Str returning Str:
-    set rooted_literal_5 to create_list()
-    set retained_value_added to append_list(rooted_literal_5 and identity)
-    set row to history_collect_one(checkpoint_prepare(database and "SELECT o.channel,o.nonce,i.bot FROM discord_outbox o CROSS JOIN discord_identity i WHERE o.identity=?;" and rooted_literal_5))
-    set tokens to provider_json_tokens(body)
-    if not (archive_list_text(row and 0) equals "found") or else tokens equals 0 or else provider_unique_objects(tokens) equals 0:
-        return ""
-    set message to provider_value(tokens and provider_member(tokens and 0 and "id"))
-    set author to provider_value(tokens and provider_member(tokens and provider_member(tokens and 0 and "author") and "id"))
-    if discord_snowflake(message) equals 0 or else not (provider_value(tokens and provider_member(tokens and 0 and "channel_id")) equals archive_list_text(row and 1)) or else not (provider_value(tokens and provider_member(tokens and 0 and "nonce")) equals archive_list_text(row and 2)) or else not (author equals archive_list_text(row and 3)):
-        return ""
-    return message
+To discord_delivery_message with database (Number), identity (Text), and body (Text) returning Text.
+Let rooted_literal_5 be an empty list.
+Let retained_value_added be append_list(rooted_literal_5, identity).
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT o.channel,o.nonce,i.bot FROM discord_outbox o CROSS JOIN discord_identity i WHERE o.identity=?;", rooted_literal_5)).
+Let tokens be provider_json_tokens(body).
+If not (archive_list_text(row, 0) is "found") or tokens is 0 or provider_unique_objects(tokens) is 0.
+Give back "".
+Done.
+Let message be provider_value(tokens, provider_member(tokens, 0, "id")).
+Let author be provider_value(tokens, provider_member(tokens, provider_member(tokens, 0, "author"), "id")).
+If discord_snowflake(message) is 0 or not (provider_value(tokens, provider_member(tokens, 0, "channel_id")) is archive_list_text(row, 1)) or not (provider_value(tokens, provider_member(tokens, 0, "nonce")) is archive_list_text(row, 2)) or not (author is archive_list_text(row, 3)).
+Give back "".
+Done.
+Give back message.
+Done.
 
 # A verified observation can resolve either a lost response or a crash after
 # send intent. No observation/no match leaves it uncertain, never requeued.
-define discord_delivery_reconcile with database as Int and identity as Str and body as Str returning Str:
-    set message to discord_delivery_message(database and identity and body)
-    if string_length(message) equals 0:
-        return "not-proven"
-    if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-        return "writer-unavailable"
-    set rooted_literal_6 to create_list()
-    set retained_value_added to append_list(rooted_literal_6 and identity)
-    set row to history_collect_one(checkpoint_prepare(database and "SELECT state,attempt,message FROM discord_outbox WHERE identity=?;" and rooted_literal_6))
-    if archive_list_text(row and 1) equals "sent":
-        if archive_list_text(row and 3) equals message:
-            return migration_fail(database and "already-reconciled")
-        return migration_fail(database and "message-conflict")
-    if not (archive_list_text(row and 1) equals "sending" or else archive_list_text(row and 1) equals "uncertain"):
-        return migration_fail(database and "not-uncertain")
-    set rooted_literal_7 to create_list()
-    set retained_value_added to append_list(rooted_literal_7 and identity)
-    set retained_value_added to append_list(rooted_literal_7 and message)
-    if archive_finish(checkpoint_prepare(database and "UPDATE discord_outbox SET state='sent',message=?2 WHERE identity=?1;" and rooted_literal_7) and 101) is not equal to 0:
-        return migration_fail(database and "result-write-failed")
-    set retained_values_2 to create_list()
-    set retained_value_added to append_list(retained_values_2 and identity)
-    set retained_value_added to append_list(retained_values_2 and archive_list_text(row and 2))
-    set retained_value_added to append_list(retained_values_2 and concat("authenticated-message-sha256:" and ep_sha256(body)))
-    set retained_value_added to append_list(retained_values_2 and int_to_string(ep_time_now_ms()))
-    if archive_finish(checkpoint_prepare(database and "INSERT INTO discord_delivery_events(identity,attempt,state,detail,observed_ms) VALUES(?,?,'sent',?,CAST(? AS INTEGER));" and retained_values_2) and 101) is not equal to 0:
-        return migration_fail(database and "receipt-failed")
-    if sql_execute(database and "COMMIT;") is not equal to 0:
-        return migration_fail(database and "commit-failed")
-    return "reconciled"
+To discord_delivery_reconcile with database (Number), identity (Text), and body (Text) returning Text.
+Let message be discord_delivery_message(database, identity, body).
+If the length of message is 0, give back "not-proven".
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0.
+Give back "writer-unavailable".
+Done.
+Let rooted_literal_6 be an empty list.
+Let retained_value_added be append_list(rooted_literal_6, identity).
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT state,attempt,message FROM discord_outbox WHERE identity=?;", rooted_literal_6)).
+If archive_list_text(row, 1) is "sent".
+If archive_list_text(row, 3) is message.
+Give back migration_fail(database, "already-reconciled").
+Done.
+Give back migration_fail(database, "message-conflict").
+Done.
+If not (archive_list_text(row, 1) is "sending" or else archive_list_text(row, 1) is "uncertain").
+Give back migration_fail(database, "not-uncertain").
+Done.
+Let rooted_literal_7 be an empty list.
+Change retained_value_added to append_list(rooted_literal_7, identity).
+Change retained_value_added to append_list(rooted_literal_7, message).
+If archive_finish(checkpoint_prepare(database, "UPDATE discord_outbox SET state='sent',message=?2 WHERE identity=?1;", rooted_literal_7), 101) is not 0.
+Give back migration_fail(database, "result-write-failed").
+Done.
+Let retained_values_2 be an empty list.
+Change retained_value_added to append_list(retained_values_2, identity).
+Change retained_value_added to append_list(retained_values_2, archive_list_text(row, 2)).
+Change retained_value_added to append_list(retained_values_2, "authenticated-message-sha256:" joined with ep_sha256(body)).
+Change retained_value_added to append_list(retained_values_2, int_to_string(ep_time_now_ms())).
+If archive_finish(checkpoint_prepare(database, "INSERT INTO discord_delivery_events(identity,attempt,state,detail,observed_ms) VALUES(?,?,'sent',?,CAST(? AS INTEGER));", retained_values_2), 101) is not 0.
+Give back migration_fail(database, "receipt-failed").
+Done.
+If sql_execute(database, "COMMIT;") is not 0.
+Give back migration_fail(database, "commit-failed").
+Done.
+Give back "reconciled".
+Done.
 
 # HTTP429 proves this request was not accepted. Only that known failure may
 # return to pending; server-derived cooldown must already be persisted.
-define discord_delivery_rate_retry with database as Int and identity as Str and attempt as Str returning Str:
-    if sql_execute(database and "BEGIN IMMEDIATE;") is not equal to 0:
-        return "writer-unavailable"
-    set rooted_literal_8 to create_list()
-    set retained_value_added to append_list(rooted_literal_8 and identity)
-    set row to history_collect_one(checkpoint_prepare(database and "SELECT state,attempt FROM discord_outbox WHERE identity=?;" and rooted_literal_8))
-    if not (archive_list_text(row and 1) equals "sending") or else not (archive_list_text(row and 2) equals attempt):
-        return migration_fail(database and "stale-attempt")
-    set rooted_literal_9 to create_list()
-    set retained_value_added to append_list(rooted_literal_9 and identity)
-    if archive_finish(checkpoint_prepare(database and "UPDATE discord_outbox SET state='pending',attempt='' WHERE identity=?;" and rooted_literal_9) and 101) is not equal to 0:
-        return migration_fail(database and "requeue-failed")
-    set retained_values_3 to create_list()
-    set retained_value_added to append_list(retained_values_3 and identity)
-    set retained_value_added to append_list(retained_values_3 and attempt)
-    set retained_value_added to append_list(retained_values_3 and int_to_string(ep_time_now_ms()))
-    if archive_finish(checkpoint_prepare(database and "INSERT INTO discord_delivery_events(identity,attempt,state,detail,observed_ms) VALUES(?,?,'pending','HTTP429: no message accepted; cooldown persisted',CAST(? AS INTEGER));" and retained_values_3) and 101) is not equal to 0:
-        return migration_fail(database and "receipt-failed")
-    if sql_execute(database and "COMMIT;") is not equal to 0:
-        return migration_fail(database and "commit-failed")
-    return "retry-scheduled"
+To discord_delivery_rate_retry with database (Number), identity (Text), and attempt (Text) returning Text.
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0.
+Give back "writer-unavailable".
+Done.
+Let rooted_literal_8 be an empty list.
+Let retained_value_added be append_list(rooted_literal_8, identity).
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT state,attempt FROM discord_outbox WHERE identity=?;", rooted_literal_8)).
+If not (archive_list_text(row, 1) is "sending") or not (archive_list_text(row, 2) is attempt).
+Give back migration_fail(database, "stale-attempt").
+Done.
+Let rooted_literal_9 be an empty list.
+Change retained_value_added to append_list(rooted_literal_9, identity).
+If archive_finish(checkpoint_prepare(database, "UPDATE discord_outbox SET state='pending',attempt='' WHERE identity=?;", rooted_literal_9), 101) is not 0.
+Give back migration_fail(database, "requeue-failed").
+Done.
+Let retained_values_3 be an empty list.
+Change retained_value_added to append_list(retained_values_3, identity).
+Change retained_value_added to append_list(retained_values_3, attempt).
+Change retained_value_added to append_list(retained_values_3, int_to_string(ep_time_now_ms())).
+If archive_finish(checkpoint_prepare(database, "INSERT INTO discord_delivery_events(identity,attempt,state,detail,observed_ms) VALUES(?,?,'pending','HTTP429: no message accepted; cooldown persisted',CAST(? AS INTEGER));", retained_values_3), 101) is not 0.
+Give back migration_fail(database, "receipt-failed").
+Done.
+If sql_execute(database, "COMMIT;") is not 0.
+Give back migration_fail(database, "commit-failed").
+Done.
+Give back "retry-scheduled".
+Done.
 
 # Host-only single attempt. The scoped delivery controller must recheck the
 # requester and destination's current audience before calling. Never expose
 # token, raw route or journal selection to a model tool.
-define discord_delivery_send with library_path as Str and token as Str and database as Int and identity as Str and directory_path as Str returning Str:
-    return discord_delivery_send_prepared(library_path and token and database and identity and directory_path and 0 and 0 and "" and "")
+To discord_delivery_send with library_path (Text), token (Text), database (Number), identity (Text), and directory_path (Text) returning Text.
+Give back discord_delivery_send_prepared(library_path, token, database, identity, directory_path, 0, 0, "", "").
+Done.
 
 # Optional frozen multipart bytes must bind the exact nonce-bearing JSON claimed
 # from the immutable outbox. No retries or reconciliation semantics are changed.
-define discord_delivery_send_prepared with library_path as Str and token as Str and database as Int and identity as Str and directory_path as Str and pointer as Int and size as Int and media as Str and expected as Str returning Str:
-    return discord_delivery_send_policy(library_path and token and database and identity and directory_path and pointer and size and media and expected and 0)
+To discord_delivery_send_prepared with library_path (Text), token (Text), database (Number), identity (Text), directory_path (Text), pointer (Number), size (Number), media (Text), and expected (Text) returning Text.
+Give back discord_delivery_send_policy(library_path, token, database, identity, directory_path, pointer, size, media, expected, 0).
+Done.
 
 # Quiet is a host delivery policy, evaluated at send time for existing backlog.
-define discord_delivery_send_policy with library_path as Str and token as Str and database as Int and identity as Str and directory_path as Str and pointer as Int and size as Int and media as Str and expected as Str and quiet as Int returning Str:
-    return discord_delivery_send_policy_connection(library_path and token and database and identity and directory_path and pointer and size and media and expected and quiet and 0)
+To discord_delivery_send_policy with library_path (Text), token (Text), database (Number), identity (Text), directory_path (Text), pointer (Number), size (Number), media (Text), expected (Text), and quiet (Number) returning Text.
+Give back discord_delivery_send_policy_connection(library_path, token, database, identity, directory_path, pointer, size, media, expected, quiet, 0).
+Done.
 
-define discord_delivery_send_policy_connection with library_path as Str and token as Str and database as Int and identity as Str and directory_path as Str and pointer as Int and size as Int and media as Str and expected as Str and quiet as Int and connection as Int returning Str:
-    return discord_delivery_send_policy_connection_known(library_path and token and database and identity and directory_path and pointer and size and media and expected and quiet and connection and 0)
+To discord_delivery_send_policy_connection with library_path (Text), token (Text), database (Number), identity (Text), directory_path (Text), pointer (Number), size (Number), media (Text), expected (Text), quiet (Number), and connection (Number) returning Text.
+Give back discord_delivery_send_policy_connection_known(library_path, token, database, identity, directory_path, pointer, size, media, expected, quiet, connection, 0).
+Done.
 
-define discord_delivery_send_policy_connection_known with library_path as Str and token as Str and database as Int and identity as Str and directory_path as Str and pointer as Int and size as Int and media as Str and expected as Str and quiet as Int and connection as Int and known_secrets as List returning Str:
-    set rooted_literal_10 to create_list()
-    set retained_value_added to append_list(rooted_literal_10 and identity)
-    set row to history_collect_one(checkpoint_prepare(database and "SELECT channel FROM discord_outbox WHERE identity=?;" and rooted_literal_10))
-    if not (archive_list_text(row and 0) equals "found"):
-        return "delivery-unavailable"
-    set room to archive_list_text(row and 1)
-    set deadline to discord_rate_deadline(database and "POST:messages" and room)
-    if deadline < 0:
-        return "rate-state-unavailable"
-    if deadline > ep_time_now_ms():
-        return "rate-limited"
-    set attempt to ptr_to_str(ep_uuid_v4())
-    set filename to concat("journal:discord_delivery_responses:" and attempt)
-    set output to -1
-    set headers to -1
-    if pointer equals 0:
-        if sql_execute(database and "CREATE TABLE IF NOT EXISTS discord_delivery_responses(attempt TEXT PRIMARY KEY,identity TEXT NOT NULL REFERENCES discord_outbox(identity),transport TEXT NOT NULL,status TEXT NOT NULL,code TEXT NOT NULL,timing TEXT NOT NULL,body TEXT NOT NULL,headers TEXT NOT NULL,observed_ms INTEGER NOT NULL); CREATE TRIGGER IF NOT EXISTS discord_delivery_responses_no_update BEFORE UPDATE ON discord_delivery_responses BEGIN SELECT RAISE(ABORT,'Delivery response is immutable'); END;") is not equal to 0:
-            return "receipt-store-unavailable"
-    else:
-        set system to ep_dlopen("/usr/lib/libSystem.B.dylib")
-        set directory to workspace_root_open(system and directory_path)
-        if directory < 0:
-            set closed to ep_dlclose(system)
-            return "private-output-unavailable"
-        set receipt_name to discord_receipt_name(system and directory and attempt)
-        set filename to concat(receipt_name and ".json")
-        set headerfile to concat(receipt_name and ".headers")
-        if string_length(receipt_name) > 0:
-            set output to workspace_file_open(system and directory and filename and 1)
-        set headers to workspace_file_open(system and directory and headerfile and 1)
-        set closed to net_close(directory)
-        set closed to ep_dlclose(system)
-        if output < 0 or else headers < 0:
-            if output >= 0:
-                set closed to net_close(output)
-            if headers >= 0:
-                set closed to net_close(headers)
-            return "private-output-unavailable"
-    set claim to discord_outbox_claim(database and identity and attempt)
-    if not (archive_list_text(claim and 0) equals "claimed"):
-        set closed to net_close(output)
-        set closed to net_close(headers)
-        return archive_list_text(claim and 0)
-    set request to discord_delivery_body(archive_list_text(claim and 2) and archive_list_text(claim and 3))
-    if string_length(request) equals 0:
-        set closed to net_close(output)
-        set closed to net_close(headers)
-        return discord_outbox_finish(database and identity and attempt and "rejected" and "" and "Invalid adapter payload; no HTTP request made")
-    if pointer is not equal to 0 and not (ep_sha256(request) equals expected):
-        set closed to net_close(output)
-        set closed to net_close(headers)
-        return discord_outbox_finish(database and identity and attempt and "rejected" and "" and "Frozen payload mismatch; no HTTP request made")
-    if quiet equals 1:
-        if pointer is not equal to 0:
-            set closed to net_close(output)
-            set closed to net_close(headers)
-            return discord_outbox_finish(database and identity and attempt and "rejected" and "" and "Quiet delivery requires native JSON; no HTTP request made")
-        set request to discord_delivery_quiet_body(database and request)
-        if string_length(request) equals 0 or else archive_finish(checkpoint_prepare(database and "INSERT INTO discord_delivery_events(identity,attempt,state,detail,observed_ms) VALUES(?1,?2,'sending',?3,CAST(?4 AS INTEGER));" and [identity,attempt,concat("notification-policy:suppressed; request-sha256:" and ep_sha256(request)),int_to_string(ep_time_now_ms())]) and 101) is not equal to 0:
-            set closed to net_close(output)
-            set closed to net_close(headers)
-            return discord_outbox_finish(database and identity and attempt and "rejected" and "" and "Quiet policy receipt failed; no HTTP request made")
-    set result to create_list()
-    if pointer equals 0:
-        set result to discord_rest_transfer_memory_connection_known(library_path and token and "POST" and concat("/channels/" and concat(room and "/messages")) and request and 20000 and 60000 and connection and known_secrets)
-    else:
-        set result to discord_rest_transfer_bytes(library_path and token and "POST" and concat("/channels/" and concat(room and "/messages")) and pointer and size and media and output and headers and 20000 and 60000)
-    if pointer equals 0:
-        set values to [attempt,identity,archive_list_text(result and 0),archive_list_text(result and 1),archive_list_text(result and 2),archive_list_text(result and 3),archive_list_text(result and 4),archive_list_text(result and 5),int_to_string(ep_time_now_ms())]
-        if archive_finish(checkpoint_prepare(database and "INSERT INTO discord_delivery_responses VALUES(?1,?2,?3,?4,?5,?6,?7,?8,CAST(?9 AS INTEGER));" and values) and 101) is not equal to 0:
-            return discord_outbox_finish(database and identity and attempt and "uncertain" and "" and "Delivery response could not be retained; no implicit retry")
-    set detail to concat("private-response:" and filename)
-    if archive_list_text(result and 0) equals "secret-check-failed":
-        return discord_outbox_finish(database and identity and attempt and "rejected" and "" and "Secret-redaction check failed; no HTTP request made")
-    if not (archive_list_text(result and 0) equals "complete"):
-        return discord_outbox_finish(database and identity and attempt and "uncertain" and "" and concat(detail and "; transfer outcome unknown"))
-    set body to archive_list_text(result and 4)
-    set header_text to archive_list_text(result and 5)
-    if pointer is not equal to 0:
-        set response_file to read_file(concat(directory_path and concat("/" and filename)))
-        set header_file to read_file(concat(directory_path and concat("/" and headerfile)))
-        if response_file equals 0 or else header_file equals 0:
-            return discord_outbox_finish(database and identity and attempt and "uncertain" and "" and concat(detail and "; retained response unreadable"))
-        set body to ptr_to_str(response_file)
-        set header_text to ptr_to_str(header_file)
-    set status to archive_list_text(result and 1)
-    set rate to discord_rate_observe(database and "POST:messages" and room and status and header_text and body and ep_time_now_ms())
-    if not (rate equals "recorded"):
-        set recorded to discord_outbox_finish(database and identity and attempt and "uncertain" and "" and concat(detail and concat("; " and rate)))
-        return "rate-response-unresolved"
-    if status equals "429":
-        return discord_delivery_rate_retry(database and identity and attempt)
-    if status equals "200" or else status equals "201":
-        set message to discord_delivery_message(database and identity and body)
-        if string_length(message) > 0:
-            return discord_outbox_finish(database and identity and attempt and "sent" and message and concat(detail and concat("; sha256:" and ep_sha256(body))))
-    if status equals "400" or else status equals "401" or else status equals "403" or else status equals "404":
-        return discord_outbox_finish(database and identity and attempt and "rejected" and "" and concat(detail and concat("; HTTP" and status)))
-    return discord_outbox_finish(database and identity and attempt and "uncertain" and "" and concat(detail and concat("; HTTP" and status)))
+To discord_delivery_send_policy_connection_known with library_path (Text), token (Text), database (Number), identity (Text), directory_path (Text), pointer (Number), size (Number), media (Text), expected (Text), quiet (Number), connection (Number), and known_secrets (List) returning Text.
+Let rooted_literal_10 be an empty list.
+Let retained_value_added be append_list(rooted_literal_10, identity).
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT channel FROM discord_outbox WHERE identity=?;", rooted_literal_10)).
+If not (archive_list_text(row, 0) is "found"), give back "delivery-unavailable".
+Let room be archive_list_text(row, 1).
+Let deadline be discord_rate_deadline(database, "POST:messages", room).
+If deadline is less than 0, give back "rate-state-unavailable".
+If deadline is greater than ep_time_now_ms(), give back "rate-limited".
+Let attempt be ptr_to_str(ep_uuid_v4()).
+Let filename be "journal:discord_delivery_responses:" joined with attempt.
+Let output be -1.
+Let headers be -1.
+If pointer is 0:
+    If sql_execute(database, "CREATE TABLE IF NOT EXISTS discord_delivery_responses(attempt TEXT PRIMARY KEY,identity TEXT NOT NULL REFERENCES discord_outbox(identity),transport TEXT NOT NULL,status TEXT NOT NULL,code TEXT NOT NULL,timing TEXT NOT NULL,body TEXT NOT NULL,headers TEXT NOT NULL,observed_ms INTEGER NOT NULL); CREATE TRIGGER IF NOT EXISTS discord_delivery_responses_no_update BEFORE UPDATE ON discord_delivery_responses BEGIN SELECT RAISE(ABORT,'Delivery response is immutable'); END;") is not 0.
+    Give back "receipt-store-unavailable".
+    Done.
+Otherwise:
+    Let system be ep_dlopen("/usr/lib/libSystem.B.dylib").
+    Let directory be workspace_root_open(system, directory_path).
+    If directory is less than 0.
+    Let closed be ep_dlclose(system).
+    Give back "private-output-unavailable".
+    Done.
+    Let receipt_name be discord_receipt_name(system, directory, attempt).
+    Change filename to receipt_name joined with ".json".
+    Let headerfile be receipt_name joined with ".headers".
+    If the length of receipt_name is greater than 0.
+    Change output to workspace_file_open(system, directory, filename, 1).
+    Done.
+    Change headers to workspace_file_open(system, directory, headerfile, 1).
+    Let closed be net_close(directory).
+    Change closed to ep_dlclose(system).
+    If output is less than 0 or headers is less than 0.
+    If output is at least 0, change closed to net_close(output).
+    If headers is at least 0, change closed to net_close(headers).
+    Give back "private-output-unavailable".
+    Done.
+Let claim be discord_outbox_claim(database, identity, attempt).
+If not (archive_list_text(claim, 0) is "claimed").
+Let closed be net_close(output).
+Change closed to net_close(headers).
+Give back archive_list_text(claim, 0).
+Done.
+Let request be discord_delivery_body(archive_list_text(claim, 2), archive_list_text(claim, 3)).
+If the length of request is 0.
+Let closed be net_close(output).
+Change closed to net_close(headers).
+Give back discord_outbox_finish(database, identity, attempt, "rejected", "", "Invalid adapter payload; no HTTP request made").
+Done.
+If pointer is not 0 and not (ep_sha256(request) is expected).
+Let closed be net_close(output).
+Change closed to net_close(headers).
+Give back discord_outbox_finish(database, identity, attempt, "rejected", "", "Frozen payload mismatch; no HTTP request made").
+Done.
+If quiet is 1.
+If pointer is not 0.
+Let closed be net_close(output).
+Change closed to net_close(headers).
+Give back discord_outbox_finish(database, identity, attempt, "rejected", "", "Quiet delivery requires native JSON; no HTTP request made").
+Done.
+Change request to discord_delivery_quiet_body(database, request).
+If the length of request is 0 or archive_finish(checkpoint_prepare(database, "INSERT INTO discord_delivery_events(identity,attempt,state,detail,observed_ms) VALUES(?1,?2,'sending',?3,CAST(?4 AS INTEGER));", [identity, attempt, "notification-policy:suppressed; request-sha256:" joined with ep_sha256(request), int_to_string(ep_time_now_ms())]), 101) is not 0.
+Let closed be net_close(output).
+Change closed to net_close(headers).
+Give back discord_outbox_finish(database, identity, attempt, "rejected", "", "Quiet policy receipt failed; no HTTP request made").
+Done.
+Done.
+Let result be an empty list.
+If pointer is 0.
+Change result to discord_rest_transfer_memory_connection_known(library_path, token, "POST", "/channels/" joined with (room joined with "/messages"), request, 20000, 60000, connection, known_secrets).
+Otherwise.
+Change result to discord_rest_transfer_bytes(library_path, token, "POST", "/channels/" joined with (room joined with "/messages"), pointer, size, media, output, headers, 20000, 60000).
+Done.
+If pointer is 0.
+Let values be [attempt, identity, archive_list_text(result, 0), archive_list_text(result, 1), archive_list_text(result, 2), archive_list_text(result, 3), archive_list_text(result, 4), archive_list_text(result, 5), int_to_string(ep_time_now_ms())].
+If archive_finish(checkpoint_prepare(database, "INSERT INTO discord_delivery_responses VALUES(?1,?2,?3,?4,?5,?6,?7,?8,CAST(?9 AS INTEGER));", values), 101) is not 0.
+Give back discord_outbox_finish(database, identity, attempt, "uncertain", "", "Delivery response could not be retained; no implicit retry").
+Done.
+Done.
+Let detail be "private-response:" joined with filename.
+If archive_list_text(result, 0) is "secret-check-failed".
+Give back discord_outbox_finish(database, identity, attempt, "rejected", "", "Secret-redaction check failed; no HTTP request made").
+Done.
+If not (archive_list_text(result, 0) is "complete").
+Give back discord_outbox_finish(database, identity, attempt, "uncertain", "", detail joined with "; transfer outcome unknown").
+Done.
+Let body be archive_list_text(result, 4).
+Let header_text be archive_list_text(result, 5).
+If pointer is not 0.
+Let response_file be read_file(directory_path joined with ("/" joined with filename)).
+Let header_file be read_file(directory_path joined with ("/" joined with headerfile)).
+If response_file is 0 or header_file is 0.
+Give back discord_outbox_finish(database, identity, attempt, "uncertain", "", detail joined with "; retained response unreadable").
+Done.
+Change body to ptr_to_str(response_file).
+Change header_text to ptr_to_str(header_file).
+Done.
+Let status be archive_list_text(result, 1).
+Let rate be discord_rate_observe(database, "POST:messages", room, status, header_text, body, ep_time_now_ms()).
+If not (rate is "recorded").
+Let recorded be discord_outbox_finish(database, identity, attempt, "uncertain", "", detail joined with ("; " joined with rate)).
+Give back "rate-response-unresolved".
+Done.
+If status is "429".
+Give back discord_delivery_rate_retry(database, identity, attempt).
+Done.
+If status is "200" or status is "201".
+Let message be discord_delivery_message(database, identity, body).
+If the length of message is greater than 0.
+Give back discord_outbox_finish(database, identity, attempt, "sent", message, detail joined with ("; sha256:" joined with ep_sha256(body))).
+Done.
+Done.
+If status is "400" or status is "401" or status is "403" or status is "404".
+Give back discord_outbox_finish(database, identity, attempt, "rejected", "", detail joined with ("; HTTP" joined with status)).
+Done.
+Give back discord_outbox_finish(database, identity, attempt, "uncertain", "", detail joined with ("; HTTP" joined with status)).
+Done.
 
 # Shared authenticated access buckets. This is scheduling only, never a grant
 # to skip the caller's fresh permission, source or uncertain-effect checks.
-define discord_scope_retry_due with journal as Int and room as Str and guild as Str and include_send as Int and now as Int returning Int:
-    if discord_delivery_schema(journal) is not equal to 0:
-        return -1
-    set next to now + 1000
-    set routes to ["GET:channel","GET/channel/message","GET:thread-member"]
-    if include_send is not equal to 0:
-        set added to append_list(routes and "POST:messages")
-    for each route in routes:
-        set deadline to discord_rate_deadline(journal and ptr_to_str(route) and room)
-        if deadline < 0:
-            return -1
-        if deadline > next:
-            set next to deadline
-    if string_length(guild) > 0:
-        for each route in ["GET:guild","GET:roles","GET:member"]:
-            set deadline to discord_rate_deadline(journal and ptr_to_str(route) and guild)
-            if deadline < 0:
-                return -1
-            if deadline > next:
-                set next to deadline
-    return next
+To discord_scope_retry_due with journal (Number), room (Text), guild (Text), include_send (Number), and now (Number) returning Number.
+If discord_delivery_schema(journal) is not 0, give back -1.
+Let next be now + 1000.
+Let routes be ["GET:channel", "GET/channel/message", "GET:thread-member"].
+If include_send is not 0, let added be append_list(routes, "POST:messages").
+For each route in routes.
+Let deadline be discord_rate_deadline(journal, ptr_to_str(route), room).
+If deadline is less than 0, give back -1.
+If deadline is greater than next, change next to deadline.
+Done.
+If the length of guild is greater than 0.
+For each route in ["GET:guild", "GET:roles", "GET:member"].
+Let deadline be discord_rate_deadline(journal, ptr_to_str(route), guild).
+If deadline is less than 0, give back -1.
+If deadline is greater than next, change next to deadline.
+Done.
+Done.
+Give back next.
+Done.
 
 # Discord SUPPRESS_NOTIFICATIONS (4096) silences push/desktop notifications.
 # Preserve all existing flags, content, allowed mentions and nonce binding.
-define discord_delivery_quiet_body with database as Int and request as Str returning Str:
-    set row to history_collect_one(checkpoint_prepare(database and "SELECT json_set(?1,'$.flags',COALESCE(json_extract(?1,'$.flags'),0)|4096) WHERE json_valid(?1) AND json_type(?1)='object' AND (json_type(?1,'$.flags') IS NULL OR json_type(?1,'$.flags')='integer');" and [request]))
-    if not (archive_list_text(row and 0) equals "found"):
-        return ""
-    return archive_list_text(row and 1)
+To discord_delivery_quiet_body with database (Number) and request (Text) returning Text.
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT json_set(?1,'$.flags',COALESCE(json_extract(?1,'$.flags'),0)|4096) WHERE json_valid(?1) AND json_type(?1)='object' AND (json_type(?1,'$.flags') IS NULL OR json_type(?1,'$.flags')='integer');", [request])).
+If not (archive_list_text(row, 0) is "found"), give back "".
+Give back archive_list_text(row, 1).
+Done.

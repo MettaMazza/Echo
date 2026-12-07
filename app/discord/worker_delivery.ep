@@ -1,143 +1,160 @@
-import "worker_store"
-import "run_barrier"
-import "dm_redirect"
+Use "worker_store".
+Use "run_barrier".
+Use "dm_redirect".
 
 # Activity uses its own audience checks and worker. It must not occupy the
 # conversation sender's oldest-pending slot or acquire its retry clock.
-define discord_reply_due with journal as Int and now as Int returning List:
-    set values to create_list()
-    set added to append_list(values and int_to_string(now))
-    return history_collect_one(checkpoint_prepare(journal and "SELECT o.identity FROM discord_outbox o JOIN discord_inbox origin ON origin.identity=o.inbox LEFT JOIN discord_delivery_retry_clock c ON c.identity=o.identity WHERE o.state='pending' AND substr(o.identity,1,10)<>'tool-post:' AND substr(o.identity,1,14)<>'activity-page:' AND substr(o.identity,1,13)<>'queue-status:' AND substr(o.identity,1,14)<>'question-page:' AND COALESCE(c.next_ms,0)<=CAST(? AS INTEGER) AND NOT EXISTS(SELECT 1 FROM discord_outbox prior JOIN discord_inbox source ON source.identity=prior.inbox WHERE prior.rowid<o.rowid AND prior.channel=o.channel AND prior.state IN ('pending','sending','uncertain') AND substr(prior.identity,1,10)<>'tool-post:' AND substr(prior.identity,1,14)<>'activity-page:' AND substr(prior.identity,1,13)<>'queue-status:' AND substr(prior.identity,1,14)<>'question-page:' AND COALESCE(json_extract(source.payload,'$.author.id'),json_extract(source.payload,'$.author_id'),json_extract(source.payload,'$.member.user.id'),json_extract(source.payload,'$.user.id'),'')=COALESCE(json_extract(origin.payload,'$.author.id'),json_extract(origin.payload,'$.author_id'),json_extract(origin.payload,'$.member.user.id'),json_extract(origin.payload,'$.user.id'),'')) ORDER BY o.rowid LIMIT 1;" and values))
+To discord_reply_due with journal (Number) and now (Number) returning List.
+Let values be an empty list.
+Let added be append_list(values, int_to_string(now)).
+Give back history_collect_one(checkpoint_prepare(journal, "SELECT o.identity FROM discord_outbox o JOIN discord_inbox origin ON origin.identity=o.inbox LEFT JOIN discord_delivery_retry_clock c ON c.identity=o.identity WHERE o.state='pending' AND substr(o.identity,1,10)<>'tool-post:' AND substr(o.identity,1,14)<>'activity-page:' AND substr(o.identity,1,13)<>'queue-status:' AND substr(o.identity,1,14)<>'question-page:' AND COALESCE(c.next_ms,0)<=CAST(? AS INTEGER) AND NOT EXISTS(SELECT 1 FROM discord_outbox prior JOIN discord_inbox source ON source.identity=prior.inbox WHERE prior.rowid<o.rowid AND prior.channel=o.channel AND prior.state IN ('pending','sending','uncertain') AND substr(prior.identity,1,10)<>'tool-post:' AND substr(prior.identity,1,14)<>'activity-page:' AND substr(prior.identity,1,13)<>'queue-status:' AND substr(prior.identity,1,14)<>'question-page:' AND COALESCE(json_extract(source.payload,'$.author.id'),json_extract(source.payload,'$.author_id'),json_extract(source.payload,'$.member.user.id'),json_extract(source.payload,'$.user.id'),'')=COALESCE(json_extract(origin.payload,'$.author.id'),json_extract(origin.payload,'$.author_id'),json_extract(origin.payload,'$.member.user.id'),json_extract(origin.payload,'$.user.id'),'')) ORDER BY o.rowid LIMIT 1;", values)).
+Done.
 
 # A durable pending intent is not an evergreen permission grant. Every actual
 # POST rechecks the original request and both users' current channel access.
-define discord_worker_deliver with library as Str and token as Str and journal as Int and identity as Str and bot as Str and admins as List and directory_path as Str and stop_file as Str returning Str:
-    return discord_worker_deliver_pooled(library and token and journal and identity and bot and admins and directory_path and stop_file and 0 and 0)
+To discord_worker_deliver with library (Text), token (Text), journal (Number), identity (Text), bot (Text), admins (List), directory_path (Text), and stop_file (Text) returning Text.
+Give back discord_worker_deliver_pooled(library, token, journal, identity, bot, admins, directory_path, stop_file, 0, 0).
+Done.
 
-define discord_worker_deliver_pooled with library as Str and token as Str and journal as Int and identity as Str and bot as Str and admins as List and directory_path as Str and stop_file as Str and pooled_connection as Int and known_secrets as List returning Str:
-    if string_index_of(identity and "tool-post:") equals 0:
-        return "separate-tool-controller"
-    if string_index_of(identity and "activity-page:") equals 0 or else string_index_of(identity and "queue-status:") equals 0 or else string_index_of(identity and "question-page:") equals 0:
-        return "separate-activity-worker"
-    set rooted_literal_1 to create_list()
-    set retained_value_added to append_list(rooted_literal_1 and identity)
-    set row to history_collect_one(checkpoint_prepare(journal and "SELECT i.payload,o.channel,COALESCE(j.cursor,i.rowid),i.identity FROM discord_outbox o JOIN discord_inbox i ON i.identity=o.inbox LEFT JOIN discord_agent_jobs j ON j.inbox=i.identity WHERE o.identity=? AND o.state='pending' AND (((i.identity LIKE 'message:create:%' OR i.identity LIKE 'message:redirect:%') AND j.inbox IS NOT NULL) OR i.kind='INTERACTION_CREATE');" and rooted_literal_1))
-    if not (archive_list_text(row and 0) equals "found"):
-        return "not-pending"
-    set original to archive_list_text(row and 1)
-    set parsed to provider_json_tokens(original)
-    set room to provider_value(parsed and provider_member(parsed and 0 and "channel_id"))
-    if string_index_of(archive_list_text(row and 4) and "message:redirect:") equals 0:
-        set recipient to provider_value(parsed and provider_member(parsed and 0 and "author_id"))
-        set allowed to discord_redirect_check(library and token and journal and directory_path and bot and room and recipient and admins)
-        if not (allowed equals "allowed") or else file_exists(stop_file):
-            return concat("redirect:" and allowed)
-        return discord_delivery_send(library and token and journal and identity and directory_path)
-    set inbox to archive_list_text(row and 4)
-    set source to discord_intake_source(journal and inbox)
-    if not (archive_list_text(source and 0) equals "found"):
-        return "source-unavailable"
-    set user to archive_list_text(source and 3)
-    set room to archive_list_text(source and 4)
-    set guild_id to archive_list_text(source and 5)
-    set message to archive_list_text(source and 6)
-    set cursor to http_decimal(archive_list_text(row and 3))
-    if archive_list_text(source and 1) equals "INTERACTION_CREATE" and discord_command_source_allows(journal and source and bot and admins) equals 0:
-        return "command-source-denied"
-    if discord_run_barrier(journal and inbox and cursor and message and room and guild_id) is not equal to 0:
-        return "delivery-invalidated"
-    if not (room equals archive_list_text(row and 2)) or else file_exists(stop_file):
-        return "delivery-stopped"
-    set lib_handle to 0
-    set connection to pooled_connection
-    set owned_connection to 0
-    if connection equals 0:
-        set lib_handle to discord_library_open(library)
-        if lib_handle is not equal to 0:
-            set init_fn to ep_dlsym(lib_handle and "curl_easy_init")
-            if init_fn is not equal to 0:
-                set connection to ep_dlcall0(init_fn)
-                set owned_connection to 1
-    set outcome to discord_worker_deliver_connected_known(library and token and journal and identity and bot and guild_id and room and user and admins and directory_path and stop_file and inbox and source and cursor and message and connection and known_secrets)
-    if owned_connection equals 1 and connection is not equal to 0:
-        set cleanup_fn to ep_dlsym(lib_handle and "curl_easy_cleanup")
-        if cleanup_fn is not equal to 0:
-            set cleaned to ep_dlcall1(cleanup_fn and connection)
-    if lib_handle is not equal to 0:
-        set closed to ep_dlclose(lib_handle)
-    return outcome
+To discord_worker_deliver_pooled with library (Text), token (Text), journal (Number), identity (Text), bot (Text), admins (List), directory_path (Text), stop_file (Text), pooled_connection (Number), and known_secrets (List) returning Text.
+If string_index_of(identity, "tool-post:") is 0.
+Give back "separate-tool-controller".
+Done.
+If string_index_of(identity, "activity-page:") is 0 or string_index_of(identity, "queue-status:") is 0 or string_index_of(identity, "question-page:") is 0.
+Give back "separate-activity-worker".
+Done.
+Let rooted_literal_1 be an empty list.
+Let retained_value_added be append_list(rooted_literal_1, identity).
+Let row be history_collect_one(checkpoint_prepare(journal, "SELECT i.payload,o.channel,COALESCE(j.cursor,i.rowid),i.identity FROM discord_outbox o JOIN discord_inbox i ON i.identity=o.inbox LEFT JOIN discord_agent_jobs j ON j.inbox=i.identity WHERE o.identity=? AND o.state='pending' AND (((i.identity LIKE 'message:create:%' OR i.identity LIKE 'message:redirect:%') AND j.inbox IS NOT NULL) OR i.kind='INTERACTION_CREATE');", rooted_literal_1)).
+If not (archive_list_text(row, 0) is "found"), give back "not-pending".
+Let original be archive_list_text(row, 1).
+Let parsed be provider_json_tokens(original).
+Let room be provider_value(parsed, provider_member(parsed, 0, "channel_id")).
+If string_index_of(archive_list_text(row, 4), "message:redirect:") is 0.
+Let recipient be provider_value(parsed, provider_member(parsed, 0, "author_id")).
+Let allowed be discord_redirect_check(library, token, journal, directory_path, bot, room, recipient, admins).
+If not (allowed is "allowed") or file_exists(stop_file).
+Give back "redirect:" joined with allowed.
+Done.
+Give back discord_delivery_send(library, token, journal, identity, directory_path).
+Done.
+Let inbox be archive_list_text(row, 4).
+Let source be discord_intake_source(journal, inbox).
+If not (archive_list_text(source, 0) is "found"), give back "source-unavailable".
+Let user be archive_list_text(source, 3).
+Change room to archive_list_text(source, 4).
+Let guild_id be archive_list_text(source, 5).
+Let message be archive_list_text(source, 6).
+Let cursor be http_decimal(archive_list_text(row, 3)).
+If archive_list_text(source, 1) is "INTERACTION_CREATE" and discord_command_source_allows(journal, source, bot, admins) is 0.
+Give back "command-source-denied".
+Done.
+If discord_run_barrier(journal, inbox, cursor, message, room, guild_id) is not 0.
+Give back "delivery-invalidated".
+Done.
+If not (room is archive_list_text(row, 2)) or file_exists(stop_file).
+Give back "delivery-stopped".
+Done.
+Let lib_handle be 0.
+Let connection be pooled_connection.
+Let owned_connection be 0.
+If connection is 0.
+Change lib_handle to discord_library_open(library).
+If lib_handle is not 0.
+Let init_fn be ep_dlsym(lib_handle, "curl_easy_init").
+If init_fn is not 0.
+Change connection to ep_dlcall0(init_fn).
+Change owned_connection to 1.
+Done.
+Done.
+Done.
+Let outcome be discord_worker_deliver_connected_known(library, token, journal, identity, bot, guild_id, room, user, admins, directory_path, stop_file, inbox, source, cursor, message, connection, known_secrets).
+If owned_connection is 1 and connection is not 0.
+Let cleanup_fn be ep_dlsym(lib_handle, "curl_easy_cleanup").
+If cleanup_fn is not 0, let cleaned be ep_dlcall1(cleanup_fn, connection).
+Done.
+If lib_handle is not 0, let closed be ep_dlclose(lib_handle).
+Give back outcome.
+Done.
 
-define discord_worker_deliver_connected with library as Str and token as Str and journal as Int and identity as Str and bot as Str and guild_id as Str and room as Str and user as Str and admins as List and directory_path as Str and stop_file as Str and inbox as Str and source as List and cursor as Int and message as Str and connection as Int returning Str:
-    return discord_worker_deliver_connected_known(library and token and journal and identity and bot and guild_id and room and user and admins and directory_path and stop_file and inbox and source and cursor and message and connection and 0)
+To discord_worker_deliver_connected with library (Text), token (Text), journal (Number), identity (Text), bot (Text), guild_id (Text), room (Text), user (Text), admins (List), directory_path (Text), stop_file (Text), inbox (Text), source (List), cursor (Number), message (Text), and connection (Number) returning Text.
+Give back discord_worker_deliver_connected_known(library, token, journal, identity, bot, guild_id, room, user, admins, directory_path, stop_file, inbox, source, cursor, message, connection, 0).
+Done.
 
-define discord_worker_deliver_connected_known with library as Str and token as Str and journal as Int and identity as Str and bot as Str and guild_id as Str and room as Str and user as Str and admins as List and directory_path as Str and stop_file as Str and inbox as Str and source as List and cursor as Int and message as Str and connection as Int and known_secrets as List returning Str:
-    set snapshot to create_list()
-    if connection is not equal to 0:
-        set added to append_list(snapshot and ["discord-pass-transport",connection])
-    set access to discord_access_check_snapshot(library and token and journal and directory_path and bot and guild_id and room and user and admins and -1 and create_list() and snapshot)
-    if not (archive_list_text(access and 0) equals "allowed"):
-        return concat("access:" and archive_list_text(access and 0))
-    set fresh to discord_run_source_check_connection(library and token and journal and directory_path and inbox and source and connection)
-    if not (fresh equals "current"):
-        return fresh
-    if file_exists(stop_file) or else discord_run_barrier(journal and inbox and cursor and message and room and guild_id) is not equal to 0:
-        return "delivery-stopped"
-    return discord_delivery_send_policy_connection_known(library and token and journal and identity and directory_path and 0 and 0 and "" and "" and 0 and connection and known_secrets)
+To discord_worker_deliver_connected_known with library (Text), token (Text), journal (Number), identity (Text), bot (Text), guild_id (Text), room (Text), user (Text), admins (List), directory_path (Text), stop_file (Text), inbox (Text), source (List), cursor (Number), message (Text), connection (Number), and known_secrets (List) returning Text.
+Let snapshot be an empty list.
+If connection is not 0.
+Let added be append_list(snapshot, ["discord-pass-transport", connection]).
+Done.
+Let access be discord_access_check_snapshot(library, token, journal, directory_path, bot, guild_id, room, user, admins, -1, an empty list, snapshot).
+If not (archive_list_text(access, 0) is "allowed").
+Give back "access:" joined with archive_list_text(access, 0).
+Done.
+Let fresh be discord_run_source_check_connection(library, token, journal, directory_path, inbox, source, connection).
+If not (fresh is "current"), give back fresh.
+If file_exists(stop_file) or discord_run_barrier(journal, inbox, cursor, message, room, guild_id) is not 0.
+Give back "delivery-stopped".
+Done.
+Give back discord_delivery_send_policy_connection_known(library, token, journal, identity, directory_path, 0, 0, "", "", 0, connection, known_secrets).
+Done.
 
 # Gateway observations are authenticated by the connection owner. Reconcile
 # by bot/channel/nonce before considering another model turn or delivery.
-define discord_worker_reconcile with journal as Int returning Int:
-    set row to history_collect_one(archive_prepare(journal and "SELECT o.identity,i.payload FROM discord_outbox o CROSS JOIN discord_inbox i ON i.identity>='delivery:observed:' AND i.identity<'delivery:observed;' AND json_extract(i.payload,'$.nonce')=o.nonce AND json_extract(i.payload,'$.channel_id')=o.channel WHERE o.state IN ('sending','uncertain') ORDER BY i.rowid LIMIT 1;"))
-    if archive_list_text(row and 0) equals "end":
-        return 0
-    if not (archive_list_text(row and 0) equals "found"):
-        return 1
-    set result to discord_delivery_reconcile(journal and archive_list_text(row and 1) and archive_list_text(row and 2))
-    if not (result equals "reconciled" or else result equals "already-reconciled"):
-        return 1
-    return 0
+To discord_worker_reconcile with journal (Number) returning Number.
+Let row be history_collect_one(archive_prepare(journal, "SELECT o.identity,i.payload FROM discord_outbox o CROSS JOIN discord_inbox i ON i.identity>='delivery:observed:' AND i.identity<'delivery:observed;' AND json_extract(i.payload,'$.nonce')=o.nonce AND json_extract(i.payload,'$.channel_id')=o.channel WHERE o.state IN ('sending','uncertain') ORDER BY i.rowid LIMIT 1;")).
+If archive_list_text(row, 0) is "end", give back 0.
+If not (archive_list_text(row, 0) is "found"), give back 1.
+Let result be discord_delivery_reconcile(journal, archive_list_text(row, 1), archive_list_text(row, 2)).
+If not (result is "reconciled" or else result is "already-reconciled").
+Give back 1.
+Done.
+Give back 0.
+Done.
 
 # Discord's authenticated rate deadlines determine throttle waits. Do not add
 # an unconditional thirty seconds to a subsecond server cooldown. This only
 # schedules pending delivery; sending/uncertain intents still need reconciliation.
-define discord_reply_reschedule with journal as Int and identity as Str and outcome as Str and now as Int returning Int:
-    set row to history_collect_one(checkpoint_prepare(journal and "SELECT o.channel,COALESCE(json_extract(i.payload,'$.guild_id'),'') FROM discord_outbox o JOIN discord_inbox i ON i.identity=o.inbox WHERE o.identity=?1 AND o.state='pending';" and [identity]))
-    if archive_list_text(row and 0) equals "end":
-        return 0
-    if not (archive_list_text(row and 0) equals "found"):
-        return 1
-    if outcome equals "delivery-invalidated" or else outcome equals "source-changed" or else outcome equals "http-404":
-        return discord_reply_withdraw(journal and identity and outcome and now)
-    set next to now + 30000
-    if outcome equals "rate-limited" or else outcome equals "retry-scheduled" or else outcome equals "access:rate-limited" or else outcome equals "access:http-429" or else outcome equals "http-429":
-        set next to discord_scope_retry_due(journal and archive_list_text(row and 1) and archive_list_text(row and 2) and 1 and now)
-        if next < 0:
-            return 1
-    return archive_finish(checkpoint_prepare(journal and "INSERT INTO discord_delivery_retry_clock VALUES(?1,CAST(?2 AS INTEGER)) ON CONFLICT(identity) DO UPDATE SET next_ms=excluded.next_ms;" and [identity,int_to_string(next)]) and 101)
+To discord_reply_reschedule with journal (Number), identity (Text), outcome (Text), and now (Number) returning Number.
+Let row be history_collect_one(checkpoint_prepare(journal, "SELECT o.channel,COALESCE(json_extract(i.payload,'$.guild_id'),'') FROM discord_outbox o JOIN discord_inbox i ON i.identity=o.inbox WHERE o.identity=?1 AND o.state='pending';", [identity])).
+If archive_list_text(row, 0) is "end", give back 0.
+If not (archive_list_text(row, 0) is "found"), give back 1.
+If outcome is "delivery-invalidated" or outcome is "source-changed" or outcome is "http-404".
+Give back discord_reply_withdraw(journal, identity, outcome, now).
+Done.
+Let next be now + 30000.
+If outcome is "rate-limited" or outcome is "retry-scheduled" or outcome is "access:rate-limited" or outcome is "access:http-429" or outcome is "http-429".
+Change next to discord_scope_retry_due(journal, archive_list_text(row, 1), archive_list_text(row, 2), 1, now).
+If next is less than 0, give back 1.
+Done.
+Give back archive_finish(checkpoint_prepare(journal, "INSERT INTO discord_delivery_retry_clock VALUES(?1,CAST(?2 AS INTEGER)) ON CONFLICT(identity) DO UPDATE SET next_ms=excluded.next_ms;", [identity, int_to_string(next)]), 101).
+Done.
 
 # Only a host-confirmed invalidation before POST may withdraw a pending reply.
 # One transaction records the withdrawal; a crash cannot turn it into an
 # uncertain send. Retain original intent, nonce and every earlier receipt.
-define discord_reply_withdraw with journal as Int and identity as Str and reason as Str and now as Int returning Int:
-    if not (reason equals "delivery-invalidated" or else reason equals "source-changed" or else reason equals "http-404"):
-        return 1
-    if sql_execute(journal and "BEGIN IMMEDIATE;") is not equal to 0:
-        return 1
-    set row to history_collect_one(checkpoint_prepare(journal and "SELECT state,attempt FROM discord_outbox WHERE identity=?1;" and [identity]))
-    if not (archive_list_text(row and 0) equals "found") or else not (archive_list_text(row and 1) equals "pending"):
-        set rolled to sql_execute(journal and "ROLLBACK;")
-        return rolled
-    if archive_finish(checkpoint_prepare(journal and "UPDATE discord_outbox SET state='rejected' WHERE identity=?1 AND state='pending';" and [identity]) and 101) is not equal to 0 or else archive_finish(checkpoint_prepare(journal and "INSERT INTO discord_delivery_events(identity,attempt,state,detail,observed_ms) VALUES(?1,?2,'rejected',?3,CAST(?4 AS INTEGER));" and [identity,archive_list_text(row and 2),concat("host withdrew before POST: " and reason),int_to_string(now)]) and 101) is not equal to 0:
-        set rolled to sql_execute(journal and "ROLLBACK;")
-        return 1
-    return sql_execute(journal and "COMMIT;")
+To discord_reply_withdraw with journal (Number), identity (Text), reason (Text), and now (Number) returning Number.
+If not (reason is "delivery-invalidated" or else reason is "source-changed" or else reason is "http-404").
+Give back 1.
+Done.
+If sql_execute(journal, "BEGIN IMMEDIATE;") is not 0, give back 1.
+Let row be history_collect_one(checkpoint_prepare(journal, "SELECT state,attempt FROM discord_outbox WHERE identity=?1;", [identity])).
+If not (archive_list_text(row, 0) is "found") or not (archive_list_text(row, 1) is "pending").
+Let rolled be sql_execute(journal, "ROLLBACK;").
+Give back rolled.
+Done.
+If archive_finish(checkpoint_prepare(journal, "UPDATE discord_outbox SET state='rejected' WHERE identity=?1 AND state='pending';", [identity]), 101) is not 0 or archive_finish(checkpoint_prepare(journal, "INSERT INTO discord_delivery_events(identity,attempt,state,detail,observed_ms) VALUES(?1,?2,'rejected',?3,CAST(?4 AS INTEGER));", [identity, archive_list_text(row, 2), "host withdrew before POST: " joined with reason, int_to_string(now)]), 101) is not 0.
+Let rolled be sql_execute(journal, "ROLLBACK;").
+Give back 1.
+Done.
+Give back sql_execute(journal, "COMMIT;").
+Done.
 
 # Full canonical snapshots share the external disk with delivery receipts.
 # Let every ready final chunk reach its first delivery outcome before copying
 # the archive. Retried/uncertain work retains its durable outbox and does not
 # prevent backup; the stop path also proceeds to its canonical snapshot.
-define discord_snapshot_delivery_pending with journal as Int and inbox as Str returning Int:
-    set row to history_collect_one(checkpoint_prepare(journal and "SELECT EXISTS(SELECT 1 FROM discord_outbox o LEFT JOIN discord_delivery_retry_clock c ON c.identity=o.identity WHERE o.inbox=?1 AND o.identity LIKE 'discord-message:%:final:%' AND (o.state='sending' OR (o.state='pending' AND c.identity IS NULL)));" and [inbox]))
-    if not (archive_list_text(row and 0) equals "found"):
-        return -1
-    return string_to_int(archive_list_text(row and 1))
+To discord_snapshot_delivery_pending with journal (Number) and inbox (Text) returning Number.
+Let row be history_collect_one(checkpoint_prepare(journal, "SELECT EXISTS(SELECT 1 FROM discord_outbox o LEFT JOIN discord_delivery_retry_clock c ON c.identity=o.identity WHERE o.inbox=?1 AND o.identity LIKE 'discord-message:%:final:%' AND (o.state='sending' OR (o.state='pending' AND c.identity IS NULL)));", [inbox])).
+If not (archive_list_text(row, 0) is "found"), give back -1.
+Give back string_to_int(archive_list_text(row, 1)).
+Done.

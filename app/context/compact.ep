@@ -1,154 +1,156 @@
-import "../retained_text"
-import "recap_accept"
-import "recap_collect"
-import "recap_merge"
-import "recap_repair"
-import "compaction_lock"
-import "compaction_resume"
+Use "../retained_text".
+Use "recap_accept".
+Use "recap_collect".
+Use "recap_merge".
+Use "recap_repair".
+Use "compaction_lock".
+Use "compaction_resume".
 
-define context_compact_provider with database as Int and run as Str and profile as Str and reserve as Int and cancellation_reader as Int and read_size as Int and library as Int returning Str:
-    set provider_config to provider_json_tokens(profile)
-    set model to provider_value(provider_config and provider_member(provider_config and 0 and "model"))
-    set port to http_decimal(provider_index(provider_config and provider_member(provider_config and 0 and "port")))
-    set row to agent_run_read(database and run)
-    if row equals 0:
-        return "invalid-run"
-    set descriptor to compaction_lock_acquire(database and archive_list_text(row and 0) and library)
-    if descriptor is less than 0:
-        return "compaction-lock-unavailable"
-    set status to context_compact_owned_provider(database and run and profile and reserve and cancellation_reader and read_size and library)
-    if net_close(descriptor) is not equal to 0:
-        return "compaction-lock-release-error"
-    return status
+To context_compact_provider with database (Number), run (Text), profile (Text), reserve (Number), cancellation_reader (Number), read_size (Number), and library (Number) returning Text.
+Let provider_config be provider_json_tokens(profile).
+Let model be provider_value(provider_config, provider_member(provider_config, 0, "model")).
+Let port be http_decimal(provider_index(provider_config, provider_member(provider_config, 0, "port"))).
+Let row be agent_run_read(database, run).
+If row is 0, give back "invalid-run".
+Let descriptor be compaction_lock_acquire(database, archive_list_text(row, 0), library).
+If descriptor is less than 0, give back "compaction-lock-unavailable".
+Let status be context_compact_owned_provider(database, run, profile, reserve, cancellation_reader, read_size, library).
+If net_close(descriptor) is not 0, give back "compaction-lock-release-error".
+Give back status.
+Done.
 
 # Compaction preserves the run identity and accepted tool lineage. Every stage
 # archives its evidence; only reviewed, fitting context reaches activation.
 # Oversized merge/review/repair inputs remain explicit recoverable results.
-define context_compact_owned_provider with database as Int and run as Str and profile as Str and reserve as Int and cancellation_reader as Int and read_size as Int and library as Int returning Str:
-    set provider_config to provider_json_tokens(profile)
-    set model to provider_value(provider_config and provider_member(provider_config and 0 and "model"))
-    set port to http_decimal(provider_index(provider_config and provider_member(provider_config and 0 and "port")))
-    set row to agent_run_read(database and run)
-    if row equals 0:
-        return "invalid-run"
-    if not (archive_list_text(row and 2) equals "ready"):
-        return "run-not-ready"
-    set session to archive_list_text(row and 0)
-    set captured to checkpoint_capture(database and session)
-    if captured equals 0:
-        return "invalid-source"
-    set file_status to compaction_attachments_verify(database and session and archive_list_text(captured and 0))
-    if not (file_status equals "verified"):
-        return file_status
-    set binding to compaction_job(database and session and run and archive_list_text(row and 3) and captured)
-    if not (archive_list_text(binding and 0) equals "ready"):
-        return archive_list_text(binding and 0)
-    set job to archive_list_text(binding and 1)
-    set endpoint to archive_list_text(binding and 2)
-    if external_scope_run_is_local(database and run) equals 0:
-        set profile to external_invocation_create(database and run and job and profile)
-        if string_length(profile) equals 0:
-            return "not-authorized"
-    set cancellation to agent_cancellation_pending(library and cancellation_reader)
-    if cancellation is less than 0:
-        return "cancellation-error"
-    if cancellation equals 1:
-        return "cancelled"
-    set generated to compaction_saved_candidate(database and session and endpoint and job)
-    set seen to get_list(generated and 3)
-    set cycle_reviews to create_list()
-    set request to archive_list_text(generated and 2)
-    if archive_list_text(generated and 0) equals "no-candidate":
-        set request to concat(job and concat(":candidate:" and agent_identity()))
-        set generated to recap_generate_provider(database and session and endpoint and request and profile and reserve and cancellation_reader and read_size)
-    set status to archive_list_text(generated and 0)
-    if status equals "compaction-required":
-        set collected to recap_collect_inner_provider(database and session and job and profile and reserve and cancellation_reader and read_size and library)
-        if not (collected equals "source-ranges-covered"):
-            return collected
-        set request to concat(job and concat(":merge:" and agent_identity()))
-        set generated to recap_merge_provider(database and session and job and request and profile and reserve and cancellation_reader and read_size)
-        set status to archive_list_text(generated and 0)
-    set previous_review to ""
-    repeat while 1 equals 1:
-        if not (attachment_context_revision(database and session) equals archive_list_text(binding and 3)):
-            return "attachment-context-changed"
-        set cancellation to agent_cancellation_pending(library and cancellation_reader)
-        if cancellation is less than 0:
-            return "cancellation-error"
-        if cancellation equals 1:
-            return "cancelled"
-        set status to archive_list_text(generated and 0)
-        if not (status equals "structure-valid" or else status equals "structure-invalid"):
-            return status
-        set candidate to archive_list_text(generated and 1)
-        set digest to recap_progress_digest(database and candidate)
-        if string_length(digest) equals 0:
-            return "archive-error"
-        set repeated to 0
-        set index to 0
-        repeat while index is less than length_list(seen):
-            if archive_list_text(seen and index) equals digest:
-                set repeated to 1
-            set index to index + 1
-        if repeated:
-            for each checked in cycle_reviews:
-                if ptr_to_str(checked) equals digest:
-                    return "recap-no-progress"
-            set added to append_list(cycle_reviews and digest)
-        set added to append_list(seen and digest)
-        set feedback to "The candidate failed the detailed recap structural/provenance contract. Check valid unique-key JSON, source_end, nonempty summary and summary_sources, all required state arrays, and valid original-event references for every retained item."
-        if status equals "structure-valid":
-            set reviewed to compaction_saved_review(database and session and endpoint and job and candidate)
-            if repeated:
-                set fresh_request to concat(job and concat(":cycle-review:" and agent_identity()))
-                set reviewed to recap_review_generate_provider(database and session and endpoint and candidate and fresh_request and profile and reserve and cancellation_reader and read_size)
-                set retained_request to append_list(reviewed and fresh_request)
-            set review_request to archive_list_text(reviewed and 2)
-            set review_event to concat(review_request and ":review")
-            if archive_list_text(reviewed and 0) equals "no-review":
-                set reviewed to compaction_saved_synthesis(database and session and endpoint and job and candidate)
-                set review_event to archive_list_text(reviewed and 2)
-            if archive_list_text(reviewed and 0) equals "no-review":
-                set review_request to concat(job and concat(":review:" and agent_identity()))
-                set reviewed to recap_review_generate_provider(database and session and endpoint and candidate and review_request and profile and reserve and cancellation_reader and read_size)
-                set review_event to concat(review_request and ":review")
-            set status to archive_list_text(reviewed and 0)
-            if status equals "compaction-required":
-                set coverage to recap_review_collect_provider(database and session and endpoint and job and candidate and profile and reserve and cancellation_reader and read_size and library)
-                if not (coverage equals "fragment-reviews-covered" or else coverage equals "fragment-reviews-repair"):
-                    return coverage
-                set review_request to concat(job and concat(":synthesis:" and agent_identity()))
-                set reviewed to recap_review_synthesis_provider(database and session and job and candidate and review_request and profile and reserve and cancellation_reader and read_size)
-                set review_event to concat(review_request and ":synthesis")
-                set status to archive_list_text(reviewed and 0)
-            if status equals "review-pass":
-                set cancellation to agent_cancellation_pending(library and cancellation_reader)
-                if cancellation is less than 0:
-                    return "cancellation-error"
-                if cancellation equals 1:
-                    return "cancelled"
-                if not (attachment_context_revision(database and session) equals archive_list_text(binding and 3)):
-                    return "attachment-context-changed"
-                return recap_accept_provider(database and session and run and concat(request and ":candidate") and review_event and concat(job and concat(":checkpoint:" and agent_identity())) and profile and reserve and cancellation_reader and read_size)
-            if not (status equals "review-repair"):
-                return status
-            set feedback to archive_list_text(reviewed and 1)
-            if recap_review_same_issues(previous_review and feedback) equals 1:
-                return "recap-unresolved-defects"
-            set previous_review to feedback
-        # No arbitrary retry ceiling. Repeated candidates are a detected cycle;
-        # changed candidates must independently pass review before activation.
-        set request to concat(job and concat(":repair:" and agent_identity()))
-        set generated to recap_repair_provider(database and session and endpoint and candidate and feedback and request and profile and reserve and cancellation_reader and read_size)
-    return "error"
+To context_compact_owned_provider with database (Number), run (Text), profile (Text), reserve (Number), cancellation_reader (Number), read_size (Number), and library (Number) returning Text.
+Let provider_config be provider_json_tokens(profile).
+Let model be provider_value(provider_config, provider_member(provider_config, 0, "model")).
+Let port be http_decimal(provider_index(provider_config, provider_member(provider_config, 0, "port"))).
+Let row be agent_run_read(database, run).
+If row is 0, give back "invalid-run".
+If not (archive_list_text(row, 2) is "ready"), give back "run-not-ready".
+Let session be archive_list_text(row, 0).
+Let captured be checkpoint_capture(database, session).
+If captured is 0, give back "invalid-source".
+Let file_status be compaction_attachments_verify(database, session, archive_list_text(captured, 0)).
+If not (file_status is "verified"), give back file_status.
+Let binding be compaction_job(database, session, run, archive_list_text(row, 3), captured).
+If not (archive_list_text(binding, 0) is "ready").
+Give back archive_list_text(binding, 0).
+Done.
+Let job be archive_list_text(binding, 1).
+Let endpoint be archive_list_text(binding, 2).
+If external_scope_run_is_local(database, run) is 0.
+Change profile to external_invocation_create(database, run, job, profile).
+If the length of profile is 0, give back "not-authorized".
+Done.
+Let cancellation be agent_cancellation_pending(library, cancellation_reader).
+If cancellation is less than 0, give back "cancellation-error".
+If cancellation is 1, give back "cancelled".
+Let generated be compaction_saved_candidate(database, session, endpoint, job).
+Let seen be the item 3 of generated.
+Let cycle_reviews be an empty list.
+Let request be archive_list_text(generated, 2).
+If archive_list_text(generated, 0) is "no-candidate".
+Change request to job joined with (":candidate:" joined with agent_identity()).
+Change generated to recap_generate_provider(database, session, endpoint, request, profile, reserve, cancellation_reader, read_size).
+Done.
+Let status be archive_list_text(generated, 0).
+If status is "compaction-required".
+Let collected be recap_collect_inner_provider(database, session, job, profile, reserve, cancellation_reader, read_size, library).
+If not (collected is "source-ranges-covered"), give back collected.
+Change request to job joined with (":merge:" joined with agent_identity()).
+Change generated to recap_merge_provider(database, session, job, request, profile, reserve, cancellation_reader, read_size).
+Change status to archive_list_text(generated, 0).
+Done.
+Let previous_review be "".
+Repeat while 1 is 1.
+If not (attachment_context_revision(database, session) is archive_list_text(binding, 3)).
+Give back "attachment-context-changed".
+Done.
+Change cancellation to agent_cancellation_pending(library, cancellation_reader).
+If cancellation is less than 0, give back "cancellation-error".
+If cancellation is 1, give back "cancelled".
+Change status to archive_list_text(generated, 0).
+If not (status is "structure-valid" or else status is "structure-invalid").
+Give back status.
+Done.
+Let candidate be archive_list_text(generated, 1).
+Let digest be recap_progress_digest(database, candidate).
+If the length of digest is 0, give back "archive-error".
+Let repeated be 0.
+Let index be 0.
+Repeat while index is less than the length of seen.
+If archive_list_text(seen, index) is digest, change repeated to 1.
+Increase index by 1.
+Done.
+If repeated.
+For each checked in cycle_reviews.
+If ptr_to_str(checked) is digest, give back "recap-no-progress".
+Done.
+Let added be append_list(cycle_reviews, digest).
+Done.
+Let added be append_list(seen, digest).
+Let feedback be "The candidate failed the detailed recap structural/provenance contract. Check valid unique-key JSON, source_end, nonempty summary and summary_sources, all required state arrays, and valid original-event references for every retained item.".
+If status is "structure-valid".
+Let reviewed be compaction_saved_review(database, session, endpoint, job, candidate).
+If repeated.
+Let fresh_request be job joined with (":cycle-review:" joined with agent_identity()).
+Change reviewed to recap_review_generate_provider(database, session, endpoint, candidate, fresh_request, profile, reserve, cancellation_reader, read_size).
+Let retained_request be append_list(reviewed, fresh_request).
+Done.
+Let review_request be archive_list_text(reviewed, 2).
+Let review_event be review_request joined with ":review".
+If archive_list_text(reviewed, 0) is "no-review".
+Change reviewed to compaction_saved_synthesis(database, session, endpoint, job, candidate).
+Change review_event to archive_list_text(reviewed, 2).
+Done.
+If archive_list_text(reviewed, 0) is "no-review".
+Change review_request to job joined with (":review:" joined with agent_identity()).
+Change reviewed to recap_review_generate_provider(database, session, endpoint, candidate, review_request, profile, reserve, cancellation_reader, read_size).
+Change review_event to review_request joined with ":review".
+Done.
+Change status to archive_list_text(reviewed, 0).
+If status is "compaction-required".
+Let coverage be recap_review_collect_provider(database, session, endpoint, job, candidate, profile, reserve, cancellation_reader, read_size, library).
+If not (coverage is "fragment-reviews-covered" or else coverage is "fragment-reviews-repair").
+Give back coverage.
+Done.
+Change review_request to job joined with (":synthesis:" joined with agent_identity()).
+Change reviewed to recap_review_synthesis_provider(database, session, job, candidate, review_request, profile, reserve, cancellation_reader, read_size).
+Change review_event to review_request joined with ":synthesis".
+Change status to archive_list_text(reviewed, 0).
+Done.
+If status is "review-pass".
+Change cancellation to agent_cancellation_pending(library, cancellation_reader).
+If cancellation is less than 0, give back "cancellation-error".
+If cancellation is 1, give back "cancelled".
+If not (attachment_context_revision(database, session) is archive_list_text(binding, 3)).
+Give back "attachment-context-changed".
+Done.
+Give back recap_accept_provider(database, session, run, request joined with ":candidate", review_event, job joined with (":checkpoint:" joined with agent_identity()), profile, reserve, cancellation_reader, read_size).
+Done.
+If not (status is "review-repair"), give back status.
+Change feedback to archive_list_text(reviewed, 1).
+If recap_review_same_issues(previous_review, feedback) is 1.
+Give back "recap-unresolved-defects".
+Done.
+Change previous_review to feedback.
+Done.
+Change request to job joined with (":repair:" joined with agent_identity()).
+Change generated to recap_repair_provider(database, session, endpoint, candidate, feedback, request, profile, reserve, cancellation_reader, read_size).
+Done.
+Give back "error".
+Done.
 
 # Compatibility entry for existing host llama.cpp launch settings.
-define context_compact with database as Int and run as Str and model as Str and port as Int and reserve as Int and cancellation_reader as Int and read_size as Int and library as Int returning Str:
-    set profile to provider_llama_profile(model and port)
-    return context_compact_provider(database and run and profile and reserve and cancellation_reader and read_size and library)
+To context_compact with database (Number), run (Text), model (Text), port (Number), reserve (Number), cancellation_reader (Number), read_size (Number), and library (Number) returning Text.
+Let profile be provider_llama_profile(model, port).
+Give back context_compact_provider(database, run, profile, reserve, cancellation_reader, read_size, library).
+Done.
 
 # Compatibility entry for existing host llama.cpp launch settings.
-define context_compact_owned with database as Int and run as Str and model as Str and port as Int and reserve as Int and cancellation_reader as Int and read_size as Int and library as Int returning Str:
-    set profile to provider_llama_profile(model and port)
-    return context_compact_owned_provider(database and run and profile and reserve and cancellation_reader and read_size and library)
+To context_compact_owned with database (Number), run (Text), model (Text), port (Number), reserve (Number), cancellation_reader (Number), read_size (Number), and library (Number) returning Text.
+Let profile be provider_llama_profile(model, port).
+Give back context_compact_owned_provider(database, run, profile, reserve, cancellation_reader, read_size, library).
+Done.
