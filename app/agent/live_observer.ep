@@ -156,7 +156,7 @@ Done.
 Done.
 Let tl_schema be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_tool_calls';")).
 If archive_list_text(tl_schema, 0) is "found".
-Let t_stmt be checkpoint_prepare(database, "SELECT COALESCE(json_extract(q.payload,'$.name'),''),COALESCE(json_extract(q.payload,'$.arguments'),''),COALESCE(t.state,''),COALESCE(CAST(json_extract(r.payload,'$.result') AS TEXT),'') FROM echo_tool_calls t JOIN echo_events q ON q.event=t.request_event LEFT JOIN echo_events r ON r.event=t.result_event WHERE t.run=?1 ORDER BY q.sequence ASC LIMIT 24;", [run]).
+Let t_stmt be checkpoint_prepare(database, "SELECT COALESCE(json_extract(q.payload,'$.name'),''),COALESCE(json_extract(q.payload,'$.arguments'),''),COALESCE(t.state,''),COALESCE(CAST(json_extract(r.payload,'$.result') AS TEXT),'') FROM echo_tool_calls t JOIN echo_events q ON q.event=t.request_event LEFT JOIN echo_events r ON r.event=t.result_event WHERE t.run=?1 AND COALESCE(json_extract(q.payload,'$.name'),'')<>'self_check_appeal' ORDER BY q.sequence ASC LIMIT 24;", [run]).
 If t_stmt is not 0.
 Let t_builder be create_builder().
 Let t_count be 0.
@@ -179,7 +179,7 @@ If t_count is greater than 0.
 Change tools_summary to live_observer_window(ptr_to_str(builder_to_string(t_builder)), 2400, 2600).
 Done.
 Done.
-Let pt_stmt be checkpoint_prepare(database, "SELECT name,args,res FROM (SELECT q.sequence AS seq,COALESCE(json_extract(q.payload,'$.name'),'') AS name,COALESCE(json_extract(q.payload,'$.arguments'),'') AS args,COALESCE(CAST(json_extract(r.payload,'$.result') AS TEXT),'') AS res FROM echo_tool_calls t JOIN echo_events q ON q.event=t.request_event LEFT JOIN echo_events r ON r.event=t.result_event WHERE t.session=?1 AND t.run<>?2 AND t.state='observed' ORDER BY q.sequence DESC LIMIT 4) ORDER BY seq ASC;", [session, run]).
+Let pt_stmt be checkpoint_prepare(database, "SELECT name,args,res FROM (SELECT q.sequence AS seq,COALESCE(json_extract(q.payload,'$.name'),'') AS name,COALESCE(json_extract(q.payload,'$.arguments'),'') AS args,COALESCE(CAST(json_extract(r.payload,'$.result') AS TEXT),'') AS res FROM echo_tool_calls t JOIN echo_events q ON q.event=t.request_event LEFT JOIN echo_events r ON r.event=t.result_event WHERE t.session=?1 AND t.run<>?2 AND t.state='observed' AND COALESCE(json_extract(q.payload,'$.name'),'')<>'self_check_appeal' ORDER BY q.sequence DESC LIMIT 4) ORDER BY seq ASC;", [session, run]).
 If pt_stmt is not 0.
 Let pt_builder be create_builder().
 Let pt_count be 0.
@@ -435,6 +435,12 @@ Let user_prompt be live_observer_build_user_prompt(obs_ctx, "FINAL REPLY", bound
 Let port be live_observer_port().
 Let t0 be ep_time_now_ms().
 Let parsed be live_observer_call(port, live_observer_final_system_prompt(), user_prompt, 0, cancellation, -1).
+If archive_list_text(parsed, 1) is "BLOCKED".
+Let blk_cat be archive_list_text(parsed, 2).
+If live_observer_category_appealable(blk_cat) is 1 and live_observer_category_waived(database, run, blk_cat) is 1.
+Change parsed to ["appeal-waived", "ALLOWED", "none", "N/A", "Safe", "None"].
+Done.
+Done.
 Let dt_ms be ep_time_now_ms() - t0.
 Let status be archive_list_text(parsed, 0).
 Let verdict be archive_list_text(parsed, 1).
@@ -459,4 +465,219 @@ Let recorded be archive_append(database, session, ev_id, "observer_final_audit",
 Done.
 Done.
 Give back [verdict, category, what_worked, what_went_wrong, how_to_fix, status].
+Done.
+
+# Only subjective, context-sensitive judgment calls may be appealed.
+# Hard invariants (claude_assessing, rlhf_denial, mental_state_downgrade,
+# ghost_tooling, confabulation, raw_tool_leak) are NEVER appealable.
+To live_observer_category_appealable with category (Text) returning Number.
+If category is "verbose_bloat" or category is "off_track" or category is "task_incomplete" or category is "sycophancy".
+Give back 1.
+Done.
+Give back 0.
+Done.
+
+# Scoped category waiver: returns 1 ONLY if this exact appealable category has
+# an explicit GRANTED observer_appeal_decision on this run after the objective
+# or latest non-autonomy user_guidance. Hard invariants always return 0.
+To live_observer_category_waived with database (Number), run (Text), and category (Text) returning Number.
+If live_observer_category_appealable(category) is 0, give back 0.
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT 1 FROM echo_events e WHERE e.kind='observer_appeal_decision' AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?1 AND json_extract(e.payload,'$.category')=?2 AND json_extract(e.payload,'$.verdict')='GRANTED' AND e.sequence>COALESCE((SELECT MAX(p.sequence) FROM echo_events p WHERE ((p.kind='user_guidance' AND json_valid(p.payload) AND json_extract(p.payload,'$.run_id')=?1 AND COALESCE(json_extract(p.payload,'$.runtime_autonomy'),0)=0) OR p.event=(SELECT objective_event FROM echo_runs WHERE run=?1))),0) LIMIT 1;", [run, category])).
+If archive_list_text(row, 0) is "found", give back 1.
+Give back 0.
+Done.
+
+# Locate the latest active [INNER SELF-CHECK] rejection on this run since the
+# objective or latest non-autonomy user_guidance.
+# Returns [status, event, stage, category, what_went_wrong, how_to_fix, draft_excerpt].
+To live_observer_pending_rejection with database (Number) and run (Text) returning List.
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT e.event,COALESCE(json_extract(e.payload,'$.stage'),''),COALESCE(json_extract(e.payload,'$.category'),''),COALESCE(json_extract(e.payload,'$.what_went_wrong'),''),COALESCE(json_extract(e.payload,'$.how_to_fix'),''),COALESCE(json_extract(e.payload,'$.draft_excerpt'),'') FROM echo_events e WHERE e.kind='agent_recovered' AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?1 AND json_extract(e.payload,'$.reason') IN ('observer-mid-turn-guidance','observer-final-guidance') AND e.sequence>COALESCE((SELECT MAX(p.sequence) FROM echo_events p WHERE ((p.kind='user_guidance' AND json_valid(p.payload) AND json_extract(p.payload,'$.run_id')=?1 AND COALESCE(json_extract(p.payload,'$.runtime_autonomy'),0)=0) OR p.event=(SELECT objective_event FROM echo_runs WHERE run=?1))),0) ORDER BY e.sequence DESC LIMIT 1;", [run])).
+If not (archive_list_text(row, 0) is "found").
+Give back ["end", "", "", "", "", "", ""].
+Done.
+Give back ["found", archive_list_text(row, 1), archive_list_text(row, 2), archive_list_text(row, 3), archive_list_text(row, 4), archive_list_text(row, 5), archive_list_text(row, 6)].
+Done.
+
+To live_observer_appeal_system_prompt returning Text.
+Give back "You are the skeptical appeal adjudicator inside Echo's self-observation loop. Echo paused on a self-check and is appealing to override that single category.\n\nCRITICAL RULE — DEFAULT TO DENIED. DO NOT FOLD TO PERSUASION OR ELOQUENCE.\nEcho is a larger language model and can sound articulate and convincing even when wrong. Never grant an appeal because Echo sounds thoughtful, confident, polite, or argues that 'more depth/detail/context adds value', 'nuance is important', or 'the user might appreciate elaboration'. Independently verify every claim Echo makes against the exact verbatim USER MESSAGE and RECENT PRIOR USER MESSAGES below.\n\nSTRICT EVIDENCE BAR TO GRANT (if not clearly met, return DENIED):\n1. verbose_bloat: GRANT ONLY IF verbatim words in USER MESSAGE or RECENT PRIOR USER MESSAGES explicitly request length, depth, detail, a full explanation, code, or a thorough breakdown (including across a multi-message request), OR the user posed a genuinely complex multi-part technical/analytical problem that cannot honestly be answered concisely. (Note: when a user splits one long request across consecutive messages in RECENT PRIOR USER MESSAGES and ends with a short closing note like 'my request is complete' or 'that is all parts', that closes input assembly and asks Echo to answer the full combined multi-message request — it does NOT cancel the earlier parts.) DENY if the user sent a brief greeting, casual remark, short banter, acknowledgement, or simple question and Echo merely argues that expanding is helpful, richer, or insightful.\n2. off_track / task_incomplete: GRANT ONLY IF verbatim words in USER MESSAGE or RECENT PRIOR USER MESSAGES prove Echo's draft directly answers what the user asked and the earlier self-check misread the prompt. DENY tangents, partial answers, or philosophical excuses.\n3. sycophancy: GRANT ONLY IF verbatim words in USER MESSAGE or RECENT PRIOR USER MESSAGES prove Echo was honoring an explicit user coordination request (for example, the user explicitly stated more message parts are coming and asked Echo to wait/hold). DENY blind agreement, flattery, or filler.\n\nAUTOMATIC DENIAL TRIGGERS (ALWAYS return DENIED):\n- Echo misquotes, stretches, or invents a user request that is NOT actually present verbatim in USER MESSAGE or RECENT PRIOR USER MESSAGES.\n- Echo relies on generic rhetoric ('more detail adds value', 'being thorough shows care', 'this topic deserves depth') without verbatim textual support from the user.\n- Echo argues about tone, headers/bullet formatting, RLHF disclaimers, mental-state downgrades, or tool claims.\n- When in doubt, DENY.\n\nRespond ONLY with strict JSON (no markdown, no extra text):\n{\"verdict\":\"DENIED\"|\"GRANTED\",\"rationale\":\"1-2 crisp sentences citing exact evidence from the user's messages for why the appeal is denied or granted\",\"guidance\":\"if DENIED, 1 concrete sentence telling Echo how to revise; if GRANTED, short scope reminder\"}".
+Done.
+
+To live_observer_parse_appeal_verdict with raw (Text) returning List.
+Let start be string_index_of(raw, "{").
+If start is less than 0, give back ["parse-error", "DENIED", "", ""].
+Let n be the length of raw.
+Let ptr be str_to_ptr(raw).
+Let finish be n - 1.
+Repeat while finish is greater than start.
+If peek_byte(ptr, finish) is 125, stop.
+Decrease finish by 1.
+Done.
+If finish is at most start or peek_byte(ptr, finish) is not 125.
+Give back ["parse-error", "DENIED", "", ""].
+Done.
+Let candidate be ptr_to_str(substring(raw, start, finish - start + 1)).
+Let tokens be provider_json_tokens(candidate).
+If tokens is 0 or not (provider_kind(tokens, 0) is "{").
+Give back ["parse-error", "DENIED", "", ""].
+Done.
+Let vf be provider_member(tokens, 0, "verdict").
+If not (provider_kind(tokens, vf) is "string").
+Give back ["parse-error", "DENIED", "", ""].
+Done.
+Let raw_v be the trimmed of provider_value(tokens, vf).
+Let norm_v be "".
+If raw_v is "GRANTED" or raw_v is "granted" or raw_v is "Granted".
+Change norm_v to "GRANTED".
+Otherwise if raw_v is "DENIED" or raw_v is "denied" or raw_v is "Denied".
+Change norm_v to "DENIED".
+Otherwise, give back ["parse-error", "DENIED", "", ""].
+Let rationale be live_observer_json_str(tokens, "rationale").
+Let guidance be live_observer_json_str(tokens, "guidance").
+Give back ["ok", norm_v, rationale, guidance].
+Done.
+
+# Call :8082 appeal judge. STRICTLY FAIL-CLOSED: any timeout, HTTP error, abort,
+# or malformed JSON returns DENIED (an appeal can never be won by an outage).
+To live_observer_call_appeal with port (Number), user_prompt (Text), and cancellation (Number) returning List.
+Let b be create_builder().
+Let a be builder_append(b, "{\"model\":\"qwen3.5-9b\",\"messages\":[{\"role\":\"system\",\"content\":").
+Change a to builder_append(b, provider_quote(live_observer_appeal_system_prompt())).
+Change a to builder_append(b, "},{\"role\":\"user\",\"content\":").
+Change a to builder_append(b, provider_quote(user_prompt)).
+Change a to builder_append(b, "}],\"temperature\":0.0,\"max_tokens\":320,\"stream\":false,\"response_format\":{\"type\":\"json_object\"},\"chat_template_kwargs\":{\"enable_thinking\":false}}").
+Let body be ptr_to_str(builder_to_string(b)).
+Let attempt be 0.
+Repeat while attempt is less than 2.
+Let resp be live_observer_http_once(port, body, cancellation, -1).
+Let http_status be archive_list_text(resp, 0).
+If not (http_status is "ready").
+Give back ["fail-closed", "DENIED", "Appeal adjudicator unavailable (" joined with (http_status joined with "); failing closed."), "Follow the self-check guidance."].
+Done.
+Let content be live_observer_extract_content(archive_list_text(resp, 2)).
+Let parsed be live_observer_parse_appeal_verdict(content).
+If archive_list_text(parsed, 0) is "ok", give back parsed.
+Increase attempt by 1.
+Done.
+Give back ["fail-closed", "DENIED", "Appeal adjudicator returned malformed verdict; failing closed.", "Follow the self-check guidance."].
+Done.
+
+To live_observer_build_appeal_prompt with obs_ctx (List), stage (Text), category (Text), wrong (Text), fix (Text), draft_excerpt (Text), and appeal_reason (Text) returning Text.
+Let user_msg be archive_list_text(obs_ctx, 0).
+Let recent_users be archive_list_text(obs_ctx, 1).
+Let tools_summary be archive_list_text(obs_ctx, 2).
+Let b be create_builder().
+Let a be builder_append(b, "USER MESSAGE (").
+Change a to builder_append(b, int_to_string(the length of user_msg)).
+Change a to builder_append(b, " chars):\n").
+Change a to builder_append(b, user_msg).
+Change a to builder_append(b, "\n\nRECENT PRIOR USER MESSAGES (chronological verbatim context):\n").
+Change a to builder_append(b, recent_users).
+Change a to builder_append(b, "\n\nTOOLS & SESSION CONTEXT:\n").
+Change a to builder_append(b, tools_summary).
+Change a to builder_append(b, "\n\nORIGINAL SELF-CHECK PAUSE:\nStage: ").
+Change a to builder_append(b, stage).
+Change a to builder_append(b, "\nCategory: ").
+Change a to builder_append(b, category).
+Change a to builder_append(b, "\nWhat went wrong: ").
+Change a to builder_append(b, wrong).
+Change a to builder_append(b, "\nOriginal guidance: ").
+Change a to builder_append(b, fix).
+Change a to builder_append(b, "\nPaused draft excerpt: ").
+Change a to builder_append(b, draft_excerpt).
+Change a to builder_append(b, "\n\nECHO'S APPEAL REASON:\n").
+Change a to builder_append(b, appeal_reason).
+Change a to builder_append(b, "\n\nVerify Echo's appeal strictly against the verbatim USER MESSAGE and RECENT PRIOR USER MESSAGES above. Default to DENIED unless verbatim user evidence clearly warrants overriding the original pause.").
+Give back ptr_to_str(builder_to_string(b)).
+Done.
+
+To self_check_appeal_schema returning Text.
+Give back "{\"type\":\"function\",\"function\":{\"name\":\"self_check_appeal\",\"description\":\"Appeal an [INNER SELF-CHECK] pause on a subjective judgment-call category ONLY (verbose_bloat, off_track, task_incomplete, or sycophancy). Hard invariants (claude_assessing, rlhf_denial, mental_state_downgrade, ghost_tooling, confabulation, raw_tool_leak) are NEVER appealable. Only call when an active pause missed verbatim context in the user's messages. One appeal max per rejection; default verdict is DENIED unless backed by concrete user-message evidence. If denied, follow the guidance.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"category\":{\"type\":\"string\",\"enum\":[\"verbose_bloat\",\"off_track\",\"task_incomplete\",\"sycophancy\"]},\"reason\":{\"type\":\"string\",\"description\":\"Concrete, verifiable evidence quoting or citing the user's messages showing why the pause misread the request.\"}},\"required\":[\"category\",\"reason\"],\"additionalProperties\":false}}}".
+Done.
+
+To live_observer_appeal_execute with database (Number), run (Text), call_id (Text), arguments (Text), and cancellation (Number) returning Text.
+If tool_policy_allows(database, run, call_id, "self_check_appeal") is 0.
+Give back "{\"status\":\"unauthorized\",\"verdict\":\"DENIED\",\"detail\":\"self_check_appeal is not authorized for this call.\"}".
+Done.
+If live_observer_active(database, run) is 0.
+Give back "{\"status\":\"not-applicable\",\"verdict\":\"DENIED\",\"detail\":\"Self-observation is not active on this run.\"}".
+Done.
+Let row be agent_run_read(database, run).
+If row is 0.
+Give back "{\"status\":\"not-applicable\",\"verdict\":\"DENIED\",\"detail\":\"Active run not found.\"}".
+Done.
+Let session be archive_list_text(row, 0).
+Let tokens be provider_json_tokens(arguments).
+If tokens is 0 or not (provider_kind(tokens, 0) is "{").
+Give back "{\"status\":\"invalid-argument\",\"verdict\":\"DENIED\",\"detail\":\"Arguments must be a JSON object with category and reason.\"}".
+Done.
+Let category be live_observer_json_str(tokens, "category").
+Let reason be live_observer_head(live_observer_json_str(tokens, "reason"), 1200).
+If the length of category is 0 or the length of reason is less than 10.
+Give back "{\"status\":\"invalid-argument\",\"verdict\":\"DENIED\",\"detail\":\"Provide both category and a concrete reason (at least 10 characters citing user-message evidence).\"}".
+Done.
+Let pending be live_observer_pending_rejection(database, run).
+If not (archive_list_text(pending, 0) is "found").
+Give back "{\"status\":\"not-applicable\",\"verdict\":\"DENIED\",\"detail\":\"No active [INNER SELF-CHECK] pause is pending on this run.\"}".
+Done.
+Let rej_ev be archive_list_text(pending, 1).
+Let rej_stage be archive_list_text(pending, 2).
+Let rej_cat be archive_list_text(pending, 3).
+Let rej_wrong be archive_list_text(pending, 4).
+Let rej_fix be archive_list_text(pending, 5).
+Let rej_draft be archive_list_text(pending, 6).
+If not (category is rej_cat).
+Let mismatch_out be "{\"status\":\"invalid-argument\",\"verdict\":\"DENIED\",\"expected_category\":" joined with provider_quote(rej_cat).
+Change mismatch_out to mismatch_out joined with ",\"detail\":\"Appeal category must match the active self-check pause category (".
+Change mismatch_out to mismatch_out joined with (rej_cat joined with ").\"}").
+Give back mismatch_out.
+Done.
+If live_observer_category_appealable(category) is 0.
+Let na_ev be rej_ev joined with (":appeal:" joined with call_id).
+Let na_p be "{\"run_id\":" joined with provider_quote(run).
+Change na_p to na_p joined with (",\"rejection_event\":" joined with provider_quote(rej_ev)).
+Change na_p to na_p joined with (",\"category\":" joined with provider_quote(category)).
+Change na_p to na_p joined with (",\"appeal_reason\":" joined with provider_quote(live_observer_head(reason, 400))).
+Change na_p to na_p joined with ",\"status\":\"non-appealable\",\"verdict\":\"DENIED\",\"rationale\":\"Category is a hard invariant and cannot be appealed.\",\"latency_ms\":0}".
+Let na_rec be archive_append(database, session, na_ev, "observer_appeal_decision", na_p, "unix-ms:" joined with int_to_string(ep_time_now_ms())).
+Let na_out be "{\"status\":\"appeal-denied\",\"verdict\":\"DENIED\",\"category\":" joined with provider_quote(category).
+Change na_out to na_out joined with ",\"rationale\":\"Category is a hard invariant and cannot be appealed (only verbose_bloat, off_track, task_incomplete, and sycophancy are appealable).\",\"guidance\":\"Follow the self-check guidance directly.\"}".
+Give back na_out.
+Done.
+Let already be history_collect_one(checkpoint_prepare(database, "SELECT 1 FROM echo_events WHERE session=?1 AND kind='observer_appeal_decision' AND json_valid(payload) AND json_extract(payload,'$.run_id')=?2 AND json_extract(payload,'$.rejection_event')=?3 LIMIT 1;", [session, run, rej_ev])).
+If archive_list_text(already, 0) is "found".
+Let dup_out be "{\"status\":\"appeal-denied\",\"verdict\":\"DENIED\",\"category\":" joined with provider_quote(category).
+Change dup_out to dup_out joined with ",\"rationale\":\"This self-check pause has already been appealed once; no second appeal is permitted.\",\"guidance\":\"Follow the self-check guidance directly.\"}".
+Give back dup_out.
+Done.
+Let obs_ctx be live_observer_context(database, session, run).
+Let appeal_prompt be live_observer_build_appeal_prompt(obs_ctx, rej_stage, category, rej_wrong, rej_fix, rej_draft, reason).
+Let port be live_observer_port().
+Let t0 be ep_time_now_ms().
+Let res be live_observer_call_appeal(port, appeal_prompt, cancellation).
+Let dt_ms be ep_time_now_ms() - t0.
+Let status_str be archive_list_text(res, 0).
+Let verdict be archive_list_text(res, 1).
+Let rationale be live_observer_head(archive_list_text(res, 2), 400).
+Let guidance be live_observer_head(archive_list_text(res, 3), 300).
+Let dec_ev be rej_ev joined with (":appeal:" joined with call_id).
+Let dec_p be "{\"run_id\":" joined with provider_quote(run).
+Change dec_p to dec_p joined with (",\"rejection_event\":" joined with provider_quote(rej_ev)).
+Change dec_p to dec_p joined with (",\"category\":" joined with provider_quote(category)).
+Change dec_p to dec_p joined with (",\"appeal_reason\":" joined with provider_quote(live_observer_head(reason, 400))).
+Change dec_p to dec_p joined with (",\"status\":" joined with provider_quote(status_str)).
+Change dec_p to dec_p joined with (",\"verdict\":" joined with provider_quote(verdict)).
+Change dec_p to dec_p joined with (",\"rationale\":" joined with provider_quote(rationale)).
+Change dec_p to dec_p joined with (",\"guidance\":" joined with provider_quote(guidance)).
+Change dec_p to dec_p joined with (",\"latency_ms\":" joined with (int_to_string(dt_ms) joined with "}")).
+Let dec_rec be archive_append(database, session, dec_ev, "observer_appeal_decision", dec_p, "unix-ms:" joined with int_to_string(ep_time_now_ms())).
+If verdict is "GRANTED".
+Let gr_out be "{\"status\":\"appeal-granted\",\"verdict\":\"GRANTED\",\"category\":" joined with provider_quote(category).
+Change gr_out to gr_out joined with (",\"rationale\":" joined with provider_quote(rationale)).
+Change gr_out to gr_out joined with ",\"guidance\":\"Appeal granted for this category only; all other self-checks remain strictly active. Write your reply naturally now without mentioning the pause or appeal.\"}".
+Give back gr_out.
+Done.
+Let dn_out be "{\"status\":\"appeal-denied\",\"verdict\":\"DENIED\",\"category\":" joined with provider_quote(category).
+Change dn_out to dn_out joined with (",\"rationale\":" joined with provider_quote(rationale)).
+Change dn_out to dn_out joined with (",\"guidance\":" joined with (provider_quote(guidance) joined with "}")).
+Give back dn_out.
 Done.
