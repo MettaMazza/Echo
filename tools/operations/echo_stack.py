@@ -412,16 +412,16 @@ def model_from_path(model_path: pathlib.Path) -> dict:
 
 
 def compute_auto_cache_ram_mib(cfg: dict) -> int:
-    """Auto-size RAM prompt cache from actual host memory & model size (never starves macOS)."""
+    """Auto-size RAM prompt cache from actual host memory & model size (never starves macOS/Metal)."""
     total_mib = host_ram_mib()
-    # Reserve OS + KV pool (~64 GiB) + Echo services (~16 GiB)
+    # Keep weights + KV + cache_ram comfortably inside macOS Metal wired ceiling (~75% RAM)
     headroom_mib = total_mib - cfg["size_mib"] - 81920
     if headroom_mib >= 262144:
         return 131072  # 128 GiB for compact models on 512 GiB host
-    if headroom_mib >= 114688:
-        return 65536   # 64 GiB standard (e.g. Qwen3.8 188 GB)
+    if headroom_mib >= 131072:
+        return 65536   # 64 GiB standard (e.g. Qwen3.8 ~176 GiB)
     if headroom_mib >= 49152:
-        return 32768   # 32 GiB for ultra-large models (e.g. Kimi-K2.6 341 GB)
+        return 32768   # 32 GiB for ultra-large models (e.g. Kimi-K2.6 ~318 GiB)
     return max(8192, headroom_mib // 2)
 
 
@@ -505,6 +505,29 @@ def llama_8080_pids() -> list:
     return res
 
 
+def live_active_runs(con: sqlite3.Connection) -> list:
+    """Return genuinely active runs, excluding archived stopped-autonomy recovery boundaries."""
+    return con.execute(
+        "SELECT r.run, r.state FROM echo_runs r "
+        "WHERE r.state IN ('generating','tools') "
+        "   OR (r.state = 'ready' "
+        "       AND r.run != 'discord-command:interaction:1578556117301067776' "
+        "       AND NOT EXISTS ("
+        "           SELECT 1 FROM echo_events q "
+        "           JOIN echo_events o ON o.event = q.event || ':done' "
+        "           WHERE q.kind = 'autonomy_summary_requested' "
+        "             AND json_extract(q.payload, '$.run_id') = r.run "
+        "             AND o.kind = 'autonomy_summary_outcome' "
+        "             AND json_extract(o.payload, '$.status') = 'enqueued' "
+        "             AND NOT EXISTS ("
+        "                 SELECT 1 FROM echo_events later "
+        "                 WHERE later.session = q.session AND later.sequence > q.sequence "
+        "                   AND later.kind IN ('autonomy_enabled','user_guidance','guidance_received')"
+        "             )"
+        "       ))"
+    ).fetchall()
+
+
 def wait_for_idle_turn(timeout_s: int = 600):
     t0 = time.monotonic()
     last = ""
@@ -513,10 +536,7 @@ def wait_for_idle_turn(timeout_s: int = 600):
         if DISCORD_DB.exists():
             try:
                 con = sqlite3.connect(f"file:{DISCORD_DB}?mode=ro", uri=True, timeout=5.0)
-                runs = con.execute(
-                    "SELECT run, state FROM echo_runs WHERE state IN ('ready','generating','tools') "
-                    "AND run != 'discord-command:interaction:1578556117301067776'"
-                ).fetchall()
+                runs = live_active_runs(con)
                 con.close()
             except Exception:
                 pass
@@ -804,7 +824,8 @@ def cmd_start():
     print("        127.0.0.1:8081 healthy.", flush=True)
 
     print("  [3/5] Starting Web UI (127.0.0.1:49675)...", flush=True)
-    admin("start", "web", check=True)
+    if not wait_http_ok("http://127.0.0.1:49675/health", "status", "ready", timeout_s=3):
+        admin("start", "web", check=False)
     if not wait_http_ok("http://127.0.0.1:49675/health", "status", "ready", timeout_s=45):
         raise RuntimeError("Echo Web UI on 127.0.0.1:49675 did not report ready")
     print("        127.0.0.1:49675 ready.", flush=True)
@@ -857,15 +878,20 @@ def cmd_switch_model(query: str, force: bool = False):
     print(
         f"=== Switching Echo Primary Model -> {cfg['label']} "
         f"(arch={cfg['arch']}, ctx={cfg['ctx']:,}, {cfg['size_gb']:.1f} GB {cfg['storage']}, "
-        f"vision={'yes' if cfg['mmproj'] else 'no'}) ===",
+        f"vision={'yes' if cfg['mmproj'] else 'no'}, cache_ram={compute_auto_cache_ram_mib(cfg)} MiB) ===",
         flush=True,
     )
     if not force:
         wait_for_idle_turn(timeout_s=600)
+    print("  Pausing intake and stopping agent during model swap...", flush=True)
+    admin("maintenance", "on", check=False)
+    admin("stop", "agent", check=False)
+    stop_all_primary_servers()
+    ensure_primary_running(cfg)
     id_disc = register_provider_in_db(DISCORD_DB, cfg)
     id_web = register_provider_in_db(WEB_DB, cfg)
     print(f"  Updated defaults: Discord={id_disc}, Web={id_web}", flush=True)
-    stop_all_primary_servers()
+    admin("restart", "web", check=False)
     cmd_start()
 
 
@@ -923,10 +949,7 @@ def cmd_status():
         try:
             con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True)
             ev = con.execute("SELECT COUNT(*) FROM echo_events").fetchone()[0]
-            active = con.execute(
-                "SELECT COUNT(*) FROM echo_runs WHERE state IN ('ready','generating','tools') "
-                "AND run != 'discord-command:interaction:1578556117301067776'"
-            ).fetchone()[0]
+            active = len(live_active_runs(con))
             prov = con.execute("SELECT identity FROM echo_provider_default WHERE singleton=1").fetchone()
             con.close()
             print(f"  {label:14s} : provider={prov[0] if prov else 'none'} | events={ev} | active_runs={active}")
