@@ -65,6 +65,9 @@ define agent_generation_fail with database as Int and run as Str and session as 
 # Persist originals before making the selected response actionable. Selection
 # is explicit; other choices remain in the archived provider events.
 define agent_generation_publish with database as Int and run as Str and session as Str and request as Str and state as List and choice_index as Str returning Int:
+    return agent_generation_publish_cancellable(database and run and session and request and state and choice_index and -1)
+
+define agent_generation_publish_cancellable with database as Int and run as Str and session as Str and request as Str and state as List and choice_index as Str and cancellation_reader as Int returning Int:
     if get_list(state and 2) is not equal to 2:
         return 1
     set choice to chat_find(get_list(state and 0) and choice_index)
@@ -109,6 +112,38 @@ define agent_generation_publish with database as Int and run as Str and session 
         set pending_checklist_reply to 1
         set kind to "agent_recovered"
         set next_state to "ready"
+    set observer_blocked to 0
+    set obs_cat to ""
+    set obs_worked to ""
+    set obs_wrong to ""
+    set obs_fix to ""
+    if length_list(calls) equals 0 and empty_reply equals 0 and protocol_reply equals 0 and pending_checklist_reply equals 0 and live_observer_active(database and run) equals 1:
+        set pre_g to guidance_pending(database and run)
+        if archive_list_text(pre_g and 0) equals "found":
+            return 2
+        if cancellation_reader >= 0:
+            set pre_lib to ep_dlopen("/usr/lib/libSystem.B.dylib")
+            if pre_lib is not equal to 0:
+                set pre_c to agent_cancellation_pending(pre_lib and cancellation_reader)
+                set pre_ul to ep_dlclose(pre_lib)
+                if pre_c is not equal to 0:
+                    return 1
+        set obs_audit to live_observer_final_audit(database and session and run and request and archive_list_text(choice and 1) and archive_list_text(choice and 2) and cancellation_reader)
+        if cancellation_reader >= 0:
+            set post_lib to ep_dlopen("/usr/lib/libSystem.B.dylib")
+            if post_lib is not equal to 0:
+                set post_c to agent_cancellation_pending(post_lib and cancellation_reader)
+                set post_ul to ep_dlclose(post_lib)
+                if post_c is not equal to 0:
+                    return 1
+        if archive_list_text(obs_audit and 0) equals "BLOCKED":
+            set observer_blocked to 1
+            set obs_cat to archive_list_text(obs_audit and 1)
+            set obs_worked to archive_list_text(obs_audit and 2)
+            set obs_wrong to archive_list_text(obs_audit and 3)
+            set obs_fix to archive_list_text(obs_audit and 4)
+            set kind to "agent_recovered"
+            set next_state to "ready"
     set event to concat(request and ":response")
     set payload to agent_event_envelope(run and request)
     set payload to concat(payload and concat(",\"choice_index\":" and provider_quote(choice_index)))
@@ -121,6 +156,13 @@ define agent_generation_publish with database as Int and run as Str and session 
         set payload to concat(payload and ",\"reason\":\"unparsed-tool-response\",\"recovery\":\"The provider returned tool protocol as reply text. No calls from that text were executed. Original traces and completed work are retained. Retry with the structured tool channel or return the completed report.\"")
     if pending_checklist_reply equals 1:
         set payload to concat(payload and ",\"reason\":\"pending-checklist-continuation\",\"recovery\":\"Checklist items remain pending with no active delegated child or in-flight RSI request. Continue executing pending items with tool calls rather than returning plain-text progress.\"")
+    if observer_blocked equals 1:
+        set payload to concat(payload and ",\"reason\":\"observer-final-guidance\",\"stage\":\"FINAL REPLY\"")
+        set payload to concat(payload and concat(",\"category\":" and provider_quote(obs_cat)))
+        set payload to concat(payload and concat(",\"what_worked\":" and provider_quote(live_observer_head(obs_worked and 300))))
+        set payload to concat(payload and concat(",\"what_went_wrong\":" and provider_quote(live_observer_head(obs_wrong and 400))))
+        set payload to concat(payload and concat(",\"how_to_fix\":" and provider_quote(live_observer_head(obs_fix and 400))))
+        set payload to concat(payload and concat(",\"draft_excerpt\":" and provider_quote(live_observer_head(visible and 400))))
     set payload to concat(payload and ",\"tool_calls\":[")
     set events to create_list()
     # Publication is one commit: originals, the complete tool ledger batch and
@@ -249,6 +291,8 @@ define agent_generate_local_at with database as Int and run as Str and expected_
     set status to archive_list_text(response and 0)
     if status equals "guidance-interrupted":
         return agent_guidance_recover(database and run and session and request)
+    if status equals "observer-drift-interrupted":
+        return agent_observer_drift_recover(database and run and session and request and get_list(response and 2))
     if not (status equals "complete"):
         if (status equals "repetition-loop-detected" or else status equals "generation-length-limit") and agent_loop_break_recover(database and run and session and request and status) equals 0:
             return 0
@@ -256,7 +300,7 @@ define agent_generate_local_at with database as Int and run as Str and expected_
             return 2
         set failed to agent_generation_fail(database and run and session and request and status)
         return 1
-    set published to agent_generation_publish(database and run and session and request and get_list(response and 1) and choice_index)
+    set published to agent_generation_publish_cancellable(database and run and session and request and get_list(response and 1) and choice_index and cancellation_reader)
     if published equals 2:
         return agent_guidance_recover(database and run and session and request)
     if published is not equal to 0:
@@ -274,6 +318,26 @@ define agent_generate_local with database as Int and run as Str and request as S
 define agent_guidance_recover with database as Int and run as Str and session as Str and request as Str returning Int:
     set event to concat(request and ":guided")
     set payload to concat(agent_event_envelope(run and request) and ",\"reason\":\"mid-turn-guidance\"}")
+    if archive_append(database and session and event and "agent_recovered" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0:
+        return 1
+    return agent_run_transition(database and run and "generating" and request and "ready" and event)
+
+# Retire a drifted generation aborted mid-stream by the live Observer and
+# attach actionable steering guidance for immediate revision. User guidance
+# always takes precedence if pending.
+define agent_observer_drift_recover with database as Int and run as Str and session as Str and request as Str and drift_info as List returning Int:
+    set pre_g to guidance_pending(database and run)
+    if archive_list_text(pre_g and 0) equals "found":
+        return agent_guidance_recover(database and run and session and request)
+    set event to concat(request and ":observer-drift")
+    set payload to agent_event_envelope(run and request)
+    set payload to concat(payload and ",\"reason\":\"observer-mid-turn-guidance\"")
+    set payload to concat(payload and concat(",\"stage\":" and provider_quote(archive_list_text(drift_info and 0))))
+    set payload to concat(payload and concat(",\"category\":" and provider_quote(archive_list_text(drift_info and 1))))
+    set payload to concat(payload and concat(",\"what_went_wrong\":" and provider_quote(live_observer_head(archive_list_text(drift_info and 2) and 400))))
+    set payload to concat(payload and concat(",\"how_to_fix\":" and provider_quote(live_observer_head(archive_list_text(drift_info and 3) and 400))))
+    set payload to concat(payload and concat(",\"draft_excerpt\":" and provider_quote(live_observer_head(archive_list_text(drift_info and 4) and 400))))
+    set payload to concat(payload and "}")
     if archive_append(database and session and event and "agent_recovered" and payload and concat("unix-ms:" and int_to_string(ep_time_now_ms()))) is not equal to 0:
         return 1
     return agent_run_transition(database and run and "generating" and request and "ready" and event)

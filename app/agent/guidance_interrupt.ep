@@ -1,4 +1,5 @@
 import "../providers/local_chat"
+import "live_observer"
 
 # A generation-local wake pipe interrupts even a blocked HTTP header read.
 # Guidance retires only that generation; the run-level cancellation pipe is
@@ -38,6 +39,128 @@ define guidance_interrupt_monitor with database_path as Str and run as Str and c
     send reason to completed
     return 0
 
+# Local generation monitor: watches user cancellation, user mid-turn guidance,
+# AND (when qol_enabled("live_observer") is on) streams new provider_event
+# deltas live to the dedicated :8082 Observer, checking both internal thinking
+# and visible reply-in-progress. Interrupts :8080 immediately on clear drift.
+define guidance_and_observer_monitor with database_path as Str and run as Str and session as Str and request as Str and cancellation as Int and stop_reader as Int and writer as Int and completed as Int and drift_ch as Int returning Int:
+    set database to archive_open(database_path)
+    set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
+    set idle to channel
+    set waits to [idle]
+    set reason to 3
+    set drift_stage to ""
+    set drift_cat to ""
+    set drift_wrong to ""
+    set drift_fix to ""
+    set drift_excerpt to ""
+    if database is not equal to 0 and library is not equal to 0:
+        set reason to 0
+        set obs_active to live_observer_active(database and run)
+        set obs_port to 8082
+        set obs_ctx to create_list()
+        set last_seq to 0
+        set saw_tools to 0
+        set acc_reasoning to ""
+        set acc_content to ""
+        set next_reasoning_at to 450
+        set next_content_at to 180
+        if obs_active equals 1:
+            set obs_port to live_observer_port()
+            set obs_ctx to live_observer_context(database and session and run)
+            set req_seq_row to history_collect_one(checkpoint_prepare(database and "SELECT CAST(sequence AS TEXT) FROM echo_events WHERE event=?1 LIMIT 1;" and [request]))
+            if archive_list_text(req_seq_row and 0) equals "found":
+                set last_seq to http_decimal(archive_list_text(req_seq_row and 1))
+        repeat while 1 equals 1:
+            if agent_cancellation_pending(library and cancellation) is not equal to 0:
+                set reason to 2
+                break
+            if agent_cancellation_pending(library and stop_reader) is not equal to 0:
+                break
+            set pending to guidance_pending(database and run)
+            if archive_list_text(pending and 0) equals "found":
+                set reason to 1
+                break
+            if archive_list_text(pending and 0) equals "error":
+                set code to sqlite3_extended_errcode(database) modulo 256
+                if code equals 5 or else code equals 6:
+                    set waited to select(waits and 100)
+                    continue
+                set reason to 3
+                break
+            if obs_active equals 1 and saw_tools equals 0:
+                set ev_stmt to checkpoint_prepare(database and "SELECT CAST(sequence AS TEXT),COALESCE(json_extract(payload,'$.data'),'') FROM echo_events WHERE session=?1 AND kind='provider_event' AND sequence>CAST(?2 AS INTEGER) AND json_valid(payload) AND json_extract(payload,'$.request_event')=?3 ORDER BY sequence ASC LIMIT 64;" and [session,int_to_string(last_seq),request])
+                if ev_stmt is not equal to 0:
+                    set step to ep_sqlite3_step(ev_stmt)
+                    repeat while step equals 100:
+                        set seq_val to http_decimal(concat(ptr_to_str(ep_sqlite3_column_text(ev_stmt and 0)) and ""))
+                        if seq_val > last_seq:
+                            set last_seq to seq_val
+                        set data to concat(ptr_to_str(ep_sqlite3_column_text(ev_stmt and 1)) and "")
+                        if live_observer_has_tool_call_delta(data) equals 1:
+                            set saw_tools to 1
+                        else:
+                            set dfields to stream_extract_delta_fields(data)
+                            set r_delta to archive_list_text(dfields and 0)
+                            set c_delta to archive_list_text(dfields and 1)
+                            if string_length(r_delta) > 0:
+                                set acc_reasoning to concat(acc_reasoning and r_delta)
+                                if string_length(acc_reasoning) > 8192:
+                                    set acc_reasoning to live_observer_tail(acc_reasoning and 6000)
+                            if string_length(c_delta) > 0:
+                                set acc_content to concat(acc_content and c_delta)
+                                if string_length(acc_content) > 12288:
+                                    set acc_content to live_observer_window(acc_content and 3000 and 6000)
+                        set step to ep_sqlite3_step(ev_stmt)
+                    set fin to ep_sqlite3_finalize(ev_stmt)
+                if saw_tools equals 0:
+                    set check_stage to ""
+                    set check_text to ""
+                    if string_length(acc_content) >= next_content_at:
+                        set check_stage to "VISIBLE REPLY IN PROGRESS"
+                        set check_text to acc_content
+                        set next_content_at to string_length(acc_content) + 360
+                    else if string_length(acc_content) equals 0 and string_length(acc_reasoning) >= next_reasoning_at:
+                        set check_stage to "INTERNAL THINKING"
+                        set check_text to acc_reasoning
+                        set next_reasoning_at to string_length(acc_reasoning) + 750
+                    if string_length(check_stage) > 0:
+                        set verdict_res to live_observer_stream_check(obs_port and obs_ctx and check_stage and check_text and cancellation and stop_reader)
+                        if archive_list_text(verdict_res and 0) equals "ok" and archive_list_text(verdict_res and 1) equals "DRIFT":
+                            if agent_cancellation_pending(library and cancellation) is not equal to 0:
+                                set reason to 2
+                                break
+                            if agent_cancellation_pending(library and stop_reader) is not equal to 0:
+                                break
+                            set recheck_g to guidance_pending(database and run)
+                            if archive_list_text(recheck_g and 0) equals "found":
+                                set reason to 1
+                                break
+                            set drift_stage to concat(check_stage and "")
+                            set drift_cat to concat(archive_list_text(verdict_res and 2) and "")
+                            set drift_wrong to concat(archive_list_text(verdict_res and 4) and "")
+                            set drift_fix to concat(archive_list_text(verdict_res and 5) and "")
+                            set drift_excerpt to concat(live_observer_tail(check_text and 400) and "")
+                            set reason to 4
+                            break
+            set waited to select(waits and 100)
+    if database is not equal to 0:
+        set closed to sql_close(database)
+    if library is not equal to 0:
+        set closed to ep_dlclose(library)
+    set closed to net_close(stop_reader)
+    set closed to net_close(writer)
+    send reason to completed
+    if reason equals 4:
+        set drift_list to create_list()
+        set a0 to append_list(drift_list and drift_stage)
+        set a1 to append_list(drift_list and drift_cat)
+        set a2 to append_list(drift_list and drift_wrong)
+        set a3 to append_list(drift_list and drift_fix)
+        set a4 to append_list(drift_list and drift_excerpt)
+        send drift_list to drift_ch
+    return 0
+
 define agent_generate_interruptible with database as Int and run as Str and session as Str and request as Str and port as Int and path as Str and body as Str and cancellation as Int and read_size as Int returning List:
     set location to history_collect_one(archive_prepare(database and "SELECT file FROM pragma_database_list WHERE name='main';"))
     set library to ep_dlopen("/usr/lib/libSystem.B.dylib")
@@ -56,17 +179,29 @@ define agent_generate_interruptible with database as Int and run as Str and sess
         set closed to ep_dlclose(library)
         return provider_collected("guidance-monitor-unavailable" and chat_stream_create())
     set completed to channel
+    set drift_ch to channel
     set monitor_path to concat(archive_list_text(location and 1) and "")
     set monitor_run to concat(run and "")
-    spawn guidance_interrupt_monitor(monitor_path and monitor_run and cancellation and get_list(finished and 0) and get_list(wake and 1) and completed)
+    set monitor_session to concat(session and "")
+    set monitor_request to concat(request and "")
+    spawn guidance_and_observer_monitor(monitor_path and monitor_run and monitor_session and monitor_request and cancellation and get_list(finished and 0) and get_list(wake and 1) and completed and drift_ch)
     set response to local_chat_generate(database and session and request and port and path and body and get_list(wake and 0) and read_size)
     set closed to net_close(get_list(finished and 1))
     set reason to receive from completed
+    set drift_info to create_list()
+    if reason equals 4:
+        set drift_info to receive from drift_ch
     set closed to net_close(get_list(wake and 0))
     set cancelled to agent_cancellation_pending(library and cancellation)
     set closed to ep_dlclose(library)
     if reason equals 1 and cancelled equals 0:
         return provider_collected("guidance-interrupted" and get_list(response and 1))
+    if reason equals 4 and cancelled equals 0:
+        set out to create_list()
+        set a0 to append_list(out and "observer-drift-interrupted")
+        set a1 to append_list(out and get_list(response and 1))
+        set a2 to append_list(out and drift_info)
+        return out
     if reason equals 3:
         return provider_collected("guidance-monitor-unavailable" and get_list(response and 1))
     return response

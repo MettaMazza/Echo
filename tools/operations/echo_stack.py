@@ -38,6 +38,9 @@ HOME = pathlib.Path.home()
 LAUNCH_AGENTS_DIR = HOME / "Library" / "LaunchAgents"
 PROMPT_CACHE_ROOT = HOME / "EchoPromptCache"
 CANONICAL_PRIMARY_LABEL = "local.echo.primary-active"
+OBSERVER_LABEL = "local.echo.observer"
+OBSERVER_MODEL = HOME / "EchoModels" / "Qwen3.5-9B-Q8_0.gguf"
+QOL_FLAGS_FILE = pathlib.Path("/Users/Shared/EchoData/qol_flags.json")
 UID = os.getuid()
 
 MODEL_SEARCH_ROOTS = [
@@ -272,6 +275,8 @@ def discover_models() -> list:
             for primary_path, stem, expected_shards in primaries:
                 rp = str(primary_path.resolve())
                 if rp in seen_real:
+                    continue
+                if OBSERVER_MODEL.exists() and rp == str(OBSERVER_MODEL.resolve()):
                     continue
                 seen_real.add(rp)
 
@@ -707,6 +712,75 @@ def ensure_primary_running(cfg: dict, timeout_s: int = 3600):
     raise TimeoutError(f"Primary model on 127.0.0.1:8080 did not become healthy within {timeout_s}s")
 
 
+def write_observer_plist() -> pathlib.Path:
+    """Write LaunchAgent plist for Echo's dedicated live Observer on 127.0.0.1:8082."""
+    if not OBSERVER_MODEL.is_file():
+        raise FileNotFoundError(f"Observer model missing: {OBSERVER_MODEL}")
+    args = [
+        str(LLAMA_SERVER),
+        "--model", str(OBSERVER_MODEL),
+        "--host", "127.0.0.1",
+        "--port", "8082",
+        "--predict", "320",
+        "--fit", "off",
+        "--lazy-mode", "off",
+        "--load-mode", "none",
+        "--parallel", "2",
+        "--flash-attn", "auto",
+        "--cache-ram", "4096",
+        "--kv-unified-per-slot", "16384",
+        "--alias", "qwen3.5-9b",
+        "--ubatch-size", "2048",
+        "--threads", "1",
+        "--threads-batch", "8",
+        "--reasoning-budget", "0",
+    ]
+    plist_path = LAUNCH_AGENTS_DIR / f"{OBSERVER_LABEL}.plist"
+    LAUNCH_AGENTS_DIR.mkdir(parents=True, exist_ok=True)
+    plist_obj = {
+        "Label": OBSERVER_LABEL,
+        "ProgramArguments": args,
+        "KeepAlive": True,
+        "RunAtLoad": True,
+        "ProcessType": "Interactive",
+        "Nice": 0,
+        "LowPriorityIO": False,
+        "ThrottleInterval": 5,
+        "StandardOutPath": str(HOME / "Library" / "Logs" / f"{OBSERVER_LABEL}.out.log"),
+        "StandardErrorPath": str(HOME / "Library" / "Logs" / f"{OBSERVER_LABEL}.err.log"),
+    }
+    tmp = plist_path.with_suffix(".plist.tmp")
+    with tmp.open("wb") as f:
+        plistlib.dump(plist_obj, f)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, plist_path)
+    return plist_path
+
+
+def stop_observer_server():
+    """Stop the dedicated live Observer on 127.0.0.1:8082 cleanly."""
+    subprocess.run(["launchctl", "bootout", f"gui/{UID}/{OBSERVER_LABEL}"], capture_output=True)
+
+
+def ensure_observer_running(timeout_s: int = 120):
+    """Ensure Echo's dedicated Qwen3.5-9B Observer is healthy on 127.0.0.1:8082."""
+    c, d = http_json("http://127.0.0.1:8082/health", timeout=3.0)
+    if c == 200 and d.get("status") == "ok":
+        print("  [2/6] Observer (127.0.0.1:8082) already healthy — keeping resident in RAM.", flush=True)
+        return
+    if not OBSERVER_MODEL.is_file():
+        print(f"  [2/6] Observer model not found at {OBSERVER_MODEL} — skipping :8082.", flush=True)
+        return
+    plist_path = write_observer_plist()
+    subprocess.run(["launchctl", "bootout", f"gui/{UID}/{OBSERVER_LABEL}"], capture_output=True)
+    print(f"  [2/6] Bootstrapping {OBSERVER_LABEL} (Qwen3.5-9B-Q8_0 on 127.0.0.1:8082)...", flush=True)
+    subprocess.run(["launchctl", "bootstrap", f"gui/{UID}", str(plist_path)], check=True)
+    t0 = time.monotonic()
+    if not wait_http_ok("http://127.0.0.1:8082/health", "status", "ok", timeout_s=timeout_s):
+        raise RuntimeError(f"Observer server on 127.0.0.1:8082 did not become healthy within {timeout_s}s")
+    print(f"        127.0.0.1:8082 healthy in {time.monotonic() - t0:.1f}s.", flush=True)
+
+
 def wait_http_ok(url: str, key: str, expected: str, timeout_s: int = 60):
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -815,25 +889,26 @@ def cmd_start():
         raise RuntimeError("/Volumes/One Touch is not mounted. Connect the external drive first.")
 
     ensure_primary_running(cfg)
+    ensure_observer_running()
 
-    print("  [2/5] Checking embedding service (127.0.0.1:8081)...", flush=True)
+    print("  [3/6] Checking embedding service (127.0.0.1:8081)...", flush=True)
     if not wait_http_ok("http://127.0.0.1:8081/health", "status", "ok", timeout_s=5):
         admin("start", "embedding", check=False)
         if not wait_http_ok("http://127.0.0.1:8081/health", "status", "ok", timeout_s=45):
             raise RuntimeError("Embedding server on 127.0.0.1:8081 is not healthy")
     print("        127.0.0.1:8081 healthy.", flush=True)
 
-    print("  [3/5] Starting Web UI (127.0.0.1:49675)...", flush=True)
+    print("  [4/6] Starting Web UI (127.0.0.1:49675)...", flush=True)
     if not wait_http_ok("http://127.0.0.1:49675/health", "status", "ready", timeout_s=3):
         admin("start", "web", check=False)
     if not wait_http_ok("http://127.0.0.1:49675/health", "status", "ready", timeout_s=45):
         raise RuntimeError("Echo Web UI on 127.0.0.1:49675 did not report ready")
     print("        127.0.0.1:49675 ready.", flush=True)
 
-    print("  [4/5] Clearing maintenance mode...", flush=True)
+    print("  [5/6] Clearing maintenance mode...", flush=True)
     admin("maintenance", "off", check=True)
 
-    print("  [5/5] Starting Echo services in dependency order...", flush=True)
+    print("  [6/6] Starting Echo services in dependency order...", flush=True)
     for svc in START_ORDER:
         p = admin("start", svc, check=False)
         state = "ok" if p.returncode == 0 else f"rc={p.returncode}"
@@ -858,10 +933,11 @@ def cmd_stop(keep_model: bool = False, force: bool = False):
         print(f"        {svc:18s} -> {state}", flush=True)
 
     if keep_model:
-        print("  [3/3] Keeping primary model loaded in RAM (--keep-model).", flush=True)
+        print("  [3/3] Keeping primary (:8080) and observer (:8082) loaded in RAM (--keep-model).", flush=True)
     else:
-        print("  [3/3] Unloading primary model on :8080...", flush=True)
+        print("  [3/3] Unloading primary (:8080) and observer (:8082)...", flush=True)
         stop_all_primary_servers()
+        stop_observer_server()
 
     time.sleep(1.0)
     print("", flush=True)
@@ -919,6 +995,20 @@ def cmd_status():
 
     c8081, d8081 = http_json("http://127.0.0.1:8081/health")
     print(f"  Embed   (:8081): {'OK' if (c8081 == 200 and d8081.get('status') == 'ok') else 'DOWN'}")
+
+    c8082, d8082 = http_json("http://127.0.0.1:8082/health")
+    obs_flag = "unknown"
+    try:
+        qf = json.loads(QOL_FLAGS_FILE.read_text(encoding="utf-8"))
+        obs_flag = "ON" if qf.get("live_observer") else "OFF"
+    except Exception:
+        pass
+    if c8082 == 200 and d8082.get("status") == "ok":
+        _, oprops = http_json("http://127.0.0.1:8082/props")
+        omodel = pathlib.Path(oprops.get("model_alias") or oprops.get("model_path") or "qwen3.5-9b").name
+        print(f"  Observer(:8082): OK  ({omodel}, live_observer={obs_flag})")
+    else:
+        print(f"  Observer(:8082): DOWN (live_observer={obs_flag})")
 
     c49675, d49675 = http_json("http://127.0.0.1:49675/health")
     print(f"  Web UI (:49675): {'READY (http://127.0.0.1:49675)' if (c49675 == 200 and d49675.get('status') == 'ready') else 'DOWN'}")
