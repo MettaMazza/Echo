@@ -4,6 +4,61 @@ Use "agent_output".
 Use "foreground_release".
 Use "../agent/runner".
 Use "../agent/interrupted_read".
+Use "../security/group_session_selection".
+
+# Automatically start a fresh conversation when a user returns after stepping
+# away for >= 30 minutes (default 1800000 ms; configurable via
+# ECHO_AUTO_NEW_SESSION_IDLE_MS, set 0 to disable). Uses Echo's official
+# group_session_restart protocol so prior history stays immutably archived and
+# available via cross-session memory recall.
+To discord_idle_session_rollover with journal (Number), database (Number), inbox (Text), bot (Text), guilds (List), and admins (List) returning Number.
+If not (string_index_of(inbox, "message:create:") is 0), give back 0.
+Let threshold_ms be 1800000.
+Let env_ms be the trimmed of ptr_to_str(get_env("ECHO_AUTO_NEW_SESSION_IDLE_MS")).
+If the length of env_ms is greater than 0.
+Change threshold_ms to http_decimal(env_ms).
+Done.
+If threshold_ms is at most 0, give back 0.
+Let row be history_collect_one(checkpoint_prepare(journal, "SELECT payload FROM discord_inbox WHERE identity=? AND kind='MESSAGE_CREATE';", [inbox])).
+If not (archive_list_text(row, 0) is "found"), give back 0.
+Let original be archive_list_text(row, 1).
+Let tokens be provider_json_tokens(original).
+Let room be provider_value(tokens, provider_member(tokens, 0, "channel_id")).
+Let target be provider_value(tokens, provider_member(tokens, provider_member(tokens, 0, "message_reference"), "message_id")).
+Let route be discord_message_route(original, bot, guilds, admins, discord_reply_channel(journal, target, room)).
+If not (archive_list_text(route, 0) is "accepted"), give back 0.
+Let run be "discord-message:" joined with archive_list_text(route, 4).
+Let existing_run be history_collect_one(checkpoint_prepare(database, "SELECT 1 FROM echo_runs WHERE run=?1 LIMIT 1;", [run])).
+If archive_list_text(existing_run, 0) is "found", give back 0.
+Let device be discord_agent_principal(database, archive_list_text(route, 3), admins).
+If the length of device is 0, give back 0.
+Let server be archive_list_text(route, 1).
+If the length of server is 0, change server to "dm:" joined with bot.
+Let selected_group be discord_joined_target(database, device, server, room, run).
+If not (archive_list_text(selected_group, 0) is "selected"), give back 0.
+Let group_id be archive_list_text(selected_group, 1).
+Let choices_tbl be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_group_session_choices';")).
+If not (archive_list_text(choices_tbl, 0) is "found"), give back 0.
+Let current be group_route(database, device, group_id, "discord", server, room).
+If not (archive_list_text(current, 0) is "routed"), give back 0.
+Let cur_session be archive_list_text(current, 1).
+Let cur_rev be string_to_int(archive_list_text(current, 2)).
+Let busy be history_collect_one(checkpoint_prepare(database, "SELECT 1 FROM echo_runs WHERE session=?1 AND state IN ('ready','generating','tools','waiting') LIMIT 1;", [cur_session])).
+If archive_list_text(busy, 0) is "found", give back 0.
+Let has_turn be history_collect_one(checkpoint_prepare(database, "SELECT 1 FROM echo_events WHERE session=?1 AND kind IN ('user','assistant_final') LIMIT 1;", [cur_session])).
+If not (archive_list_text(has_turn, 0) is "found"), give back 0.
+Let last_act be history_collect_one(checkpoint_prepare(database, "SELECT CAST(MAX(CAST(substr(occurred,9) AS INTEGER)) AS TEXT) FROM echo_events WHERE session=?1 AND kind IN ('user','assistant_final','group_session_selected') AND occurred LIKE 'unix-ms:%';", [cur_session])).
+If not (archive_list_text(last_act, 0) is "found"), give back 0.
+Let last_ms be http_decimal(archive_list_text(last_act, 1)).
+Let now_ms be ep_time_now_ms().
+If last_ms is at most 0 or now_ms - last_ms is less than threshold_ms, give back 0.
+Let restarted be group_session_restart(database, device, "discord-idle-restart:" joined with run, group_id, "discord", server, room, cur_rev).
+If archive_list_text(restarted, 0) is "created".
+Say "discord-idle-rollover: started fresh session " joined with (archive_list_text(restarted, 1) joined with (" after idle " joined with (int_to_string((now_ms - last_ms) / 60000) joined with "m"))).
+Give back 1.
+Done.
+Give back 0.
+Done.
 
 # One host-owned turn; never accept a destination, principal or credential from
 # model output. Continuous scheduling and durable claim recovery are separate.
@@ -44,6 +99,7 @@ If not (terms_gate is "terms-accepted").
 Let terms_cancelled be agent_cancel_run(database, "discord-message:" joined with message).
 Give back terms_gate.
 Done.
+Let idle_rolled be discord_idle_session_rollover(journal, database, inbox, bot, guilds, admins).
 Let submitted be discord_agent_submit_media(journal, database, inbox, bot, guilds, admins, directory_path, archive_list_text(preflight, 1)).
 If archive_list_text(submitted, 0) is "session-active".
 If discord_agent_clear_dead_discovery_runs(journal, database) is greater than 0.
