@@ -3,25 +3,26 @@ Use "multipart_audio".
 Use "../tools/embodiment_tools".
 Use "../providers/local_json".
 
-# Native Discord #EchoPlays Live Gameplay Stream + Two-Way Chat Bridge.
+# Native Discord #EchoPlays + Live Voice Channel Attached Chat Two-Way Bridge.
 # Runs cleanly inside discord_actions using Echo's authenticated Discord client:
-#   1. Auto-discovers the #EchoPlays text channel in Echo's allowed guild(s)
-#      (or uses ECHO_PLAYS_CHANNEL_ID if configured).
-#   2. Polls GET /channels/<id>/messages?after=<last_msg_id>&limit=10 directly
-#      every ~2s so EVERY message typed in #EchoPlays (with or without @Echo)
-#      relays immediately into Hestia in-game chat as [Discord:<user>] ...
-#   3. Streams Echo's real live first-person Minecraft viewport JPEG + HUD status
-#      into #EchoPlays every ~5 seconds and ALWAYS keeps the live viewport at the
-#      very bottom of the channel: PATCHes in-place when nothing was posted below
-#      it, and POSTs a fresh bottom viewport + DELETEs the previous viewport the
-#      moment any viewer message, Echo reply, or in-game chat mirror arrives beneath it.
-#   4. Mirrors in-game Minecraft chat & world events (joins, leaves, deaths)
-#      into #EchoPlays.
+#   1. Auto-discovers #EchoPlays text channel (or ECHO_PLAYS_CHANNEL_ID) AND the
+#      active Voice Channel's built-in attached text chat (from ECHO_PLAYS_VOICE_CHANNEL_ID
+#      or latest active VOICE_STATE_UPDATE in discord_voice_membership_events).
+#   2. Polls BOTH #EchoPlays AND the Voice Channel's attached text chat every ~2s via
+#      Discord REST so EVERY message typed by viewers (tagged or untagged!) in either
+#      channel relays straight into Hestia in-game chat as [Discord:<user>] ...
+#   3. Mirrors in-game Minecraft chat & world events (joins, leaves, deaths) into BOTH
+#      #EchoPlays AND the Voice Channel's attached text chat.
+#   4. Streams Echo's real live first-person Minecraft viewport JPEG + HUD status into
+#      #EchoPlays every ~5s, ALWAYS pinned at the bottom (PATCH in-place when idle;
+#      POST bottom + DELETE old viewport whenever any message lands beneath it).
 
 To discord_echoplays_schema with journal (Number) returning Number.
 Let rc be sql_execute(journal, "CREATE TABLE IF NOT EXISTS discord_echoplays_state(slot INTEGER PRIMARY KEY CHECK(slot=1), channel_id TEXT NOT NULL DEFAULT '', viewport_message_id TEXT NOT NULL DEFAULT '', last_inbox_rowid INTEGER NOT NULL DEFAULT 0, msgs_since_viewport INTEGER NOT NULL DEFAULT 0, last_channel_scan_ms INTEGER NOT NULL DEFAULT 0); INSERT OR IGNORE INTO discord_echoplays_state(slot) VALUES(1);").
 If rc is not 0, give back rc.
-Give back sql_execute(journal, "CREATE TABLE IF NOT EXISTS discord_echoplays_cursor(slot INTEGER PRIMARY KEY CHECK(slot=1), last_message_id TEXT NOT NULL DEFAULT ''); INSERT OR IGNORE INTO discord_echoplays_cursor(slot) VALUES(1);").
+Let rc2 be sql_execute(journal, "CREATE TABLE IF NOT EXISTS discord_echoplays_cursor(slot INTEGER PRIMARY KEY CHECK(slot=1), last_message_id TEXT NOT NULL DEFAULT ''); INSERT OR IGNORE INTO discord_echoplays_cursor(slot) VALUES(1);").
+If rc2 is not 0, give back rc2.
+Give back sql_execute(journal, "CREATE TABLE IF NOT EXISTS discord_echoplays_voice_cursor(slot INTEGER PRIMARY KEY CHECK(slot=1), channel_id TEXT NOT NULL DEFAULT '', last_message_id TEXT NOT NULL DEFAULT ''); INSERT OR IGNORE INTO discord_echoplays_voice_cursor(slot) VALUES(1);").
 Done.
 
 To discord_echoplays_lower with raw (Text) returning Text.
@@ -82,6 +83,22 @@ Done.
 Give back "".
 Done.
 
+# Discover the active Voice Channel whose attached text chat should also mirror Hestia chat.
+# Prefers ECHO_PLAYS_VOICE_CHANNEL_ID, otherwise uses the latest active voice channel from
+# discord_voice_membership_events (automatically following whichever voice call is streaming!).
+To discord_echoplays_discover_voice_channel with journal (Number) returning Text.
+Let forced be the trimmed of ptr_to_str(get_env("ECHO_PLAYS_VOICE_CHANNEL_ID")).
+If discord_snowflake(forced) is 1, give back forced.
+Let tbl be history_collect_one(archive_prepare(journal, "SELECT name FROM sqlite_master WHERE type='table' AND name='discord_voice_membership_events';")).
+If not (archive_list_text(tbl, 0) is "found"), give back "".
+Let row be history_collect_one(checkpoint_prepare(journal, "SELECT COALESCE(json_extract(payload,'$.channel_id'),'') FROM discord_voice_membership_events WHERE kind='VOICE_STATE_UPDATE' AND json_valid(payload) AND COALESCE(json_extract(payload,'$.channel_id'),'')<>'' ORDER BY rowid DESC LIMIT 1;", an empty list)).
+If archive_list_text(row, 0) is "found".
+Let vcid be the trimmed of archive_list_text(row, 1).
+If discord_snowflake(vcid) is 1, give back vcid.
+Done.
+Give back "".
+Done.
+
 To discord_echoplays_hub_token returning Text.
 If embodiment_available() is 0, give back "".
 Let raw be read_file(embodiment_token_path()).
@@ -96,7 +113,7 @@ Done.
 #   - Every new message whose id != viewport_id increments non_viewport_count so
 #     the live viewport immediately re-anchors at the very bottom!
 To discord_echoplays_relay_rest with library (Text), token (Text), journal (Number), spool_dir (Text), bot (Text), channel_id (Text), last_msg_id (Text), viewport_id (Text), and hub_tok (Text) returning List.
-If discord_snowflake(last_msg_id) is 0.
+If discord_snowflake(last_msg_id) is 0 and not (last_msg_id is "empty").
 Let init_obs be discord_access_get(library, token, journal, spool_dir, "/channels/" joined with (channel_id joined with "/messages?limit=1"), "GET:echoplays-messages", channel_id).
 If archive_list_text(init_obs, 0) is "observed".
 Let itok be provider_json_tokens(archive_list_text(init_obs, 1)).
@@ -110,13 +127,18 @@ Let bump be "0".
 If discord_snowflake(viewport_id) is 1 and not (top_mid is viewport_id), change bump to "1".
 Give back [top_mid, bump].
 Done.
+Otherwise.
+Give back ["empty", "0"].
 Done.
 Done.
 Done.
 Give back ["", "0"].
 Done.
 
-Let route be "/channels/" joined with (channel_id joined with ("/messages?after=" joined with (last_msg_id joined with "&limit=10"))).
+Let route be "/channels/" joined with (channel_id joined with "/messages?limit=10").
+If discord_snowflake(last_msg_id) is 1.
+Change route to "/channels/" joined with (channel_id joined with ("/messages?after=" joined with (last_msg_id joined with "&limit=10"))).
+Done.
 Let obs be discord_access_get(library, token, journal, spool_dir, route, "GET:echoplays-messages", channel_id).
 If not (archive_list_text(obs, 0) is "observed").
 Give back [last_msg_id, "0"].
@@ -130,7 +152,6 @@ If items is 0 or the length of items is 0.
 Give back [last_msg_id, "0"].
 Done.
 
-# Discord returns newest-first; walk oldest-to-newest so chat stays in order
 Let newest_id be last_msg_id.
 Let non_viewport_count be 0.
 Let idx be the length of items - 1.
@@ -197,8 +218,10 @@ Let saved be archive_finish(checkpoint_prepare(journal, "UPDATE discord_echoplay
 Say "echoplays-bridge: connected to #EchoPlays channel " joined with channel_id.
 Done.
 
-# 1. Poll #EchoPlays via Discord REST every ~2s so untagged & tagged messages relay into Hestia
-#    and any new message below the viewport marks the viewport to re-anchor at the bottom!
+Let voice_channel_id be discord_echoplays_discover_voice_channel(journal).
+If voice_channel_id is channel_id, change voice_channel_id to "".
+
+# 1. Poll BOTH #EchoPlays AND the active Voice Channel's attached text chat every ~2s
 If do_poll is 1.
 Let cur_row be history_collect_one(checkpoint_prepare(journal, "SELECT last_message_id FROM discord_echoplays_cursor WHERE slot=1;", an empty list)).
 Let cur_mid be "".
@@ -212,6 +235,22 @@ Done.
 If added_msgs is greater than 0.
 Change msgs_since to msgs_since + added_msgs.
 Let u_cnt be archive_finish(checkpoint_prepare(journal, "UPDATE discord_echoplays_state SET msgs_since_viewport=CAST(?1 AS INTEGER) WHERE slot=1;", [int_to_string(msgs_since)]), 101).
+Done.
+
+If discord_snowflake(voice_channel_id) is 1.
+Let vcur_row be history_collect_one(checkpoint_prepare(journal, "SELECT channel_id,last_message_id FROM discord_echoplays_voice_cursor WHERE slot=1;", an empty list)).
+Let v_prev_ch be "".
+Let v_cur_mid be "".
+If archive_list_text(vcur_row, 0) is "found".
+Change v_prev_ch to archive_list_text(vcur_row, 1).
+Change v_cur_mid to archive_list_text(vcur_row, 2).
+Done.
+If not (v_prev_ch is voice_channel_id), change v_cur_mid to "".
+Let vrel be discord_echoplays_relay_rest(library, token, journal, spool_dir, bot, voice_channel_id, v_cur_mid, "", hub_tok).
+Let v_next_mid be archive_list_text(vrel, 0).
+If not (v_prev_ch is voice_channel_id) or (not (v_next_mid is v_cur_mid) and (discord_snowflake(v_next_mid) is 1 or v_next_mid is "empty")).
+Let u_vcur be archive_finish(checkpoint_prepare(journal, "UPDATE discord_echoplays_voice_cursor SET channel_id=?1,last_message_id=?2 WHERE slot=1;", [voice_channel_id, v_next_mid]), 101).
+Done.
 Done.
 Done.
 
@@ -227,7 +266,7 @@ If stok is 0 or not (provider_kind(stok, 0) is "{"), give back "bad-stream-json"
 Let iw_idx be provider_member(stok, 0, "in_world").
 If iw_idx is less than 0 or not (provider_kind(stok, iw_idx) is "true"), give back "minecraft-offline".
 
-# Post any new in-game chat or world events to #EchoPlays (and mark viewport to bump below them!)
+# Post any new in-game chat or world events to BOTH #EchoPlays AND Voice Channel attached chat!
 Let cb_idx be provider_member(stok, 0, "chat_blob").
 If cb_idx is at least 0 and provider_kind(stok, cb_idx) is "string".
 Let cblob be the trimmed of provider_value(stok, cb_idx).
@@ -237,10 +276,13 @@ Let cpost be discord_access_body(library, token, journal, spool_dir, "POST", "/c
 If archive_list_text(cpost, 0) is "observed".
 Increase msgs_since by 1.
 Done.
+If discord_snowflake(voice_channel_id) is 1.
+Let vcpost be discord_access_body(library, token, journal, spool_dir, "POST", "/channels/" joined with (voice_channel_id joined with "/messages"), "POST:echoplays-voice-chat", voice_channel_id, cpay).
+Done.
 Done.
 Done.
 
-# Stream live 960x540 first-person JPEG frame into #EchoPlays
+# Stream live 960x540 first-person JPEG frame into #EchoPlays (always kept at the bottom!)
 Let fp_idx be provider_member(stok, 0, "frame_path").
 Let fs_idx be provider_member(stok, 0, "frame_sha256").
 Let fb_idx be provider_member(stok, 0, "frame_bytes").
@@ -252,10 +294,6 @@ Let fbytes be http_decimal(provider_index(stok, fb_idx)).
 Let caption be provider_value(stok, cap_idx).
 If the length of fpath is 0 or fbytes is less than 100 or the length of fsha is not 64, give back "no-frame".
 
-# ALWAYS KEEP VIEWPORT AT BOTTOM:
-# - If msgs_since == 0 (viewport is already the bottom-most message): PATCH smoothly in-place!
-# - If msgs_since > 0 (any user or chat mirror message landed below it): POST fresh bottom viewport FIRST,
-#   then DELETE the old scrolled-up viewport and advance cursor to new_mid!
 If discord_snowflake(viewport_id) is 1 and msgs_since is 0.
 Let patch_pay be "{\"content\":" joined with (provider_quote(caption) joined with ",\"attachments\":[],\"allowed_mentions\":{\"parse\":[]}}").
 Let mp be discord_file_multipart(fpath, fsha, fbytes, 4194304, patch_pay, "echoplays-live.jpg", "image/jpeg").
