@@ -1,0 +1,250 @@
+Use "access".
+Use "command_authority".
+Use "agent_bridge".
+Use "../security/terms_state".
+
+# Discord informed engagement terms & consent gate.
+# Applies uniformly to EVERY Discord user (admin or non-admin) per scope
+# (separate guild vs DM consent) on any new message since this update:
+# - Unprompted / undecided users receive a plain-English notice explaining
+#   public & third-party exposure, append-only archive + cross-session recall,
+#   and how to retract consent & data automatically via /terms, with Accept and
+#   Decline buttons; Echo does not run inference until they accept.
+# - Users who decline or retract are silently ignored (zero reply, zero LLM
+#   cost, zero archive ingestion) and can run /terms anytime to change their
+#   decision or automatically retract their consent & prior data.
+To discord_terms_journal_schema with journal (Number) returning Number.
+Give back sql_execute(journal, "CREATE TABLE IF NOT EXISTS discord_terms_receipts(sequence INTEGER PRIMARY KEY AUTOINCREMENT,interaction TEXT NOT NULL UNIQUE,actor TEXT NOT NULL,scope TEXT NOT NULL,version TEXT NOT NULL,decision TEXT NOT NULL CHECK(decision IN ('accept','reject','retract')),digest TEXT NOT NULL,observed_ms INTEGER NOT NULL); CREATE TRIGGER IF NOT EXISTS discord_terms_receipts_no_update BEFORE UPDATE ON discord_terms_receipts BEGIN SELECT RAISE(ABORT,'Terms receipts are immutable'); END; CREATE TRIGGER IF NOT EXISTS discord_terms_receipts_no_delete BEFORE DELETE ON discord_terms_receipts BEGIN SELECT RAISE(ABORT,'Terms receipts persist'); END; CREATE TABLE IF NOT EXISTS discord_terms_prompts(actor TEXT NOT NULL,scope TEXT NOT NULL,version TEXT NOT NULL,channel TEXT NOT NULL,message TEXT NOT NULL,prompted_ms INTEGER NOT NULL,PRIMARY KEY(actor,scope,version));").
+Done.
+
+To discord_terms_decision with journal (Number), actor (Text), and scope (Text) returning Text.
+If discord_terms_journal_schema(journal) is not 0, give back "".
+Let row be history_collect_one(checkpoint_prepare(journal, "SELECT decision FROM discord_terms_receipts WHERE actor=?1 AND scope=?2 AND version=?3 ORDER BY sequence DESC LIMIT 1;", [actor, scope, discord_terms_version()])).
+If archive_list_text(row, 0) is "found", give back archive_list_text(row, 1).
+Give back "".
+Done.
+
+To discord_terms_scope_tag with scope (Text) returning Text.
+Give back substring(ep_sha256(scope), 0, 16).
+Done.
+
+To discord_terms_notice_body with is_dm (Number) returning Text.
+Let scope_line be "• **Separate scopes:** Consent here covers this Discord server only (DMs are tracked separately).\n".
+If is_dm is 1.
+Change scope_line to "• **Separate scopes:** Consent here covers this DM only (public server channels are tracked separately).\n".
+Done.
+Let text be "**Informed Engagement Notice (`echo-discord-terms-v1`)**\n\nThis isn't corporate legalese — it's so you clearly understand how engaging with Echo works before you share anything:\n• **Public & third-party exposure:** Public Discord channels are public spaces. Only share what you are comfortable being public — anything you post here may be read, discussed, reproduced, or reposted by Ernos Labs or independent third parties.\n• **Persistent archive & cross-session recall:** Conversations with Echo are saved in an append-only archive, recalled into Echo's future context over time, and (for public channels) summarized into Echo's cross-session activity brief across authorized sessions.\n".
+Change text to text joined with scope_line.
+Give back text joined with "• **Your control & automatic retraction (`/terms`):** If you decline, Echo will stay inactive and silently ignore your messages here. You can run **`/terms`** at any time to re-accept, deactivate Echo, or automatically retract your consent and exclude your prior data from Echo's active recall and cross-session briefs.".
+Done.
+
+To discord_terms_components with scope (Text), actor (Text), and include_retract (Number) returning Text.
+Let tag be discord_terms_scope_tag(scope).
+Let prefix be "echoterms:v1:" joined with (tag joined with (":" joined with (actor joined with ":"))).
+Let accept_label be "Accept Terms".
+Let decline_label be "Decline".
+If include_retract is 1.
+Change accept_label to "Accept & Activate Echo".
+Change decline_label to "Decline / Deactivate".
+Done.
+Let out be "[{\"type\":1,\"components\":[{\"type\":2,\"style\":3,\"label\":" joined with provider_quote(accept_label).
+Change out to out joined with (",\"custom_id\":" joined with provider_quote(prefix joined with "accept")).
+Change out to out joined with (",\"disabled\":false},{\"type\":2,\"style\":4,\"label\":" joined with provider_quote(decline_label)).
+If include_retract is 1.
+Change out to "[{\"type\":1,\"components\":[{\"type\":2,\"style\":3,\"label\":" joined with provider_quote(accept_label).
+Change out to out joined with (",\"custom_id\":" joined with provider_quote(prefix joined with "accept")).
+Change out to out joined with (",\"disabled\":false},{\"type\":2,\"style\":2,\"label\":" joined with provider_quote(decline_label)).
+Change out to out joined with (",\"custom_id\":" joined with provider_quote(prefix joined with "reject")).
+Change out to out joined with (",\"disabled\":false},{\"type\":2,\"style\":4,\"label\":\"Retract Consent & Exclude Data\",\"custom_id\":" joined with provider_quote(prefix joined with "retract")).
+Give back out joined with ",\"disabled\":false}]}]".
+Done.
+Change out to out joined with (",\"custom_id\":" joined with provider_quote(prefix joined with "reject")).
+Give back out joined with ",\"disabled\":false}]}]".
+Done.
+
+# Gate every incoming Discord user message (admin or non-admin) BEFORE agent
+# archive admission or inference.
+# Returns: "terms-accepted" | "terms-rejected-ignored" | "terms-consent-prompted" | "terms-consent-pending" | "terms-prompt-failed"
+To discord_terms_gate_message with library (Text), token (Text), journal (Number), database (Number), bot (Text), guild_id (Text), room (Text), message (Text), actor (Text), and directory_path (Text) returning Text.
+If discord_terms_journal_schema(journal) is not 0, give back "terms-store-failed".
+Let scope be discord_terms_scope(guild_id, bot).
+Let decision be discord_terms_decision(journal, actor, scope).
+If decision is "accept", give back "terms-accepted".
+If decision is "reject" or decision is "retract", give back "terms-rejected-ignored".
+Let now_ms be ep_time_now_ms().
+Let prev_prompt be history_collect_one(checkpoint_prepare(journal, "SELECT channel,CAST(prompted_ms AS TEXT) FROM discord_terms_prompts WHERE actor=?1 AND scope=?2 AND version=?3 LIMIT 1;", [actor, scope, discord_terms_version()])).
+If archive_list_text(prev_prompt, 0) is "found".
+Let prev_ms be http_decimal(archive_list_text(prev_prompt, 2)).
+If archive_list_text(prev_prompt, 1) is room and now_ms - prev_ms is less than 600000.
+Give back "terms-consent-pending".
+Done.
+Done.
+Let is_dm be 0.
+If the length of guild_id is 0 or guild_id is "null", change is_dm to 1.
+Let content be "<@" joined with (actor joined with ("> " joined with discord_terms_notice_body(is_dm))).
+Let comps be discord_terms_components(scope, actor, 0).
+Let body be "{\"content\":" joined with provider_quote(content).
+Change body to body joined with (",\"allowed_mentions\":{\"parse\":[],\"users\":[" joined with (provider_quote(actor) joined with "]}")).
+If discord_snowflake(message) is 1.
+Change body to body joined with (",\"message_reference\":{\"message_id\":" joined with (provider_quote(message) joined with ",\"fail_if_not_exists\":false}")).
+Done.
+Change body to body joined with (",\"components\":" joined with (comps joined with "}")).
+Let route be "/channels/" joined with (room joined with "/messages").
+Let sent be discord_access_body(library, token, journal, directory_path, "POST", route, "POST:terms-prompt", room, body).
+If not (archive_list_text(sent, 0) is "observed").
+Give back "terms-prompt-failed".
+Done.
+Let sent_tokens be provider_json_tokens(archive_list_text(sent, 1)).
+Let prompt_msg_id be provider_value(sent_tokens, provider_member(sent_tokens, 0, "id")).
+Let p_params be an empty list.
+Let add_p be append_list(p_params, actor).
+Change add_p to append_list(p_params, scope).
+Change add_p to append_list(p_params, discord_terms_version()).
+Change add_p to append_list(p_params, room).
+Change add_p to append_list(p_params, prompt_msg_id).
+Change add_p to append_list(p_params, int_to_string(now_ms)).
+Let saved be archive_finish(checkpoint_prepare(journal, "INSERT INTO discord_terms_prompts(actor,scope,version,channel,message,prompted_ms) VALUES(?1,?2,?3,?4,?5,CAST(?6 AS INTEGER)) ON CONFLICT(actor,scope,version) DO UPDATE SET channel=excluded.channel,message=excluded.message,prompted_ms=excluded.prompted_ms;", p_params), 101).
+Give back "terms-consent-prompted".
+Done.
+
+# Parse echoterms:v1:<scope_tag16>:<actor_snowflake>:<accept|reject|retract>
+# Returns ["terms-control", scope_tag, target_actor, action] or ["terms-control-denied"].
+To discord_terms_control_parse with body (Text) returning List.
+Let tokens be provider_json_tokens(body).
+If tokens is 0 or provider_unique_objects(tokens) is 0 or not (provider_value(tokens, provider_member(tokens, 0, "type")) is "3").
+Give back history_status("terms-control-denied").
+Done.
+Let data be provider_member(tokens, 0, "data").
+If not (provider_value(tokens, provider_member(tokens, data, "component_type")) is "2").
+Give back history_status("terms-control-denied").
+Done.
+Let custom be provider_value(tokens, provider_member(tokens, data, "custom_id")).
+If the length of custom is less than 34 or not (substring(custom, 0, 13) is "echoterms:v1:").
+Give back history_status("terms-control-denied").
+Done.
+If not (substring(custom, 29, 1) is ":").
+Give back history_status("terms-control-denied").
+Done.
+Let scope_tag be substring(custom, 13, 16).
+Let rest be substring(custom, 30, the length of custom - 30).
+Let sep be string_index_of(rest, ":").
+If sep is less than 1 or sep + 1 is at least the length of rest.
+Give back history_status("terms-control-denied").
+Done.
+Let target_actor be substring(rest, 0, sep).
+Let action be substring(rest, sep + 1, the length of rest - sep - 1).
+If discord_snowflake(target_actor) is 0 or not (action is "accept" or else action is "reject" or else action is "retract").
+Give back history_status("terms-control-denied").
+Done.
+Give back ["terms-control", scope_tag, target_actor, action].
+Done.
+
+# Record immutable decision in BOTH connector journal and agent archive.
+To discord_terms_record_decision with journal (Number), database (Number), identity (Text), body (Text), actor (Text), scope (Text), and decision (Text) returning Text.
+If discord_terms_journal_schema(journal) is not 0, give back "store-failed".
+Let now_ms be ep_time_now_ms().
+Let now_s be int_to_string(now_ms).
+Let digest be ep_sha256(body).
+If sql_execute(journal, "BEGIN IMMEDIATE;") is not 0, give back "writer-lock-unavailable".
+Let prior be history_collect_one(checkpoint_prepare(journal, "SELECT actor,scope,decision FROM discord_terms_receipts WHERE interaction=?1 LIMIT 1;", [identity])).
+Let already_saved be 0.
+If archive_list_text(prior, 0) is "found".
+If not (archive_list_text(prior, 1) is actor) or not (archive_list_text(prior, 2) is scope).
+Let rolled be sql_execute(journal, "ROLLBACK;").
+Give back "terms-control-denied".
+Done.
+Let committed be sql_execute(journal, "COMMIT;").
+Change already_saved to 1.
+Done.
+If already_saved is 0.
+Let r_params be an empty list.
+Let add_p be append_list(r_params, identity).
+Change add_p to append_list(r_params, actor).
+Change add_p to append_list(r_params, scope).
+Change add_p to append_list(r_params, discord_terms_version()).
+Change add_p to append_list(r_params, decision).
+Change add_p to append_list(r_params, digest).
+Change add_p to append_list(r_params, now_s).
+If archive_finish(checkpoint_prepare(journal, "INSERT INTO discord_terms_receipts(interaction,actor,scope,version,decision,digest,observed_ms) VALUES(?1,?2,?3,?4,?5,?6,CAST(?7 AS INTEGER));", r_params), 101) is not 0.
+Let rolled be sql_execute(journal, "ROLLBACK;").
+Give back "store-failed".
+Done.
+If sql_execute(journal, "COMMIT;") is not 0.
+Let rolled be sql_execute(journal, "ROLLBACK;").
+Give back "store-failed".
+Done.
+Done.
+Let agent_res be discord_terms_agent_record(database, identity, actor, scope, decision, digest, now_ms).
+If not (agent_res is "recorded" or else agent_res is "already-recorded").
+Give back "store-failed".
+Done.
+If decision is "accept", give back "terms-accepted".
+If decision is "retract", give back "terms-retracted".
+Give back "terms-rejected".
+Done.
+
+# Interactive button handler for echoterms:v1:... (accept | reject | retract).
+To discord_terms_button_action with library (Text), token (Text), journal (Number), database (Number), identity (Text), body (Text), bot (Text), guilds (List), admins (List), directory_path (Text), and stop_file (Text) returning Text.
+If file_exists(stop_file), give back "stopped".
+If discord_command_acknowledged(journal, identity, body) is 0.
+Give back "terms-control-denied".
+Done.
+Let parsed be discord_terms_control_parse(body).
+If not (archive_list_text(parsed, 0) is "terms-control").
+Give back "terms-control-denied".
+Done.
+Let tokens be provider_json_tokens(body).
+If not (provider_value(tokens, provider_member(tokens, 0, "application_id")) is bot).
+Give back "terms-control-denied".
+Done.
+Let guild be provider_value(tokens, provider_member(tokens, 0, "guild_id")).
+If guild is "null", change guild to "".
+Let room be provider_value(tokens, provider_member(tokens, 0, "channel_id")).
+Let actor be discord_testing_actor(body).
+If discord_snowflake(actor) is 0 or discord_snowflake(room) is 0.
+Give back "terms-control-denied".
+Done.
+If the length of guild is greater than 0 and discord_contains(guilds, guild) is 0.
+Give back "terms-control-denied".
+Done.
+If the length of guild is 0 and discord_contains(admins, actor) is 0.
+Give back "terms-control-denied".
+Done.
+Let target_actor be archive_list_text(parsed, 2).
+If not (actor is target_actor).
+Give back "terms-actor-mismatch".
+Done.
+Let scope be discord_terms_scope(guild, bot).
+If not (discord_terms_scope_tag(scope) is archive_list_text(parsed, 1)).
+Give back "terms-control-denied".
+Done.
+Let action be archive_list_text(parsed, 3).
+If action is "accept".
+Let access be discord_access_check(library, token, journal, directory_path, bot, guild, room, actor, admins).
+If not (archive_list_text(access, 0) is "allowed").
+Give back "terms-control-denied".
+Done.
+Done.
+Give back discord_terms_record_decision(journal, database, identity, body, actor, scope, action).
+Done.
+
+# Render the /terms ephemeral interactive consent panel (content + buttons JSON).
+To discord_terms_menu_payload with journal (Number), actor (Text), guild (Text), and bot (Text) returning List.
+Let scope be discord_terms_scope(guild, bot).
+Let decision be discord_terms_decision(journal, actor, scope).
+Let is_dm be 0.
+If the length of guild is 0 or guild is "null", change is_dm to 1.
+Let status_line be "**Your current status here:** Not yet accepted (Echo will prompt you and wait for consent before responding).".
+If decision is "accept".
+Change status_line to "**Your current status here:** Accepted (`echo-discord-terms-v1`) — Echo is active for you here.".
+Done.
+If decision is "reject".
+Change status_line to "**Your current status here:** Declined — Echo is inactive and ignoring your messages here.".
+Done.
+If decision is "retract".
+Change status_line to "**Your current status here:** Consent retracted & prior data excluded — Echo is inactive and ignoring your messages here.".
+Done.
+Let content be discord_terms_notice_body(is_dm) joined with ("\n\n" joined with status_line).
+Let comps be discord_terms_components(scope, actor, 1).
+Give back [content, comps].
+Done.
