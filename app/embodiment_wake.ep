@@ -1,7 +1,10 @@
 Use "web/run_store".
+Use "agent/runner".
 
 # Invoked by the local Embodiment Presence Worker to wake an attached admin
-# session when a subscribed live world event or calm heartbeat fires.
+# session (either Web private session or Discord group session) when a live
+# world event (in-game chat, #EchoPlays viewer chat, player join, damage) or
+# calm presence heartbeat fires.
 # Arguments: database device session wake_id prompt
 To start returning Number.
 If get_argument_count() is not 6.
@@ -27,9 +30,10 @@ Let c be sql_close(db).
 Say "{\"status\":\"schema-error\"}".
 Give back 5.
 Done.
-If web_device_session_allowed(db, device, session) is 0.
+# Verify device is active and holds admin role
+If principal_device_active(db, device) is 0.
 Let c be sql_close(db).
-Say "{\"status\":\"not-authorized\"}".
+Say "{\"status\":\"device-inactive\"}".
 Give back 6.
 Done.
 Let principal be principal_for_device(db, device).
@@ -38,18 +42,66 @@ Let c be sql_close(db).
 Say "{\"status\":\"admin-required\"}".
 Give back 7.
 Done.
+# Skip if any run is already active on this session (never fight live chat!)
 Let busy be history_collect_one(checkpoint_prepare(db, "SELECT run FROM echo_runs WHERE session=?1 AND state IN ('ready','generating','tools','waiting') LIMIT 1;", [session])).
 If archive_list_text(busy, 0) is "found".
 Let c be sql_close(db).
 Say "{\"status\":\"session-busy\",\"run\":" joined with (provider_quote(archive_list_text(busy, 1)) joined with "}").
 Give back 0.
 Done.
+
+# Branch A: private Web-owned session -> submit via web_submit_owned (web worker runs it)
+If web_device_session_allowed(db, device, session) is 1.
 Let res be web_submit_owned(db, device, wake_id, session, prompt).
 Let status be archive_list_text(res, 0).
 Let out_sess be archive_list_text(res, 1).
 Let out_run be archive_list_text(res, 2).
 Let c be sql_close(db).
-Say "{\"status\":" joined with (provider_quote(status) joined with (",\"session\":" joined with (provider_quote(out_sess) joined with (",\"run\":" joined with (provider_quote(out_run) joined with "}"))))).
+Say "{\"status\":" joined with (provider_quote(status) joined with (",\"mode\":\"web\",\"session\":" joined with (provider_quote(out_sess) joined with (",\"run\":" joined with (provider_quote(out_run) joined with "}"))))).
 If status is "accepted", give back 0.
 Give back 8.
+Done.
+
+# Branch B: Discord group session owned/authorized for this admin device ->
+# create immutable run with echo_group_run_origins and execute 1 bounded embodied turn on :8080!
+Let grp be history_collect_one(checkpoint_prepare(db, "SELECT group_id FROM echo_group_sessions WHERE session=?1 LIMIT 1;", [session])).
+If not (archive_list_text(grp, 0) is "found").
+Let c be sql_close(db).
+Say "{\"status\":\"not-authorized\"}".
+Give back 6.
+Done.
+Let obj_ev be wake_id joined with ":user".
+If sql_execute(db, "BEGIN IMMEDIATE;") is not 0.
+Let c be sql_close(db).
+Say "{\"status\":\"database-busy\"}".
+Give back 9.
+Done.
+If archive_finish(checkpoint_prepare(db, "INSERT INTO echo_group_run_origins(run,session,device) VALUES(?1,?2,?3);", [wake_id, session, device]), 101) is not 0.
+Let rb be sql_execute(db, "ROLLBACK;").
+Let c be sql_close(db).
+Say "{\"status\":\"origin-insert-failed\"}".
+Give back 10.
+Done.
+If archive_append_pending(db, session, obj_ev, "user", prompt, "unix-ms:" joined with int_to_string(ep_time_now_ms())) is not 0 or agent_run_create(db, wake_id, session, obj_ev) is not 0.
+Let rb be sql_execute(db, "ROLLBACK;").
+Let c be sql_close(db).
+Say "{\"status\":\"run-create-failed\"}".
+Give back 11.
+Done.
+# Copy recipients from latest group run on this session so group history invariants remain intact
+Let cp_rec be archive_finish(checkpoint_prepare(db, "INSERT OR IGNORE INTO echo_group_run_recipients(run,principal) SELECT ?1,principal FROM echo_group_run_recipients WHERE run=(SELECT run FROM echo_runs WHERE session=?2 AND run<>?1 ORDER BY rowid DESC LIMIT 1);", [wake_id, session]), 101).
+If sql_execute(db, "COMMIT;") is not 0.
+Let rb be sql_execute(db, "ROLLBACK;").
+Let c be sql_close(db).
+Say "{\"status\":\"commit-failed\"}".
+Give back 12.
+Done.
+
+Let model_path be ptr_to_str(get_env("ECHO_WAKE_MODEL")).
+If the length of model_path is 0, change model_path to "models/Qwen3.8-Flash-Next-Q8_0.gguf".
+Let profile be provider_llama_profile(model_path, 8080).
+Let outcome be agent_loop_provider(db, wake_id, profile, 4096, -1, 65536).
+Let c be sql_close(db).
+Say "{\"status\":\"accepted\",\"mode\":\"direct\",\"session\":" joined with (provider_quote(session) joined with (",\"run\":" joined with (provider_quote(wake_id) joined with (",\"outcome\":" joined with (provider_quote(outcome) joined with "}"))))).
+Give back 0.
 Done.

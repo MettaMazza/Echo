@@ -7,17 +7,21 @@ Use "../providers/local_json".
 # Runs cleanly inside discord_actions using Echo's authenticated Discord client:
 #   1. Auto-discovers the #EchoPlays text channel in Echo's allowed guild(s)
 #      (or uses ECHO_PLAYS_CHANNEL_ID if configured).
-#   2. Streams Echo's real live first-person Minecraft viewport JPEG + HUD status
-#      into #EchoPlays every ~5 seconds (updating smoothly in-place via PATCH and
-#      re-anchoring at the bottom when viewer chat scrolls it up).
-#   3. Mirrors in-game Minecraft chat & world events (joins, leaves, deaths)
+#   2. Polls GET /channels/<id>/messages?after=<last_msg_id>&limit=10 directly
+#      every ~2s so EVERY message typed in #EchoPlays (with or without @Echo)
+#      relays immediately into Hestia in-game chat as [Discord:<user>] ...
+#   3. Streams Echo's real live first-person Minecraft viewport JPEG + HUD status
+#      into #EchoPlays every ~5 seconds and ALWAYS keeps the live viewport at the
+#      very bottom of the channel: PATCHes in-place when nothing was posted below
+#      it, and POSTs a fresh bottom viewport + DELETEs the previous viewport the
+#      moment any viewer message, Echo reply, or in-game chat mirror arrives beneath it.
+#   4. Mirrors in-game Minecraft chat & world events (joins, leaves, deaths)
 #      into #EchoPlays.
-#   4. Relays messages sent by Discord users in #EchoPlays straight into Echo's
-#      in-game Minecraft chat ([Discord:<user>] ...) and live perception/presence
-#      events so both Echo and players in-game see, speak, and react to viewers!
 
 To discord_echoplays_schema with journal (Number) returning Number.
-Give back sql_execute(journal, "CREATE TABLE IF NOT EXISTS discord_echoplays_state(slot INTEGER PRIMARY KEY CHECK(slot=1), channel_id TEXT NOT NULL DEFAULT '', viewport_message_id TEXT NOT NULL DEFAULT '', last_inbox_rowid INTEGER NOT NULL DEFAULT 0, msgs_since_viewport INTEGER NOT NULL DEFAULT 0, last_channel_scan_ms INTEGER NOT NULL DEFAULT 0); INSERT OR IGNORE INTO discord_echoplays_state(slot) VALUES(1);").
+Let rc be sql_execute(journal, "CREATE TABLE IF NOT EXISTS discord_echoplays_state(slot INTEGER PRIMARY KEY CHECK(slot=1), channel_id TEXT NOT NULL DEFAULT '', viewport_message_id TEXT NOT NULL DEFAULT '', last_inbox_rowid INTEGER NOT NULL DEFAULT 0, msgs_since_viewport INTEGER NOT NULL DEFAULT 0, last_channel_scan_ms INTEGER NOT NULL DEFAULT 0); INSERT OR IGNORE INTO discord_echoplays_state(slot) VALUES(1);").
+If rc is not 0, give back rc.
+Give back sql_execute(journal, "CREATE TABLE IF NOT EXISTS discord_echoplays_cursor(slot INTEGER PRIMARY KEY CHECK(slot=1), last_message_id TEXT NOT NULL DEFAULT ''); INSERT OR IGNORE INTO discord_echoplays_cursor(slot) VALUES(1);").
 Done.
 
 To discord_echoplays_lower with raw (Text) returning Text.
@@ -87,43 +91,100 @@ If the length of tok is less than 16, give back "".
 Give back tok.
 Done.
 
-To discord_echoplays_relay_inbound with journal (Number), bot (Text), channel_id (Text), last_rowid (Number), and hub_tok (Text) returning List.
-Let rows_seen be 0.
-Let new_last be last_rowid.
-Let cur_rowid be last_rowid.
-Let keep_going be 1.
-Repeat while keep_going is 1 and rows_seen is less than 10.
-Let row be history_collect_one(checkpoint_prepare(journal, "SELECT CAST(rowid AS TEXT),COALESCE(json_extract(payload,'$.author.id'),''),COALESCE(CAST(json_extract(payload,'$.author.bot') AS TEXT),'0'),COALESCE(NULLIF(json_extract(payload,'$.member.nick'),''),NULLIF(json_extract(payload,'$.author.global_name'),''),NULLIF(json_extract(payload,'$.author.username'),''),'viewer'),COALESCE(json_extract(payload,'$.content'),'') FROM discord_inbox WHERE rowid>CAST(?1 AS INTEGER) AND kind='MESSAGE_CREATE' AND json_valid(payload) AND json_extract(payload,'$.channel_id')=?2 ORDER BY rowid ASC LIMIT 1;", [int_to_string(cur_rowid), channel_id])).
-If not (archive_list_text(row, 0) is "found").
-Change keep_going to 0.
-Otherwise.
-Change cur_rowid to string_to_int(archive_list_text(row, 1)).
-Change new_last to cur_rowid.
-Let author_id be archive_list_text(row, 2).
-Let is_bot be archive_list_text(row, 3).
-Let author_name be archive_list_text(row, 4).
-Let content be the trimmed of archive_list_text(row, 5).
-If not (author_id is bot) and not (is_bot is "1" or else is_bot is "true") and the length of content is greater than 0.
-Increase rows_seen by 1.
+# Poll Discord REST GET /channels/<id>/messages?after=<last_msg_id>&limit=10 so:
+#   - Every non-bot viewer message (tagged OR untagged!) relays into Hestia.
+#   - Every new message whose id != viewport_id increments non_viewport_count so
+#     the live viewport immediately re-anchors at the very bottom!
+To discord_echoplays_relay_rest with library (Text), token (Text), journal (Number), spool_dir (Text), bot (Text), channel_id (Text), last_msg_id (Text), viewport_id (Text), and hub_tok (Text) returning List.
+If discord_snowflake(last_msg_id) is 0.
+Let init_obs be discord_access_get(library, token, journal, spool_dir, "/channels/" joined with (channel_id joined with "/messages?limit=1"), "GET:echoplays-messages", channel_id).
+If archive_list_text(init_obs, 0) is "observed".
+Let itok be provider_json_tokens(archive_list_text(init_obs, 1)).
+If itok is not 0 and provider_kind(itok, 0) is "[".
+Let iitems be provider_items(itok, 0).
+If iitems is not 0 and the length of iitems is greater than 0.
+Let first_id_i be provider_member(itok, the first item of iitems, "id").
+If first_id_i is at least 0 and provider_kind(itok, first_id_i) is "string".
+Let top_mid be provider_value(itok, first_id_i).
+Let bump be "0".
+If discord_snowflake(viewport_id) is 1 and not (top_mid is viewport_id), change bump to "1".
+Give back [top_mid, bump].
+Done.
+Done.
+Done.
+Done.
+Give back ["", "0"].
+Done.
+
+Let route be "/channels/" joined with (channel_id joined with ("/messages?after=" joined with (last_msg_id joined with "&limit=10"))).
+Let obs be discord_access_get(library, token, journal, spool_dir, route, "GET:echoplays-messages", channel_id).
+If not (archive_list_text(obs, 0) is "observed").
+Give back [last_msg_id, "0"].
+Done.
+Let tokens be provider_json_tokens(archive_list_text(obs, 1)).
+If tokens is 0 or not (provider_kind(tokens, 0) is "[").
+Give back [last_msg_id, "0"].
+Done.
+Let items be provider_items(tokens, 0).
+If items is 0 or the length of items is 0.
+Give back [last_msg_id, "0"].
+Done.
+
+# Discord returns newest-first; walk oldest-to-newest so chat stays in order
+Let newest_id be last_msg_id.
+Let non_viewport_count be 0.
+Let idx be the length of items - 1.
+Repeat while idx is at least 0.
+Let msg_node be the item idx of items.
+If provider_kind(tokens, msg_node) is "{".
+Let mid be "".
+Let mid_i be provider_member(tokens, msg_node, "id").
+If mid_i is at least 0 and provider_kind(tokens, mid_i) is "string".
+Change mid to provider_value(tokens, mid_i).
+If discord_snowflake(mid) is 1, change newest_id to mid.
+Done.
+If discord_snowflake(mid) is 1 and not (mid is viewport_id).
+Increase non_viewport_count by 1.
+Let auth_node be provider_member(tokens, msg_node, "author").
+Let content_i be provider_member(tokens, msg_node, "content").
+If auth_node is at least 0 and provider_kind(tokens, auth_node) is "{" and content_i is at least 0 and provider_kind(tokens, content_i) is "string".
+Let aid_i be provider_member(tokens, auth_node, "id").
+Let bot_i be provider_member(tokens, auth_node, "bot").
+Let aid be "".
+If aid_i is at least 0 and provider_kind(tokens, aid_i) is "string", change aid to provider_value(tokens, aid_i).
+Let is_bot be 0.
+If bot_i is at least 0 and provider_kind(tokens, bot_i) is "true", change is_bot to 1.
+Let content be the trimmed of provider_value(tokens, content_i).
+If not (aid is bot) and is_bot is 0 and the length of content is greater than 0.
+Let gname_i be provider_member(tokens, auth_node, "global_name").
+Let uname_i be provider_member(tokens, auth_node, "username").
+Let author_name be "viewer".
+If gname_i is at least 0 and provider_kind(tokens, gname_i) is "string" and the length of provider_value(tokens, gname_i) is greater than 0.
+Change author_name to provider_value(tokens, gname_i).
+Otherwise if uname_i is at least 0 and provider_kind(tokens, uname_i) is "string" and the length of provider_value(tokens, uname_i) is greater than 0.
+Change author_name to provider_value(tokens, uname_i).
+Done.
 Let body be "{\"_hub_token\":" joined with (provider_quote(hub_tok) joined with (",\"author\":" joined with (provider_quote(author_name) joined with (",\"message\":" joined with (provider_quote(content) joined with "}"))))).
 Let sent be local_embodiment_request(embodiment_hub_port(), "/v1/stream/discord_chat", body, -1, 8192).
 Done.
 Done.
 Done.
-Give back [int_to_string(new_last), int_to_string(rows_seen)].
+Done.
+Decrease idx by 1.
+Done.
+Give back [newest_id, int_to_string(non_viewport_count)].
 Done.
 
-To discord_echoplays_tick with library (Text), token (Text), journal (Number), bot (Text), guilds (List), spool_dir (Text), and do_stream (Number) returning Text.
+To discord_echoplays_tick with library (Text), token (Text), journal (Number), bot (Text), guilds (List), spool_dir (Text), do_poll (Number), and do_stream (Number) returning Text.
 If discord_echoplays_schema(journal) is not 0, give back "schema-error".
 Let hub_tok be discord_echoplays_hub_token().
 If the length of hub_tok is 0, give back "hub-unavailable".
-Let st be history_collect_one(checkpoint_prepare(journal, "SELECT channel_id,viewport_message_id,CAST(last_inbox_rowid AS TEXT),CAST(msgs_since_viewport AS TEXT),CAST(last_channel_scan_ms AS TEXT) FROM discord_echoplays_state WHERE slot=1;", an empty list)).
+Let st be history_collect_one(checkpoint_prepare(journal, "SELECT channel_id,viewport_message_id,CAST(msgs_since_viewport AS TEXT),CAST(last_channel_scan_ms AS TEXT) FROM discord_echoplays_state WHERE slot=1;", an empty list)).
 If not (archive_list_text(st, 0) is "found"), give back "state-missing".
 Let channel_id be archive_list_text(st, 1).
 Let viewport_id be archive_list_text(st, 2).
-Let last_rowid be string_to_int(archive_list_text(st, 3)).
-Let msgs_since be string_to_int(archive_list_text(st, 4)).
-Let last_scan be string_to_int(archive_list_text(st, 5)).
+Let msgs_since be string_to_int(archive_list_text(st, 3)).
+Let last_scan be string_to_int(archive_list_text(st, 4)).
 Let now be ep_time_now_ms().
 
 If discord_snowflake(channel_id) is 0.
@@ -132,24 +193,29 @@ Let upd_scan be archive_finish(checkpoint_prepare(journal, "UPDATE discord_echop
 Let found be discord_echoplays_discover_channel(library, token, journal, spool_dir, guilds).
 If discord_snowflake(found) is 0, give back "channel-not-found".
 Change channel_id to found.
-Let tip be history_collect_one(checkpoint_prepare(journal, "SELECT COALESCE(CAST(MAX(rowid) AS TEXT),'0') FROM discord_inbox;", an empty list)).
-Let start_rowid be 0.
-If archive_list_text(tip, 0) is "found", change start_rowid to string_to_int(archive_list_text(tip, 1)).
-Let saved be archive_finish(checkpoint_prepare(journal, "UPDATE discord_echoplays_state SET channel_id=?1,last_inbox_rowid=CAST(?2 AS INTEGER),last_channel_scan_ms=CAST(?3 AS INTEGER) WHERE slot=1;", [channel_id, int_to_string(start_rowid), int_to_string(now)]), 101).
-Change last_rowid to start_rowid.
+Let saved be archive_finish(checkpoint_prepare(journal, "UPDATE discord_echoplays_state SET channel_id=?1,last_channel_scan_ms=CAST(?2 AS INTEGER) WHERE slot=1;", [channel_id, int_to_string(now)]), 101).
 Say "echoplays-bridge: connected to #EchoPlays channel " joined with channel_id.
 Done.
 
-# 1. Always relay new Discord #EchoPlays messages into Minecraft in-game chat immediately
-Let relayed be discord_echoplays_relay_inbound(journal, bot, channel_id, last_rowid, hub_tok).
-Let next_rowid be string_to_int(archive_list_text(relayed, 0)).
-Let added_msgs be string_to_int(archive_list_text(relayed, 1)).
-If next_rowid is not last_rowid or added_msgs is greater than 0.
+# 1. Poll #EchoPlays via Discord REST every ~2s so untagged & tagged messages relay into Hestia
+#    and any new message below the viewport marks the viewport to re-anchor at the bottom!
+If do_poll is 1.
+Let cur_row be history_collect_one(checkpoint_prepare(journal, "SELECT last_message_id FROM discord_echoplays_cursor WHERE slot=1;", an empty list)).
+Let cur_mid be "".
+If archive_list_text(cur_row, 0) is "found", change cur_mid to archive_list_text(cur_row, 1).
+Let rel be discord_echoplays_relay_rest(library, token, journal, spool_dir, bot, channel_id, cur_mid, viewport_id, hub_tok).
+Let next_mid be archive_list_text(rel, 0).
+Let added_msgs be string_to_int(archive_list_text(rel, 1)).
+If discord_snowflake(next_mid) is 1 and not (next_mid is cur_mid).
+Let u_cur be archive_finish(checkpoint_prepare(journal, "UPDATE discord_echoplays_cursor SET last_message_id=?1 WHERE slot=1;", [next_mid]), 101).
+Done.
+If added_msgs is greater than 0.
 Change msgs_since to msgs_since + added_msgs.
-Let u1 be archive_finish(checkpoint_prepare(journal, "UPDATE discord_echoplays_state SET last_inbox_rowid=CAST(?1 AS INTEGER),msgs_since_viewport=CAST(?2 AS INTEGER) WHERE slot=1;", [int_to_string(next_rowid), int_to_string(msgs_since)]), 101).
+Let u_cnt be archive_finish(checkpoint_prepare(journal, "UPDATE discord_echoplays_state SET msgs_since_viewport=CAST(?1 AS INTEGER) WHERE slot=1;", [int_to_string(msgs_since)]), 101).
+Done.
 Done.
 
-If do_stream is 0, give back "relayed-only".
+If do_stream is 0, give back "polled-only".
 
 # 2. Fetch live Minecraft viewport JPEG + HUD caption + in-game chat/world events
 Let sreq be "{\"_hub_token\":" joined with (provider_quote(hub_tok) joined with ",\"body_id\":\"minecraft:survival-01\"}").
@@ -161,7 +227,7 @@ If stok is 0 or not (provider_kind(stok, 0) is "{"), give back "bad-stream-json"
 Let iw_idx be provider_member(stok, 0, "in_world").
 If iw_idx is less than 0 or not (provider_kind(stok, iw_idx) is "true"), give back "minecraft-offline".
 
-# Post any new in-game chat or world events to #EchoPlays
+# Post any new in-game chat or world events to #EchoPlays (and mark viewport to bump below them!)
 Let cb_idx be provider_member(stok, 0, "chat_blob").
 If cb_idx is at least 0 and provider_kind(stok, cb_idx) is "string".
 Let cblob be the trimmed of provider_value(stok, cb_idx).
@@ -186,15 +252,17 @@ Let fbytes be http_decimal(provider_index(stok, fb_idx)).
 Let caption be provider_value(stok, cap_idx).
 If the length of fpath is 0 or fbytes is less than 100 or the length of fsha is not 64, give back "no-frame".
 
-# Smoothly PATCH existing viewport if recent; otherwise re-anchor cleanly at bottom of #EchoPlays
-If discord_snowflake(viewport_id) is 1 and msgs_since is less than 4.
+# ALWAYS KEEP VIEWPORT AT BOTTOM:
+# - If msgs_since == 0 (viewport is already the bottom-most message): PATCH smoothly in-place!
+# - If msgs_since > 0 (any user or chat mirror message landed below it): POST fresh bottom viewport FIRST,
+#   then DELETE the old scrolled-up viewport and advance cursor to new_mid!
+If discord_snowflake(viewport_id) is 1 and msgs_since is 0.
 Let patch_pay be "{\"content\":" joined with (provider_quote(caption) joined with ",\"attachments\":[],\"allowed_mentions\":{\"parse\":[]}}").
 Let mp be discord_file_multipart(fpath, fsha, fbytes, 4194304, patch_pay, "echoplays-live.jpg", "image/jpeg").
 If archive_list_text(mp, 0) is "multipart-ready".
 Let patched be discord_access_bytes(library, token, journal, spool_dir, "PATCH", "/channels/" joined with (channel_id joined with ("/messages/" joined with viewport_id)), "PATCH:echoplays-viewport", channel_id, the item 1 of mp, the item 2 of mp, archive_list_text(mp, 3)).
 Let rel_m be discord_audio_multipart_release(mp).
 If archive_list_text(patched, 0) is "observed".
-Let u2 be archive_finish(checkpoint_prepare(journal, "UPDATE discord_echoplays_state SET msgs_since_viewport=CAST(?1 AS INTEGER) WHERE slot=1;", [int_to_string(msgs_since)]), 101).
 Give back "viewport-updated".
 Done.
 If archive_list_text(patched, 0) is "http-404".
@@ -205,10 +273,6 @@ Done.
 Done.
 Done.
 
-# Delete old scrolled-up viewport message (if any) and post fresh viewport at the bottom
-If discord_snowflake(viewport_id) is 1.
-Let del_old be discord_access_request(library, token, journal, spool_dir, "DELETE", "/channels/" joined with (channel_id joined with ("/messages/" joined with viewport_id)), "DELETE:echoplays-viewport", channel_id).
-Done.
 Let post_pay be "{\"content\":" joined with (provider_quote(caption) joined with ",\"allowed_mentions\":{\"parse\":[]}}").
 Let mp2 be discord_file_multipart(fpath, fsha, fbytes, 4194304, post_pay, "echoplays-live.jpg", "image/jpeg").
 If not (archive_list_text(mp2, 0) is "multipart-ready"), give back "multipart-failed".
@@ -221,7 +285,13 @@ If ptok is not 0 and provider_kind(ptok, 0) is "{".
 Let mid_i be provider_member(ptok, 0, "id").
 If mid_i is at least 0 and provider_kind(ptok, mid_i) is "string", change new_mid to provider_value(ptok, mid_i).
 Done.
+If discord_snowflake(viewport_id) is 1 and not (viewport_id is new_mid).
+Let del_old be discord_access_request(library, token, journal, spool_dir, "DELETE", "/channels/" joined with (channel_id joined with ("/messages/" joined with viewport_id)), "DELETE:echoplays-viewport", channel_id).
+Done.
 Let u3 be archive_finish(checkpoint_prepare(journal, "UPDATE discord_echoplays_state SET viewport_message_id=?1,msgs_since_viewport=0 WHERE slot=1;", [new_mid]), 101).
+If discord_snowflake(new_mid) is 1.
+Let u4 be archive_finish(checkpoint_prepare(journal, "UPDATE discord_echoplays_cursor SET last_message_id=?1 WHERE slot=1;", [new_mid]), 101).
+Done.
 Give back "viewport-posted".
 Done.
 
@@ -235,9 +305,13 @@ Let status be 0.
 If journal is 0, change status to 12.
 Let tick_count be 0.
 Repeat while status is 0.
+Let do_poll be 0.
 Let do_stream be 0.
+If tick_count % 2 is 0, change do_poll to 1.
 If tick_count % 5 is 0, change do_stream to 1.
-Let r be discord_echoplays_tick(library, token, journal, bot, the item 4 of config, archive_list_text(config, 5), do_stream).
+If do_poll is 1 or do_stream is 1.
+Let r be discord_echoplays_tick(library, token, journal, bot, the item 4 of config, archive_list_text(config, 5), do_poll, do_stream).
+Done.
 Increase tick_count by 1.
 If select(waits, 1000) is at least 0, stop.
 Done.
