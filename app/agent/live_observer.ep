@@ -1332,3 +1332,144 @@ Give back out_rm.
 Done.
 Give back "{\"status\":\"invalid-argument\",\"detail\":\"Unknown operation; use list, add, update, load, unload, or remove.\"}".
 Done.
+
+# ── Adaptive Reasoning Effort Routing (:8082 Observer) ───────────────────────
+# Default is "low" so casual chat, greetings, quick follow-ups, and embodied
+# gameplay stay snappy (~3-5s). Before a llama.cpp run starts generating, the
+# :8082 Observer classifies request complexity (with recent prior user messages
+# so brief follow-ups inherit task complexity) into "low", "medium", "high", or
+# "xhigh", persisting the decision once per run in `observer_reasoning_effort`
+# so all tool steps in the same run preserve 100% KV cache reuse.
+
+To live_observer_valid_effort with raw (Text) returning Text.
+Let e be the trimmed of raw.
+If e is "low" or e is "LOW" or e is "Low", give back "low".
+If e is "medium" or e is "MEDIUM" or e is "Medium", give back "medium".
+If e is "high" or e is "HIGH" or e is "High", give back "high".
+If e is "xhigh" or e is "XHIGH" or e is "XHigh", give back "xhigh".
+Give back "".
+Done.
+
+To live_observer_effort_system_prompt returning Text.
+Give back "You are Echo's reasoning-effort router. Choose the reasoning effort level (\"low\", \"medium\", \"high\", or \"xhigh\") matched to the complexity of the user's request.\nDefault to \"low\".\n- \"low\": greetings, casual chat, banter, quick check-ins, brief acknowledgments, simple single-step questions, status checks, or simple Minecraft/skin requests.\n- \"medium\": multi-step tasks, moderate coding or debugging, thoughtful personal or philosophical discussions, reading/explaining code or documents, comparisons, or planning.\n- \"high\": complex software architecture, deep multi-file debugging, technical or scientific research synthesis, non-trivial mathematical derivations, or RSI implementation changes.\n- \"xhigh\": hard formal mathematical proofs (e.g. Lean 4 / SFT theorem verification), deeply intricate multi-system design or security audits, or when the user explicitly asks for maximum/deepest analysis.\nIf the current message is a brief follow-up (e.g. \"yes do it\", \"go deeper\", \"prove that\"), consider RECENT PRIOR USER MESSAGES to judge the actual task complexity.\nRespond ONLY with strict JSON (no markdown, no extra text):\n{\"effort\":\"low\"|\"medium\"|\"high\"|\"xhigh\",\"reason\":\"under 8 words\"}".
+Done.
+
+To live_observer_parse_effort with raw (Text) returning List.
+Let start be string_index_of(raw, "{").
+If start is less than 0, give back ["parse-error", "low", "parse-error"].
+Let n be the length of raw.
+Let ptr be str_to_ptr(raw).
+Let finish be n - 1.
+Repeat while finish is greater than start.
+If peek_byte(ptr, finish) is 125, stop.
+Decrease finish by 1.
+Done.
+If finish is at most start or peek_byte(ptr, finish) is not 125.
+Give back ["parse-error", "low", "parse-error"].
+Done.
+Let candidate be ptr_to_str(substring(raw, start, finish - start + 1)).
+Let tokens be provider_json_tokens(candidate).
+If tokens is 0 or not (provider_kind(tokens, 0) is "{").
+Give back ["parse-error", "low", "parse-error"].
+Done.
+Let eff be live_observer_valid_effort(live_observer_json_str(tokens, "effort")).
+If the length of eff is 0.
+Give back ["parse-error", "low", "invalid-effort"].
+Done.
+Let reason be live_observer_json_str(tokens, "reason").
+If the length of reason is 0, change reason to eff.
+Give back ["ok", eff, reason].
+Done.
+
+To live_observer_select_reasoning_effort with database (Number), session (Text), run (Text), and cancellation (Number) returning Text.
+If the length of run is 0, give back "low".
+Let ev_id be run joined with ":reasoning-effort".
+Let existing be history_collect_one(checkpoint_prepare(database, "SELECT COALESCE(json_extract(payload,'$.effort'),'') FROM echo_events WHERE session=?1 AND event=?2 AND kind='observer_reasoning_effort' LIMIT 1;", [session, ev_id])).
+If archive_list_text(existing, 0) is "found".
+Let cached be live_observer_valid_effort(archive_list_text(existing, 1)).
+If the length of cached is greater than 0, give back cached.
+Done.
+# Fast-path autonomous embodiment wakes (default "low", configurable via ECHO_WAKE_REASONING_EFFORT)
+If string_index_of(run, "embodiment-wake:") is 0.
+Let wake_eff be live_observer_valid_effort(ptr_to_str(get_env("ECHO_WAKE_REASONING_EFFORT"))).
+If the length of wake_eff is 0, change wake_eff to "low".
+Let wp be "{\"run_id\":" joined with (provider_quote(run) joined with (",\"effort\":" joined with (provider_quote(wake_eff) joined with ",\"source\":\"embodiment-wake\",\"reason\":\"fast embodied turn\",\"latency_ms\":0}"))).
+Let wrec be archive_append(database, session, ev_id, "observer_reasoning_effort", wp, "unix-ms:" joined with int_to_string(ep_time_now_ms())).
+Give back wake_eff.
+Done.
+If string_index_of(run, "watch-segment:") is 0, give back "low".
+If task_checklist_child(database, run) is 1, give back "medium".
+If live_observer_active(database, run) is 0, give back "low".
+Let started be ep_time_now_ms().
+Let row be agent_run_read(database, run).
+Let user_msg be "".
+Let recent_users be "(none)".
+Let obj_seq be 0.
+If row is not 0.
+Let objective be archive_list_text(row, 1).
+Let obj_ev be archive_read_event(database, objective).
+If obj_ev is not 0.
+Change user_msg to live_observer_window(archive_list_text(obj_ev, 3), 2400, 1200).
+Change obj_seq to http_decimal(archive_list_text(obj_ev, 7)).
+Done.
+Let att_bind be turn_attachment_read(database, session, objective).
+If archive_list_text(att_bind, 0) is "found" and archive_list_text(att_bind, 2) is "turn_attachments".
+Change user_msg to user_msg joined with "\n[User included attached file(s)/image(s)]".
+Done.
+If obj_seq is greater than 0.
+Let r_stmt be checkpoint_prepare(database, "SELECT payload FROM (SELECT sequence,payload FROM echo_events WHERE session=?1 AND kind='user' AND sequence<CAST(?2 AS INTEGER) ORDER BY sequence DESC LIMIT 2) ORDER BY sequence ASC;", [session, int_to_string(obj_seq)]).
+If r_stmt is not 0.
+Let rb be create_builder().
+Let rcnt be 0.
+Let rstep be ep_sqlite3_step(r_stmt).
+Repeat while rstep is 100.
+Let rtxt be live_observer_window(ptr_to_str(ep_sqlite3_column_text(r_stmt, 0)) joined with "", 600, 400).
+If the length of rtxt is greater than 0.
+If rcnt is greater than 0, let ra be builder_append(rb, "\n---\n").
+Let ra be builder_append(rb, rtxt).
+Increase rcnt by 1.
+Done.
+Change rstep to ep_sqlite3_step(r_stmt).
+Done.
+Let rfin be ep_sqlite3_finalize(r_stmt).
+If rcnt is greater than 0, change recent_users to ptr_to_str(builder_to_string(rb)).
+Done.
+Done.
+Done.
+If the length of user_msg is 0, give back "low".
+Let up_b be create_builder().
+Let ua be builder_append(up_b, "CURRENT USER MESSAGE:\n").
+Change ua to builder_append(up_b, user_msg).
+Change ua to builder_append(up_b, "\n\nRECENT PRIOR USER MESSAGES:\n").
+Change ua to builder_append(up_b, recent_users).
+Let user_prompt be ptr_to_str(builder_to_string(up_b)).
+Let req_b be create_builder().
+Let qa be builder_append(req_b, "{\"model\":\"qwen3.5-9b\",\"messages\":[{\"role\":\"system\",\"content\":").
+Change qa to builder_append(req_b, provider_quote(live_observer_effort_system_prompt())).
+Change qa to builder_append(req_b, "},{\"role\":\"user\",\"content\":").
+Change qa to builder_append(req_b, provider_quote(user_prompt)).
+Change qa to builder_append(req_b, "}],\"temperature\":0.0,\"max_tokens\":64,\"stream\":false,\"response_format\":{\"type\":\"json_object\"},\"chat_template_kwargs\":{\"enable_thinking\":false}}").
+Let req_body be ptr_to_str(builder_to_string(req_b)).
+Let resp be live_observer_http_once(live_observer_port(), req_body, cancellation, -1).
+Let effort be "low".
+Let reason be "default".
+Let source be "fail-open".
+If archive_list_text(resp, 0) is "ready".
+Let content be live_observer_extract_content(archive_list_text(resp, 2)).
+Let parsed be live_observer_parse_effort(content).
+If archive_list_text(parsed, 0) is "ok".
+Change effort to archive_list_text(parsed, 1).
+Change reason to archive_list_text(parsed, 2).
+Change source to "observer".
+Otherwise.
+Change reason to archive_list_text(parsed, 2).
+Done.
+Otherwise.
+Change reason to archive_list_text(resp, 0).
+Done.
+Let lat be ep_time_now_ms() - started.
+Let rec_p be "{\"run_id\":" joined with (provider_quote(run) joined with (",\"effort\":" joined with (provider_quote(effort) joined with (",\"source\":" joined with (provider_quote(source) joined with (",\"reason\":" joined with (provider_quote(reason) joined with (",\"latency_ms\":" joined with (int_to_string(lat) joined with "}"))))))))).
+Let rec_rc be archive_append(database, session, ev_id, "observer_reasoning_effort", rec_p, "unix-ms:" joined with int_to_string(ep_time_now_ms())).
+Say "Live observer reasoning effort: " joined with (effort joined with (" (" joined with (reason joined with ("; " joined with (int_to_string(lat) joined with "ms)"))))).
+Give back effort.
+Done.

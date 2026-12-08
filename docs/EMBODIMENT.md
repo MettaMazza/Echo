@@ -1,6 +1,6 @@
 # Platform-Neutral Embodiment & Hybrid System-1/System-2 Worlds
 
-> Current deployed release: **`echo-rsi-autoheal-v4c33-20261207`** (8 December 2026). See [Current deployed build](CURRENT-BUILD.md) and [API and tools](API-AND-TOOLS.md).
+> Current deployed release: **`echo-rsi-autoheal-v4c34-20261207`** (8 December 2026). See [Current deployed build](CURRENT-BUILD.md) and [API and tools](API-AND-TOOLS.md).
 
 Echo's embodiment architecture separates **Echo's core reasoning runtime** from **world-specific adapters** through a loopback **Embodiment Hub** (`127.0.0.1:49690`). Echo core never hardcodes game mechanics, OS UI automation, or robotics kinematics; any adapter advertises its own manifest (`body_inspect`), senses (`body_perceive`), actions (`body_act`), and autonomous wake events (`body_presence`).
 
@@ -63,7 +63,7 @@ Echo is never blind to what his fast reaction system is doing:
 - **Full cross-channel memory on wakes:** `app/embodiment_wake.ep` supports Echo's 16-argument Discord `--job` host signature (retaining `libcurl` via `ep_dlopen(get_argument(1))` to prevent async DNS unload faults), enabling full `discord_memory_prepare` indexing and cross-channel recall during autonomous play.
 - **Priority yielding & prompt cache headroom:**
   - Primary `:8080` inference runs with `--parallel 4 --cache-ram 65536 --kv-unified-per-slot 262144` (64 GiB bounded prompt cache alongside the 322 GiB model to prevent macOS memory compression), paired with lean Minecraft wake rollovers and mid-wake Discord preemption.
-  - The presence worker monitors live Discord activity every `0.5 s` and **immediately yields `:8080` mid-wake** whenever a human sends a regular Discord message, holding an `18 s` conversational grace window while System-1 + active chains keep Echo alive and active on CPU.
+  - The presence worker monitors live Discord and Web chat activity every `0.5 s`: the moment a foreground regular chat arrives, it **pauses Echo safely in grounded Creative mode** (`EchoHestiaServerMod` via `echo_pause_mode` + Mineflayer `POST /pause`, making him invincible and ignored by mobs with zero hunger/damage), yields `:8080` mid-wake so foreground chats get 100% exclusive GPU priority, and automatically swaps Echo back to Survival mode (`10 s` grace window) to resume his paused task/chain when the chat finishes.
   - Wake sessions roll over cleanly via Echo's official `echo_group_session_choices` protocol every 4 runs or `120 KB`, and regular Discord channels automatically start a clean fresh conversation after `>= 30` minutes of user idle (`v4c32`, `ECHO_AUTO_NEW_SESSION_IDLE_MS`).
 
 ---

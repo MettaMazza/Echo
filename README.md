@@ -1,4 +1,4 @@
-> Current implementation and measured verification: [8 December runtime status (`v4c33`)](docs/CURRENT-BUILD.md) · [Embodiment & Minecraft (`Hestia`)](docs/EMBODIMENT.md) · [Minimum model & memory requirements](docs/MODEL-QUALIFICATION.md). Historical release evidence below is not a fresh full-suite claim.
+> Current implementation and measured verification: [8 December runtime status (`v4c34`)](docs/CURRENT-BUILD.md) · [Embodiment & Minecraft (`Hestia`)](docs/EMBODIMENT.md) · [Minimum model & memory requirements](docs/MODEL-QUALIFICATION.md). Historical release evidence below is not a fresh full-suite claim.
 
 # Echo — a local AI with lasting context and a community home
 
