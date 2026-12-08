@@ -1,6 +1,6 @@
 # Platform-Neutral Embodiment & Hybrid System-1/System-2 Worlds
 
-> Current deployed release: **`echo-rsi-autoheal-v4c35-20261207`** (8 December 2026). See [Current deployed build](CURRENT-BUILD.md) and [API and tools](API-AND-TOOLS.md).
+> Current deployed release: **`echo-rsi-autoheal-v4c36b-20261208`** (8 December 2026). See [Current deployed build](CURRENT-BUILD.md) and [API and tools](API-AND-TOOLS.md).
 
 Echo's embodiment architecture separates **Echo's core reasoning runtime** from **world-specific adapters** through a loopback **Embodiment Hub** (`127.0.0.1:49690`). Echo core never hardcodes game mechanics, OS UI automation, or robotics kinematics; any adapter advertises its own manifest (`body_inspect`), senses (`body_perceive`), actions (`body_act`), and autonomous wake events (`body_presence`).
 

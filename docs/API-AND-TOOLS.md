@@ -1,6 +1,6 @@
 > **1.9 documentation:** [Current update](releases/1.9/README.md) · [feature status](releases/1.9/FEATURES.md). Dated acceptance and older configuration statements below are historical; they are not fresh 1.9 verification.
 
-## Current contracts — 8 December 2026 (`echo-rsi-autoheal-v4c35-20261207`)
+## Current contracts — 8 December 2026 (`echo-rsi-autoheal-v4c36b-20261208`)
 
 The [tool catalogue](reference/TOOLS.md), [literal tool schemas](reference/TOOL-SCHEMAS.json), [HTTP routes](reference/HTTP-ROUTES.json), [environment names](reference/ENVIRONMENT.json), and [Embodiment architecture](EMBODIMENT.md) describe the current source. Schemas are not permission grants. Deployed surfaces beyond the 1.9 baseline include Platform-Neutral Embodiment (`body_list`, `body_inspect`, `body_perceive`, `body_act`, `body_action_log`, `body_presence`), custom Minecraft Java skin creation for all local users (`minecraft_skin_create`), Formal SFT knowledge queries (`sft_search`, `sft_claim`, `sft_trace`, `sft_proof`), fail-closed Observer rule inspection/appeals (`self_check_rules`, `self_check_appeal`), Discord `/terms` informed consent, Discord voice/audit/AutoMod/onboarding/guild settings, batched continuity reads, private linked recall, and guarded checklist final delivery (`task_checklist.final_response`). See [Current deployed build](CURRENT-BUILD.md), [Embodiment architecture](EMBODIMENT.md), and [Discord controls](releases/1.9/DISCORD.md).
 
