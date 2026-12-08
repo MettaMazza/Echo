@@ -1,6 +1,6 @@
 # Platform-Neutral Embodiment & Hybrid System-1/System-2 Worlds
 
-> Current deployed release: **`echo-rsi-autoheal-v4c34-20261207`** (8 December 2026). See [Current deployed build](CURRENT-BUILD.md) and [API and tools](API-AND-TOOLS.md).
+> Current deployed release: **`echo-rsi-autoheal-v4c35-20261207`** (8 December 2026). See [Current deployed build](CURRENT-BUILD.md) and [API and tools](API-AND-TOOLS.md).
 
 Echo's embodiment architecture separates **Echo's core reasoning runtime** from **world-specific adapters** through a loopback **Embodiment Hub** (`127.0.0.1:49690`). Echo core never hardcodes game mechanics, OS UI automation, or robotics kinematics; any adapter advertises its own manifest (`body_inspect`), senses (`body_perceive`), actions (`body_act`), and autonomous wake events (`body_presence`).
 
@@ -71,3 +71,8 @@ Echo is never blind to what his fast reaction system is doing:
 ## 4. Isolated macOS Computer Use VM (`computer:macos-vm`)
 
 The same Embodiment Hub supports an isolated local macOS VM adapter (`127.0.0.1:49692`) running strictly inside a guest VM (never controlling the host Mac), exposing full-screen vision (`body_perceive`) and structured mouse/keyboard/app actions (`body_act`) under the same admin-only `embodiment.control` policy and host-verified ledger.
+
+### Minecraft Gameplay Observer, House/Door Pathfinding & Failure Telemetry
+- **Door-aware house pathfinding (`EchoMovements`):** Marks non-iron doors, fence gates, and open iron doors walkable, fixes `mineflayer-pathfinder`'s `postProcessPath` door-height/hinge offset, prevents diagonal doorframe clipping across flat and raised-porch thresholds, proactively opens closed doors up to `3.3 m` ahead, protects player-built house blocks from digging, uses `maxDropDown = 3` (zero fall damage), and adds wall-face sign placement plus a dedicated `write_sign` action.
+- **Per-step failure telemetry & harvest-tool safety:** Records exact before/after position, HP, food, inventory delta, and status for every chained or standalone step (`recent_outcomes`), emits `action_failed` events and prunes broken downstream chain steps on prerequisite errors, and checks `canHarvest` directly before mining (eliminating `mineflayer-tool`'s upstream `getFromChest` recursive OOM).
+- **Dedicated `:8082` Minecraft Gameplay Observer (`presence_worker.py`):** Automatically diagnoses mistakes, failures, deaths, and unexpected drops via local `:8082` (`qwen3.5-9b`, exact vanilla 1.21.4 recipe/tool rules), persists reusable lessons in `mc_gameplay_lessons` and full audits in `mc_gameplay_observations` inside `ledger.sqlite`, and injects `[GAMEPLAY OBSERVER — EXACT FAILURE DIAGNOSIS]` + `[LEARNED MINECRAFT LESSONS]` into Echo's next wake so Echo understands exactly why an action failed and learns over time.
