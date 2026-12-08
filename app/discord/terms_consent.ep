@@ -14,7 +14,38 @@ Use "../security/terms_state".
 #   cost, zero archive ingestion) and can run /terms anytime to change their
 #   decision or automatically retract their consent & prior data.
 To discord_terms_journal_schema with journal (Number) returning Number.
-Give back sql_execute(journal, "CREATE TABLE IF NOT EXISTS discord_terms_receipts(sequence INTEGER PRIMARY KEY AUTOINCREMENT,interaction TEXT NOT NULL UNIQUE,actor TEXT NOT NULL,scope TEXT NOT NULL,version TEXT NOT NULL,decision TEXT NOT NULL CHECK(decision IN ('accept','reject','retract')),digest TEXT NOT NULL,observed_ms INTEGER NOT NULL); CREATE TRIGGER IF NOT EXISTS discord_terms_receipts_no_update BEFORE UPDATE ON discord_terms_receipts BEGIN SELECT RAISE(ABORT,'Terms receipts are immutable'); END; CREATE TRIGGER IF NOT EXISTS discord_terms_receipts_no_delete BEFORE DELETE ON discord_terms_receipts BEGIN SELECT RAISE(ABORT,'Terms receipts persist'); END; CREATE TABLE IF NOT EXISTS discord_terms_prompts(actor TEXT NOT NULL,scope TEXT NOT NULL,version TEXT NOT NULL,channel TEXT NOT NULL,message TEXT NOT NULL,prompted_ms INTEGER NOT NULL,PRIMARY KEY(actor,scope,version));").
+Give back sql_execute(journal, "CREATE TABLE IF NOT EXISTS discord_terms_receipts(sequence INTEGER PRIMARY KEY AUTOINCREMENT,interaction TEXT NOT NULL UNIQUE,actor TEXT NOT NULL,scope TEXT NOT NULL,version TEXT NOT NULL,decision TEXT NOT NULL CHECK(decision IN ('accept','reject','retract')),digest TEXT NOT NULL,observed_ms INTEGER NOT NULL); CREATE TRIGGER IF NOT EXISTS discord_terms_receipts_no_update BEFORE UPDATE ON discord_terms_receipts BEGIN SELECT RAISE(ABORT,'Terms receipts are immutable'); END; CREATE TRIGGER IF NOT EXISTS discord_terms_receipts_no_delete BEFORE DELETE ON discord_terms_receipts BEGIN SELECT RAISE(ABORT,'Terms receipts persist'); END; CREATE TABLE IF NOT EXISTS discord_terms_prompts(actor TEXT NOT NULL,scope TEXT NOT NULL,version TEXT NOT NULL,channel TEXT NOT NULL,message TEXT NOT NULL,prompted_ms INTEGER NOT NULL,PRIMARY KEY(actor,scope,version)); CREATE TABLE IF NOT EXISTS discord_terms_pending(actor TEXT NOT NULL,scope TEXT NOT NULL,version TEXT NOT NULL,inbox TEXT NOT NULL,queued_ms INTEGER NOT NULL,PRIMARY KEY(actor,scope,version));").
+Done.
+
+To discord_terms_save_pending with journal (Number), actor (Text), scope (Text), message (Text), and now_ms (Number) returning Number.
+If discord_snowflake(message) is 0, give back 0.
+Let inbox be "message:create:" joined with message.
+Let params be [actor, scope, discord_terms_version(), inbox, int_to_string(now_ms)].
+Give back archive_finish(checkpoint_prepare(journal, "INSERT INTO discord_terms_pending(actor,scope,version,inbox,queued_ms) VALUES(?1,?2,?3,?4,CAST(?5 AS INTEGER)) ON CONFLICT(actor,scope,version) DO UPDATE SET inbox=excluded.inbox,queued_ms=excluded.queued_ms;", params), 101).
+Done.
+
+To discord_terms_resume_pending with journal (Number), actor (Text), scope (Text), and now_ms (Number) returning Number.
+Let row be history_collect_one(checkpoint_prepare(journal, "SELECT inbox FROM discord_terms_pending WHERE actor=?1 AND scope=?2 AND version=?3 LIMIT 1;", [actor, scope, discord_terms_version()])).
+If not (archive_list_text(row, 0) is "found"), give back 0.
+Let pending_inbox be archive_list_text(row, 1).
+Let cleared be archive_finish(checkpoint_prepare(journal, "DELETE FROM discord_terms_pending WHERE actor=?1 AND scope=?2 AND version=?3;", [actor, scope, discord_terms_version()]), 101).
+If sql_execute(journal, "BEGIN IMMEDIATE;") is not 0, give back 0.
+Let job be history_collect_one(checkpoint_prepare(journal, "SELECT state FROM discord_agent_jobs WHERE inbox=?1 LIMIT 1;", [pending_inbox])).
+Let st be archive_list_text(job, 1).
+If not (archive_list_text(job, 0) is "found") or not (st is "terms-consent-prompted" or else st is "terms-consent-pending").
+Let rolled be sql_execute(journal, "ROLLBACK;").
+Give back 0.
+Done.
+Let now_s be int_to_string(now_ms).
+If archive_finish(checkpoint_prepare(journal, "UPDATE discord_agent_jobs SET state='terms-requeued',detail='terms accepted; auto-resuming original message',updated_ms=CAST(?2 AS INTEGER) WHERE inbox=?1 AND state IN ('terms-consent-prompted','terms-consent-pending');", [pending_inbox, now_s]), 101) is not 0 or archive_finish(checkpoint_prepare(journal, "INSERT INTO discord_agent_job_events(inbox,state,detail,observed_ms) VALUES(?1,'terms-requeued','terms accepted; auto-resuming original message',CAST(?2 AS INTEGER));", [pending_inbox, now_s]), 101) is not 0.
+Let rolled be sql_execute(journal, "ROLLBACK;").
+Give back 0.
+Done.
+If sql_execute(journal, "COMMIT;") is not 0.
+Let rolled be sql_execute(journal, "ROLLBACK;").
+Give back 0.
+Done.
+Give back 1.
 Done.
 
 To discord_terms_decision with journal (Number), actor (Text), and scope (Text) returning Text.
@@ -76,6 +107,7 @@ Let prev_prompt be history_collect_one(checkpoint_prepare(journal, "SELECT chann
 If archive_list_text(prev_prompt, 0) is "found".
 Let prev_ms be http_decimal(archive_list_text(prev_prompt, 2)).
 If archive_list_text(prev_prompt, 1) is room and now_ms - prev_ms is less than 600000.
+Let saved_pend be discord_terms_save_pending(journal, actor, scope, message, now_ms).
 Give back "terms-consent-pending".
 Done.
 Done.
@@ -104,6 +136,7 @@ Change add_p to append_list(p_params, room).
 Change add_p to append_list(p_params, prompt_msg_id).
 Change add_p to append_list(p_params, int_to_string(now_ms)).
 Let saved be archive_finish(checkpoint_prepare(journal, "INSERT INTO discord_terms_prompts(actor,scope,version,channel,message,prompted_ms) VALUES(?1,?2,?3,?4,?5,CAST(?6 AS INTEGER)) ON CONFLICT(actor,scope,version) DO UPDATE SET channel=excluded.channel,message=excluded.message,prompted_ms=excluded.prompted_ms;", p_params), 101).
+Let saved_pend2 be discord_terms_save_pending(journal, actor, scope, message, now_ms).
 Give back "terms-consent-prompted".
 Done.
 
@@ -178,9 +211,46 @@ Let agent_res be discord_terms_agent_record(database, identity, actor, scope, de
 If not (agent_res is "recorded" or else agent_res is "already-recorded").
 Give back "store-failed".
 Done.
-If decision is "accept", give back "terms-accepted".
+If decision is "accept".
+If discord_terms_resume_pending(journal, actor, scope, now_ms) is 1, give back "terms-accepted-resumed".
+Give back "terms-accepted".
+Done.
+Let drop_pend be archive_finish(checkpoint_prepare(journal, "DELETE FROM discord_terms_pending WHERE actor=?1 AND scope=?2 AND version=?3;", [actor, scope, discord_terms_version()]), 101).
 If decision is "retract", give back "terms-retracted".
 Give back "terms-rejected".
+Done.
+
+# Auto-delete the public terms & conditions prompt message once the prompted user
+# approves, declines, or retracts (leaving ephemeral /terms panels untouched).
+To discord_terms_delete_prompt with library (Text), token (Text), journal (Number), directory_path (Text), actor (Text), scope (Text), bot (Text), room (Text), and tokens (List) returning Number.
+Let tracked_msg be "".
+Let row be history_collect_one(checkpoint_prepare(journal, "SELECT channel,message FROM discord_terms_prompts WHERE actor=?1 AND scope=?2 AND version=?3 LIMIT 1;", [actor, scope, discord_terms_version()])).
+If archive_list_text(row, 0) is "found".
+Let p_channel be archive_list_text(row, 1).
+Let p_message be archive_list_text(row, 2).
+Let cleared be archive_finish(checkpoint_prepare(journal, "DELETE FROM discord_terms_prompts WHERE actor=?1 AND scope=?2 AND version=?3;", [actor, scope, discord_terms_version()]), 101).
+If discord_snowflake(p_channel) is 1 and discord_snowflake(p_message) is 1.
+Change tracked_msg to p_message.
+Let route1 be "/channels/" joined with (p_channel joined with ("/messages/" joined with p_message)).
+Let del1 be discord_access_body(library, token, journal, directory_path, "DELETE", route1, "DELETE:terms-prompt", p_channel, "").
+Done.
+Done.
+If tokens is not 0 and discord_snowflake(room) is 1.
+Let msg_node be provider_member(tokens, 0, "message").
+If msg_node is greater than 0.
+Let msg_id be provider_value(tokens, provider_member(tokens, msg_node, "id")).
+Let author_id be provider_value(tokens, provider_member(tokens, provider_member(tokens, msg_node, "author"), "id")).
+Let flags_s be provider_value(tokens, provider_member(tokens, msg_node, "flags")).
+Let flags_n be http_decimal(flags_s).
+If flags_n is less than 0, change flags_n to 0.
+Let is_ephemeral be (flags_n / 64) % 2.
+If discord_snowflake(msg_id) is 1 and not (msg_id is tracked_msg) and author_id is bot and is_ephemeral is 0.
+Let route2 be "/channels/" joined with (room joined with ("/messages/" joined with msg_id)).
+Let del2 be discord_access_body(library, token, journal, directory_path, "DELETE", route2, "DELETE:terms-prompt", room, "").
+Done.
+Done.
+Done.
+Give back 0.
 Done.
 
 # Interactive button handler for echoterms:v1:... (accept | reject | retract).
@@ -225,7 +295,11 @@ If not (archive_list_text(access, 0) is "allowed").
 Give back "terms-control-denied".
 Done.
 Done.
-Give back discord_terms_record_decision(journal, database, identity, body, actor, scope, action).
+Let outcome be discord_terms_record_decision(journal, database, identity, body, actor, scope, action).
+If outcome is "terms-accepted" or outcome is "terms-accepted-resumed" or outcome is "terms-rejected" or outcome is "terms-retracted".
+Let cleaned be discord_terms_delete_prompt(library, token, journal, directory_path, actor, scope, bot, room, tokens).
+Done.
+Give back outcome.
 Done.
 
 # Render the /terms ephemeral interactive consent panel (content + buttons JSON).
