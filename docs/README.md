@@ -2,7 +2,8 @@
 
 Start with the [1.9 development update](releases/1.9/README.md), [full feature matrix](releases/1.9/FEATURES.md) and [Discord guide](releases/1.9/DISCORD.md). V1 follows Phase Two completion and production readiness.
 
-- [Current deployed build (2 December 2026)](CURRENT-BUILD.md) and [minimum model & memory requirements](MODEL-QUALIFICATION.md)
+- [Current deployed build (8 December 2026)](CURRENT-BUILD.md) and [minimum model & memory requirements](MODEL-QUALIFICATION.md)
+- [Platform-Neutral Embodiment & Hybrid System-1/System-2 Minecraft (`Hestia`)](EMBODIMENT.md)
 - [Current status](STATUS.md) and [remaining V1 work](releases/1.9/REMAINING.md)
 - [Architecture](ARCHITECTURE.md), [security and data](SECURITY-AND-DATA.md)
 - [Build and test](BUILD-AND-TEST.md), [operations](OPERATIONS.md), [API/tools](API-AND-TOOLS.md)

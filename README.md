@@ -1,4 +1,4 @@
-> Current implementation and measured verification: [2 December runtime status](docs/CURRENT-BUILD.md) · [Minimum model & memory requirements](docs/MODEL-QUALIFICATION.md). Historical release evidence below is not a fresh full-suite claim.
+> Current implementation and measured verification: [8 December runtime status (`v4c33`)](docs/CURRENT-BUILD.md) · [Embodiment & Minecraft (`Hestia`)](docs/EMBODIMENT.md) · [Minimum model & memory requirements](docs/MODEL-QUALIFICATION.md). Historical release evidence below is not a fresh full-suite claim.
 
 # Echo — a local AI with lasting context and a community home
 
@@ -19,6 +19,7 @@ Echo is a self-hosted conversational agent built in **Ernos**, a plain-English p
 - **Keep the conversation going.** Start fresh sessions without losing authorized cross-session memory. Recall original messages in bounded batches, follow their provenance, and distinguish historical timestamps from the current clock.
 - **Build a community, not isolated chat boxes.** Echo can recall permitted public Discord conversations across users and rooms, retaining speaker and session attribution. Private DMs and explicitly linked web histories have separate access rules.
 - **Work together on real tasks.** Projects, files, checklists, schedules, delegated work, scoped command execution and code/Git tools support multi-step work. Follow-ups can steer an active task; completed foreground work releases the conversation while memory extraction finishes separately.
+- **Inhabit real worlds with fast reflexes.** Echo connects through a Platform-Neutral Embodiment Hub to a persistent Minecraft Java 1.21.4 survival world (`Hestia`) and an isolated macOS Computer Use VM—pairing a `150 ms` CPU System-1 reflex engine (60 s rolling reflex context, continuous non-blocking `chain` actions, and real first-person `EchoCam` vision) with System-2 reasoning, Mojang-signed custom skins, live `#EchoPlays` & Voice Chat mirroring, and built-in custom Minecraft skin generation (`minecraft_skin_create`) for every user. See [Embodiment](docs/EMBODIMENT.md).
 - **Create and share.** Send documents and images, request local image generation, receive attached results, transcribe supported audio and request spoken replies. The selected host TTS configuration is **Chatterbox Nano on CPU, eight threads, using the locally installed Echo reference**.
 - **Research with sources.** Brave-backed search on configured hosts, readable web previews, retained originals and source-linked results keep research inspectable. A Brave API key is operator-supplied; the chat core does not require cloud inference.
 - **Choose optional external inference explicitly.** Anthropic Messages and OpenAI Responses have isolated accounts, disclosed sessions, native history replay and context accounting. The adapters are deployed; provider credentials, explicit consent and account-specific live qualification are installation-specific. See [current status](docs/STATUS.md).
@@ -29,7 +30,7 @@ Echo is a self-hosted conversational agent built in **Ernos**, a plain-English p
 
 Echo supports mentions, replies, reactions, joined conversations, message history/search, projects, schedules, attachments and conversation controls. Administrative tools cover channels, threads, roles, members, invitations, scheduled events, expressions, AutoMod configuration, onboarding, guild settings and scoped audit reads. Actual actions remain limited by Discord permissions and the configured authority of the requester.
 
-Use `/new` for a fresh conversation; `/history`, `/resume`, `/search`, `/branch`, `/edit`, `/regenerate`, `/retry` and `/cancel` manage continuity. `/attachments`, `/project`, `/schedules`, `/group`, `/share`, `/export` and `/hud` expose supported workflows. Admin `/testing` restricts Discord communication to configured admins without inserting testing-state instructions into Echo’s context. It does not restrict the web UI.
+Per-scope `/terms` handles informed consent, pending-message auto-resume, and automatic data retraction; returning after 30+ minutes idle automatically starts a fresh conversation while keeping cross-session recall intact. Use `/new` for a fresh conversation; `/history`, `/resume`, `/search`, `/branch`, `/edit`, `/regenerate`, `/retry` and `/cancel` manage continuity. `/attachments`, `/project`, `/schedules`, `/group`, `/share`, `/export` and `/hud` expose supported workflows. Admin `/testing` restricts Discord communication to configured admins without inserting testing-state instructions into Echo’s context. It does not restrict the web UI.
 
 Voice workflows include join/leave, transport, encrypted audio, consent-based recording, transcription and artifact handling. Guild permissions and installed media dependencies apply; see the dated [verification scope](docs/releases/1.9/VERIFICATION.md).
 
@@ -52,7 +53,8 @@ The configured host uses a local primary reasoning model through llama.cpp, with
 | I want to… | Start here |
 |---|---|
 | Check minimum model & RAM requirements | [Model & memory qualification](docs/MODEL-QUALIFICATION.md) |
-| Check what is deployed right now | [Current deployed build (2 December 2026)](docs/CURRENT-BUILD.md) |
+| Check what is deployed right now | [Current deployed build (8 December 2026)](docs/CURRENT-BUILD.md) |
+| Explore Embodiment & live Minecraft (`Hestia`) | [Platform-Neutral Embodiment & System-1/System-2](docs/EMBODIMENT.md) |
 | Talk with Echo | [Discord invitation](https://discord.gg/9QU2rXwGVF) |
 | Understand every feature and its status | [Feature matrix](docs/releases/1.9/FEATURES.md) |
 | Set up the source on a compatible Mac | [Build](docs/BUILD-AND-TEST.md) and [operations](docs/OPERATIONS.md) |
