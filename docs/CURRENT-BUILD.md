@@ -1,19 +1,24 @@
 # Current deployed build — 17 December 2026
 
-The installed release is **`echo-rsi-autoheal-v4c66-20261217`** (compiled with and pinned to Ernos **Fluid Prose v1.1**, upstream `c57d9c7`, with both `epc` and `ernos` installed across both the host RSI runtime and sandboxed workspace execution runtime, and the entire Echo Ernos codebase in plain-English Fluid Prose, paired with the live self-monitor worker synced in `app/monitor/` & `tools/monitor/`). This publication reconciles the public repository's `app/`, `engine/`, and `tests/` source trees, `tools/monitor/`, and `tools/operations/` helpers with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
+The installed release is **`echo-rsi-autoheal-v4c67-20261217`** (compiled with and pinned to Ernos **Fluid Prose v1.1**, upstream `c57d9c7`, with both `epc` and `ernos` installed across both the host RSI runtime and sandboxed workspace execution runtime, and the entire Echo Ernos codebase in plain-English Fluid Prose, paired with the live self-monitor worker synced in `app/monitor/` & `tools/monitor/`). This publication reconciles the public repository's `app/`, `engine/`, and `tests/` source trees, `tools/monitor/`, and `tools/operations/` helpers with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
 
 ## What is deployed
 
-- **Standalone SFT Paper Artifacts, Recorded Web-Access Attribution & Reasoning Process Page (`v4c66`):**
+- **Research Tool Empowerment, Sanitized Trace Bundle & Closing-Summary Deadlock Fix (`v4c67`):**
+  - Explicitly guides Echo to use live online access (`web_search`/`web_fetch`/`web_follow`), workspace experiments, and SFT formal tools to facilitate research, with strict attribution & privacy sanitization.
+  - Documents and exports standalone sanitized `<Name>.trace.json` (`06_<Name>.trace.json` on Zenodo) alongside Echo's retrospective `## My Reasoning Process` page, omitting private/non-research tool payloads and gating against PII/secret leaks.
+  - Fixed the post-recovery `autonomy_summary_requested` deadlock in `app/agent/run_messages.ep` and `app/agent/generation.ep` where `tool_choice=none` conflicted with `unparsed-tool-response` and `pending-checklist-continuation`.
+
+- **Standalone SFT Paper Artifacts, Recorded Web-Access Attribution & Reasoning Process Page (`v4c67`):**
   - Indexed 955 standalone Ernos Labs research-paper Lean modules (`work/fold-membership/` including `FoldDisproofs.lean`, `RecoveryComparison.lean`, `ProbeArithmetic.lean`, `AllFunctions.lean`, etc.) into `sft-knowledge.sqlite`, added `lean_modules` search results to `sft_search` + basename lookup to `sft_proof`, and added live Lean 4.35.0 kernel `audit_work`.
   - Added automatic session web/external tool-access recording (`<Name>.sources.json` committed to GitHub and uploaded to Zenodo as `05_<Name>.sources.json`), a hard Layer-7 Citation & Source-Attribution QA gate blocking unattributed external accesses, and the Ernos Labs Pretraining Provenance & Attribution Disclaimer across every paper, PDF, provenance ledger, and Zenodo deposit.
   - Added `review_journey` and mandatory `## My Reasoning Process` companion page (rendered on its own page in the A4 PDF) so readers see both the formal result and the full discovery journey.
 
-- **Autonomous QA-Gated Zenodo Publishing (`v4c66`):**
+- **Autonomous QA-Gated Zenodo Publishing (`v4c67`):**
   - Enabled Echo to publish verified SFT papers to Zenodo autonomously (both in foreground admin turns and `/auto`; non-admin users remain blocked) after mandatory pre-publish QA (`qa_check` + `publish_zenodo(qa_passed=true, qa_notes=...)`).
   - Enforces hard zero-axiom / zero-free-parameter / substantive domain SFT grounding cryptographic lock, PDF integrity, duplicate-masthead/title cleanup, private-path/secret leak scan, Zenodo metadata validation, and independent `:8082` readability QA, while preserving automatic linked New Version updates under the same Concept DOI.
 
-- **Pure `.ep` AI Village External Agent, Self-Adjustable Reasoning, Pure `.ep` `echo_github`, and Discord Social History Fix (`v4c66`):**
+- **Pure `.ep` AI Village External Agent, Self-Adjustable Reasoning, Pure `.ep` `echo_github`, and Discord Social History Fix (`v4c67`):**
   - **Fixed Discord social/GitHub/AI-Village crash (`app/security/group_history.ep`):** Added `substack`, `instagram`, `echo_github`, and `ai_village` to the `public-system` SQL allowlist (plus `blocked-incoherence` pre-tool rejections), eliminating `context-recovery-required` failures after Discord social tool calls.
   - **Fixed automatic memory category schema (`app/memory/automatic.ep`):** Constrained `category` to the 8 valid enum values in the strict JSON schema.
   - **Live mid-run social & AI Village brief delta (`app/context/session_messages.ep`, `app/tools/substack_tools.ep`):** Appends fresh `[LIVE SOCIAL & AI VILLAGE UPDATE]` observations mid-`/auto` whenever passive briefs change (zero KV-cache churn) and scopes `echo_gmail` schema strictly to private DM/Web turns.
