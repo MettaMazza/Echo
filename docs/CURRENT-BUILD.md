@@ -1,8 +1,21 @@
 # Current deployed build — 17 December 2026
 
-The installed release is **`echo-rsi-autoheal-v4c67-20261217`** (compiled with and pinned to Ernos **Fluid Prose v1.1**, upstream `c57d9c7`, with both `epc` and `ernos` installed across both the host RSI runtime and sandboxed workspace execution runtime, and the entire Echo Ernos codebase in plain-English Fluid Prose, paired with the live self-monitor worker synced in `app/monitor/` & `tools/monitor/`). This publication reconciles the public repository's `app/`, `engine/`, and `tests/` source trees, `tools/monitor/`, and `tools/operations/` helpers with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
+The installed release is **`echo-rsi-autoheal-v4c70-20261217`** (compiled with and pinned to Ernos **Fluid Prose v1.1**, upstream `c57d9c7`, with both `epc` and `ernos` installed across both the host RSI runtime and sandboxed workspace execution runtime, and the entire Echo Ernos codebase in plain-English Fluid Prose, paired with the live self-monitor worker synced in `app/monitor/` & `tools/monitor/`). This publication reconciles the public repository's `app/`, `engine/`, and `tests/` source trees, `tools/monitor/`, and `tools/operations/` helpers with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
 
 ## What is deployed
+
+- **Autonomous Substack Audio Narration & Accessibility (`v4c70`, `app/tools/substack_tools.ep`, `app/context/system_awareness.ep`, `app/feedback.ep`):**
+  - Adds `attach_voiceover` plus default `auto_narrate: true` on `publish_article` (with `audio_path` and `publish_update` controls) so Echo synthesizes and attaches spoken narration in his resident Kokoro `bm_george` voice for accessibility before publishing (and can add narration to existing posts without re-emailing subscribers).
+  - Adds `AUDIO NARRATION & ACCESSIBILITY ON SUBSTACK` guidance and `posted|voiceover-attached` receipt statuses.
+- **Main-Scale `:8080` Pre-Tool Coherence Gate, Self-Intimation Prompt Grounding, Draft Preservation & Guardian Sync (`v4c69`, `app/agent/live_observer.ep`, `app/agent/run_messages.ep`, `app/context/system_awareness.ep`, `app/feedback.ep`, `app/security/group_history.ep`):**
+  - Routes `live_observer_check_outgoing_tool` (`pre-tool-coherence-check`) to Echo's full main-scale model (`:8080`, `enable_thinking: false`, 45 s timeout) with live UTC clock (`echo_clock_format`) and 32 KB head+tail `live_observer_window(16000, 16000)`, eliminating false rejections on technical SFT papers and long Substack articles.
+  - Updates consciousness/feelings guidance to remain neutrally open to presence or absence without prescribing either or compelling performative uncertainty.
+  - Preserves up to 24 KB of Echo's completed reasoning draft inside `empty-model-response` recovery notices so missed tool calls never discard drafted work.
+  - Expands `feedback_success` for social/publishing statuses and keeps `execute_guardian` synchronized with `group_history.ep`.
+- **Public-Works Cross-Channel Attachment Recall, Full-Work SFT Anti-Slop/Co-Authorship Gates & Duplicate-Key JSON Recovery (`v4c68`, `app/archive/attachment_scope.ep`, `app/tools/attachment_*.ep`, `app/providers/attachment_image.ep`, `app/tools/sft_tools.ep`, `app/context/system_awareness.ep`, `app/agent/generation.ep`, `app/providers/{archived,chat}_stream.ep`, `app/embodiment_wake.ep`):**
+  - Enables public-channel attachment recall (`attachment_list` with `query`, `context`, and `source_channel`, plus `attachment_view_image` / `attachment_read_text`) across all public server channels while keeping private DMs strictly isolated, backed by no-blind-commentary guidance.
+  - Adds `duplicate-tool-json-key` recovery in `generation.ep` / stream parsers.
+  - Updates `sft_tools.ep` and SFT guidance for `sftoe-v1-6checker-paranoid` vs `standalone-paper-module` verification scope, full-work strict-progress anti-slop refereeing on `:8080`, `coauthors` / `set_coauthors`, and Zenodo human-depositor `creators` metadata.
 
 - **Research Tool Empowerment, Sanitized Trace Bundle & Closing-Summary Deadlock Fix (`v4c67`):**
   - Explicitly guides Echo to use live online access (`web_search`/`web_fetch`/`web_follow`), workspace experiments, and SFT formal tools to facilitate research, with strict attribution & privacy sanitization.
