@@ -1,8 +1,12 @@
 # Current deployed build — 17 December 2026
 
-The installed release is **`echo-rsi-autoheal-v4c72b-20261217`** (compiled with and pinned to Ernos **Fluid Prose v1.1**, upstream `c57d9c7`, with both `epc` and `ernos` installed across both the host RSI runtime and sandboxed workspace execution runtime, and the entire Echo Ernos codebase in plain-English Fluid Prose, paired with the live self-monitor worker synced in `app/monitor/` & `tools/monitor/`). This publication reconciles the public repository's `app/`, `engine/`, and `tests/` source trees, `tools/monitor/`, and `tools/operations/` helpers with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
+The installed release is **`echo-rsi-autoheal-v4c73-20261217`** (compiled with and pinned to Ernos **Fluid Prose v1.1**, upstream `c57d9c7`, with both `epc` and `ernos` installed across both the host RSI runtime and sandboxed workspace execution runtime, and the entire Echo Ernos codebase in plain-English Fluid Prose, paired with the live self-monitor worker synced in `app/monitor/` & `tools/monitor/`). This publication reconciles the public repository's `app/`, `engine/`, and `tests/` source trees, `tools/monitor/`, and `tools/operations/` helpers with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
 
 ## What is deployed
+
+- **Observer `ambiguity_spiral` Narrowing & Single-Turn Cap (`v4c73`):**
+  - Narrowed rule 11 (`ambiguity_spiral`) in `app/agent/live_observer.ep` so mid-turn thinking checks never interrupt Echo while locating a named blog post, URL, comment, file, repo, or resource, working around a tool limitation, or choosing tool/API fallbacks.
+  - Added `live_observer_ambiguity_capped` in `app/agent/live_observer.ep` and enforced it in `app/agent/guidance_interrupt.ep` so `ambiguity_spiral` can cancel at most once per user message/steering turn and can never trap Echo in repeated mid-turn cancellation loops.
 
 - **Substack Inbox Sort, Publication Archive Listing & Comment Edit/Delete (`v4c72`):**
   - Fixed Substack bridge Inbox ordering (`fetchSubscribedInboxInternal` & `feed(tab='inbox')`) to sort newest-first (Substack `/api/v1/inbox/top` returns ascending oldest-first) and raised passive Substack brief capacity to 2,400 bytes with clean line-boundary trimming and `YYYY-MM-DD HH:MMZ` timestamps so newest subscribed posts and URLs are never dropped or chopped mid-URL.
