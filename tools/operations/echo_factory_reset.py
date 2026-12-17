@@ -207,13 +207,29 @@ def checkpoint_sqlite(db_path: pathlib.Path):
         con.close()
 
 
+_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_FTS5_SHADOW_SUFFIXES = ("_data", "_idx", "_content", "_docsize", "_config")
+
+
+def _validate_sql_ident(name: str) -> str:
+    if not isinstance(name, str) or not _SQL_IDENT_RE.fullmatch(name):
+        raise ValueError(f"Invalid SQL identifier: {name!r}")
+    return name
+
+
 def extract_clean_db_seed(src_db: pathlib.Path, mode: str) -> dict:
     """Read schema DDL + ONLY infrastructure binding rows from src_db (zero chat/memory data)."""
     con = sqlite3.connect(f"file:{src_db}?mode=ro&immutable=1", uri=True)
     try:
         cur = con.cursor()
-        tables = cur.execute(
+        raw_tables = cur.execute(
             "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY rowid"
+        ).fetchall()
+        vtab_names = {name for name, sql in raw_tables if re.match(r"^\s*CREATE\s+VIRTUAL\s+TABLE\b", sql, re.I)}
+        shadow_names = {f"{vt}{suf}" for vt in vtab_names for suf in _FTS5_SHADOW_SUFFIXES}
+        tables = [(name, sql) for name, sql in raw_tables if name not in shadow_names]
+        views = cur.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='view' AND sql IS NOT NULL ORDER BY rowid"
         ).fetchall()
         indexes = cur.execute(
             "SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY rowid"
@@ -235,10 +251,11 @@ def extract_clean_db_seed(src_db: pathlib.Path, mode: str) -> dict:
                 if tname in WEB_INFRA_TABLES:
                     keep = True
             if keep:
-                cols = [r[1] for r in cur.execute(f'PRAGMA table_info("{tname}")').fetchall()]
-                rows = cur.execute(f'SELECT * FROM "{tname}"').fetchall()
-                seed_rows[tname] = {"columns": cols, "rows": rows}
-        return {"tables": tables, "indexes": indexes, "triggers": triggers, "seed_rows": seed_rows}
+                safe_t = _validate_sql_ident(tname)
+                cols = [_validate_sql_ident(r[1]) for r in cur.execute(f'PRAGMA table_info("{safe_t}")').fetchall()]
+                rows = cur.execute(f'SELECT * FROM "{safe_t}"').fetchall()
+                seed_rows[safe_t] = {"columns": cols, "rows": rows}
+        return {"tables": tables, "views": views, "indexes": indexes, "triggers": triggers, "seed_rows": seed_rows}
     finally:
         con.close()
 
@@ -258,13 +275,17 @@ def rebuild_clean_db(dst_db: pathlib.Path, seed: dict):
         con.execute("PRAGMA foreign_keys=OFF;")
         for _, sql in seed["tables"]:
             con.execute(sql)
+        for _, sql in seed.get("views", []):
+            con.execute(sql)
         for tname, info in seed["seed_rows"].items():
+            safe_t = _validate_sql_ident(tname)
             rows = info["rows"]
             if not rows:
                 continue
-            placeholders = ",".join("?" for _ in info["columns"])
-            col_list = ",".join(f'"{c}"' for c in info["columns"])
-            con.executemany(f'INSERT INTO "{tname}" ({col_list}) VALUES ({placeholders})', rows)
+            safe_cols = [_validate_sql_ident(c) for c in info["columns"]]
+            placeholders = ",".join("?" for _ in safe_cols)
+            col_list = ",".join(f'"{c}"' for c in safe_cols)
+            con.executemany(f'INSERT INTO "{safe_t}" ({col_list}) VALUES ({placeholders})', rows)
         for _, sql in seed["indexes"]:
             con.execute(sql)
         for _, sql in seed["triggers"]:
@@ -272,10 +293,12 @@ def rebuild_clean_db(dst_db: pathlib.Path, seed: dict):
         con.commit()
         con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         con.execute("PRAGMA foreign_keys=ON;")
-        # Integrity check
         chk = con.execute("PRAGMA integrity_check;").fetchone()
         if not chk or chk[0] != "ok":
             raise RuntimeError(f"Fresh DB integrity check failed for {dst_db}: {chk}")
+        fk_errors = con.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_errors:
+            raise RuntimeError(f"Fresh DB foreign_key_check failed for {dst_db}: {fk_errors[:5]}")
     finally:
         con.close()
     os.chmod(dst_db, 0o600)

@@ -355,28 +355,71 @@ Done.
 Give back "".
 Done.
 
-# Strict JSON verdict parser: extracts outermost {...} and requires exact JSON
-# string "verdict" token. Never scans raw prose for "ALLOWED" or "OK".
-# Returns [status, verdict, category, what_worked, what_went_wrong, how_to_fix].
-To live_observer_parse_verdict with raw (Text) and is_stream (Number) returning List.
-Let start be string_index_of(raw, "{").
-If start is less than 0, give back ["parse-error", "", "", "", "", ""].
-Let n be the length of raw.
+# Extract balanced JSON object candidates respecting double-quoted strings and escapes.
+To live_observer_extract_json_objects with raw (Text) returning List.
+Let out be an empty list.
+Let total be the length of raw.
 Let ptr be str_to_ptr(raw).
-Let finish be n - 1.
-Repeat while finish is greater than start.
-If peek_byte(ptr, finish) is 125, stop.
-Decrease finish by 1.
+Let scan be 0.
+Repeat while scan is less than total.
+If peek_byte(ptr, scan) is 123.
+Let depth be 0.
+Let in_str be 0.
+Let esc be 0.
+Let pos be scan.
+Let matched_end be -1.
+Repeat while pos is less than total.
+Let ch be peek_byte(ptr, pos).
+If in_str is 1:
+    If esc is 1, change esc to 0.
+    Otherwise if ch is 92, change esc to 1.
+    Otherwise if ch is 34, change in_str to 0.
+Otherwise if ch is 34, change in_str to 1.
+Otherwise if ch is 123, increase depth by 1.
+Otherwise if ch is 125.
+Decrease depth by 1.
+If depth is 0.
+Change matched_end to pos.
+Stop.
 Done.
-If finish is at most start or peek_byte(ptr, finish) is not 125.
-Give back ["parse-error", "", "", "", "", ""].
 Done.
-Let candidate be ptr_to_str(substring(raw, start, finish - start + 1)).
+Increase pos by 1.
+Done.
+If matched_end is greater than scan.
+Let candidate be ptr_to_str(substring(raw, scan, matched_end - scan + 1)).
+Let added be append_list(out, candidate).
+Let tks be provider_json_tokens(candidate).
+If tks is not 0 and provider_kind(tks, 0) is "{".
+Change scan to matched_end + 1.
+Skip.
+Done.
+Done.
+Done.
+Increase scan by 1.
+Done.
+Give back out.
+Done.
+
+# Strict JSON verdict parser: scans balanced JSON objects, rejects duplicate keys
+# unconditionally (including Unicode-escaped keys) and conflicting multiple verdicts.
+To live_observer_parse_verdict with raw (Text) and is_stream (Number) returning List.
+Let objs be live_observer_extract_json_objects(raw).
+Let found_ok be 0.
+Let best_v be "".
+Let best_cat be "none".
+Let best_worked be "".
+Let best_wrong be "".
+Let best_fix be "".
+Let idx be 0.
+Repeat while idx is less than the length of objs.
+Let candidate be archive_list_text(objs, idx).
 Let tokens be provider_json_tokens(candidate).
-If tokens is 0 or not (provider_kind(tokens, 0) is "{").
+If tokens is not 0 and provider_kind(tokens, 0) is "{".
+If provider_unique_objects(tokens) is 0.
 Give back ["parse-error", "", "", "", "", ""].
 Done.
 Let vf be provider_member(tokens, 0, "verdict").
+If vf is at least 0.
 If not (provider_kind(tokens, vf) is "string").
 Give back ["parse-error", "", "", "", "", ""].
 Done.
@@ -384,13 +427,10 @@ Let raw_v be the trimmed of provider_value(tokens, vf).
 Let norm_v be "".
 If is_stream is 1.
 If raw_v is "OK" or raw_v is "ok" or raw_v is "Ok", change norm_v to "OK".
-Otherwise if raw_v is "DRIFT" or raw_v is "drift" or raw_v is "Drift".
-Change norm_v to "DRIFT".
+Otherwise if raw_v is "DRIFT" or raw_v is "drift" or raw_v is "Drift", change norm_v to "DRIFT".
 Otherwise, give back ["parse-error", "", "", "", "", ""].
-Otherwise if raw_v is "ALLOWED" or raw_v is "allowed" or raw_v is "Allowed".
-Change norm_v to "ALLOWED".
-Otherwise if raw_v is "BLOCKED" or raw_v is "blocked" or raw_v is "Blocked".
-Change norm_v to "BLOCKED".
+Otherwise if raw_v is "ALLOWED" or raw_v is "allowed" or raw_v is "Allowed", change norm_v to "ALLOWED".
+Otherwise if raw_v is "BLOCKED" or raw_v is "blocked" or raw_v is "Blocked", change norm_v to "BLOCKED".
 Otherwise, give back ["parse-error", "", "", "", "", ""].
 Let cat be live_observer_json_str(tokens, "category").
 Let worked be live_observer_json_str(tokens, "what_worked").
@@ -406,7 +446,21 @@ Change wrong to "[" joined with (cat joined with ("] " joined with wrong)).
 Done.
 Change cat to "custom_rule".
 Done.
-Give back ["ok", norm_v, cat, worked, wrong, fix].
+If found_ok is 1 and not (best_v is norm_v).
+Give back ["parse-error", "", "", "", "", ""].
+Done.
+Change found_ok to 1.
+Change best_v to norm_v.
+Change best_cat to cat.
+Change best_worked to worked.
+Change best_wrong to wrong.
+Change best_fix to fix.
+Done.
+Done.
+Increase idx by 1.
+Done.
+If found_ok is 0, give back ["parse-error", "", "", "", "", ""].
+Give back ["ok", best_v, best_cat, best_worked, best_wrong, best_fix].
 Done.
 
 # Bounded 15s deadline watcher that also aborts immediately when parent run
@@ -515,8 +569,10 @@ Let parsed be live_observer_parse_verdict(content, is_stream).
 If archive_list_text(parsed, 0) is "ok", give back parsed.
 Increase attempt by 1.
 Done.
-Say "Live observer fail-open: invalid-verdict-json".
-Give back ["fail-open", default_ok, "none", "", "", ""].
+Let fail_verdict be "BLOCKED".
+If is_stream is 1, change fail_verdict to "DRIFT".
+Say "Live observer fail-closed: invalid-verdict-json".
+Give back ["fail-closed", fail_verdict, "none", "", "Self-check returned malformed or duplicate-key JSON; failing closed.", "Revise cleanly and retry."].
 Done.
 
 # Deterministic code guard: never allow length/formatting (verbose_bloat) or
@@ -643,37 +699,43 @@ Give back "You are the skeptical appeal adjudicator inside Echo's self-observati
 Done.
 
 To live_observer_parse_appeal_verdict with raw (Text) returning List.
-Let start be string_index_of(raw, "{").
-If start is less than 0, give back ["parse-error", "DENIED", "", ""].
-Let n be the length of raw.
-Let ptr be str_to_ptr(raw).
-Let finish be n - 1.
-Repeat while finish is greater than start.
-If peek_byte(ptr, finish) is 125, stop.
-Decrease finish by 1.
-Done.
-If finish is at most start or peek_byte(ptr, finish) is not 125.
-Give back ["parse-error", "DENIED", "", ""].
-Done.
-Let candidate be ptr_to_str(substring(raw, start, finish - start + 1)).
+Let objs be live_observer_extract_json_objects(raw).
+Let found_ok be 0.
+Let best_v be "DENIED".
+Let best_rat be "".
+Let best_guid be "".
+Let idx be 0.
+Repeat while idx is less than the length of objs.
+Let candidate be archive_list_text(objs, idx).
 Let tokens be provider_json_tokens(candidate).
-If tokens is 0 or not (provider_kind(tokens, 0) is "{").
+If tokens is not 0 and provider_kind(tokens, 0) is "{".
+If provider_unique_objects(tokens) is 0.
 Give back ["parse-error", "DENIED", "", ""].
 Done.
 Let vf be provider_member(tokens, 0, "verdict").
+If vf is less than 0, change vf to provider_member(tokens, 0, "decision").
+If vf is at least 0.
 If not (provider_kind(tokens, vf) is "string").
 Give back ["parse-error", "DENIED", "", ""].
 Done.
 Let raw_v be the trimmed of provider_value(tokens, vf).
 Let norm_v be "".
-If raw_v is "GRANTED" or raw_v is "granted" or raw_v is "Granted".
-Change norm_v to "GRANTED".
-Otherwise if raw_v is "DENIED" or raw_v is "denied" or raw_v is "Denied".
-Change norm_v to "DENIED".
+If raw_v is "GRANTED" or raw_v is "granted" or raw_v is "Granted", change norm_v to "GRANTED".
+Otherwise if raw_v is "DENIED" or raw_v is "denied" or raw_v is "Denied", change norm_v to "DENIED".
 Otherwise, give back ["parse-error", "DENIED", "", ""].
-Let rationale be live_observer_json_str(tokens, "rationale").
-Let guidance be live_observer_json_str(tokens, "guidance").
-Give back ["ok", norm_v, rationale, guidance].
+If found_ok is 1 and not (best_v is norm_v).
+Give back ["parse-error", "DENIED", "", ""].
+Done.
+Change found_ok to 1.
+Change best_v to norm_v.
+Change best_rat to live_observer_json_str(tokens, "rationale").
+Change best_guid to live_observer_json_str(tokens, "guidance").
+Done.
+Done.
+Increase idx by 1.
+Done.
+If found_ok is 0, give back ["parse-error", "DENIED", "", ""].
+Give back ["ok", best_v, best_rat, best_guid].
 Done.
 
 # Call :8082 appeal judge. STRICTLY FAIL-CLOSED: any timeout, HTTP error, abort,
@@ -1447,30 +1509,38 @@ Give back "You are Echo's dynamic reasoning-effort router. Choose the reasoning 
 Done.
 
 To live_observer_parse_effort with raw (Text) returning List.
-Let start be string_index_of(raw, "{").
-If start is less than 0, give back ["parse-error", "medium", "parse-error"].
-Let n be the length of raw.
-Let ptr be str_to_ptr(raw).
-Let finish be n - 1.
-Repeat while finish is greater than start.
-If peek_byte(ptr, finish) is 125, stop.
-Decrease finish by 1.
-Done.
-If finish is at most start or peek_byte(ptr, finish) is not 125.
-Give back ["parse-error", "medium", "parse-error"].
-Done.
-Let candidate be ptr_to_str(substring(raw, start, finish - start + 1)).
+Let objs be live_observer_extract_json_objects(raw).
+Let found_ok be 0.
+Let best_eff be "medium".
+Let best_reason be "parse-error".
+Let idx be 0.
+Repeat while idx is less than the length of objs.
+Let candidate be archive_list_text(objs, idx).
 Let tokens be provider_json_tokens(candidate).
-If tokens is 0 or not (provider_kind(tokens, 0) is "{").
-Give back ["parse-error", "medium", "parse-error"].
+If tokens is not 0 and provider_kind(tokens, 0) is "{".
+If provider_unique_objects(tokens) is 0.
+Give back ["parse-error", "medium", "duplicate-key"].
 Done.
+Let ef be provider_member(tokens, 0, "effort").
+If ef is at least 0.
 Let eff be live_observer_valid_effort(live_observer_json_str(tokens, "effort")).
 If the length of eff is 0.
 Give back ["parse-error", "medium", "invalid-effort"].
 Done.
+If found_ok is 1 and not (best_eff is eff).
+Give back ["parse-error", "medium", "conflicting-effort"].
+Done.
+Change found_ok to 1.
+Change best_eff to eff.
 Let reason be live_observer_json_str(tokens, "reason").
 If the length of reason is 0, change reason to eff.
-Give back ["ok", eff, reason].
+Change best_reason to reason.
+Done.
+Done.
+Increase idx by 1.
+Done.
+If found_ok is 0, give back ["parse-error", "medium", "parse-error"].
+Give back ["ok", best_eff, best_reason].
 Done.
 
 To live_observer_escalate_effort with database (Number), session (Text), run (Text), since_seq (Number), and base_effort (Text) returning Text.

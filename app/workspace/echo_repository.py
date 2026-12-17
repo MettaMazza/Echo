@@ -17,9 +17,16 @@ PACK = re.compile(r'pack-[0-9a-f]{40,64}\.(?:pack|idx|rev)')
 
 
 def path_allowed(value, paths):
-    return (isinstance(value, str) and value and not value.startswith(('/', ':'))
-            and '\x00' not in value and all(x not in ('.', '..') for x in value.split('/'))
-            and any(value == root or value.startswith(root + '/') for root in paths))
+    if not isinstance(value, str) or not value or value.startswith(('/', ':')):
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return False
+    if any(ch in value for ch in ('\\', '*', '?', '[')):
+        return False
+    parts = value.split('/')
+    if any(not x or x in ('.', '..') for x in parts):
+        return False
+    return any(value == root or value.startswith(root + '/') for root in paths)
 
 
 def metadata(repo):
@@ -81,6 +88,10 @@ def build_view(view, gitdir, common, oid):
 
 def command(operation, args, paths):
     """Return explicit builtin argv and commit revisions requiring ancestry checks."""
+    if not isinstance(args, (list, tuple)) or not all(isinstance(x, str) for x in args):
+        raise ValueError('Arguments must be a list of strings')
+    if not isinstance(paths, (list, tuple)) or not all(isinstance(x, str) for x in paths):
+        raise ValueError('Paths must be a list of strings')
     before, selected = list(args), list(paths)
     if '--' in before:
         split = before.index('--')
@@ -100,13 +111,13 @@ def command(operation, args, paths):
             value = before[i]
             if REV.fullmatch(value):
                 revisions.append(value); options.append(value)
-            elif operation == 'diff' and (value in ('--cached', '--staged', '--stat', '--name-only', '--name-status', '--numstat') or re.fullmatch(r'--unified=\d+|-U\d+', value)):
+            elif operation == 'diff' and (value in ('--cached', '--staged', '--stat', '--name-only', '--name-status', '--numstat') or re.fullmatch(r'--unified=[0-9]+|-U[0-9]+', value)):
                 options.append(value)
             elif operation == 'log' and value in ('--oneline', '--stat', '--name-only', '--name-status'):
                 if value != '--oneline': options.append(value)
-            elif operation == 'log' and re.fullmatch(r'--max-count=\d+|-\d+', value):
+            elif operation == 'log' and re.fullmatch(r'--max-count=[0-9]+|-[0-9]+', value):
                 options.append(value)
-            elif operation == 'log' and value in ('-n', '--max-count') and i + 1 < len(before) and before[i + 1].isdigit():
+            elif operation == 'log' and value in ('-n', '--max-count') and i + 1 < len(before) and re.fullmatch(r'[0-9]+', before[i + 1]):
                 options += [value, before[i + 1]]; i += 1
             else:
                 raise ValueError('Unsupported source-read option; use diff/log revisions and source paths after --')
@@ -159,7 +170,7 @@ def run(argv, profile, runtime, compiler, workspace):
         # no access to files outside the approved source paths is added.
         runner = ['/usr/bin/sandbox-exec', '-D', 'ECHO_RUNTIME=' + runtime, '-D', 'ECHO_ERNOS_RUNTIME=' + compiler,
                   '-D', 'ECHO_WORKSPACE=' + workspace, '-D', 'ECHO_EXECUTABLE=/Library/Developer/CommandLineTools/usr/bin/git', '-p', profile + additions,
-                  '/Library/Developer/CommandLineTools/usr/bin/git', '--no-pager', '--git-dir=' + str(view), '--work-tree=' + str(repo)]
+                  '--', '/Library/Developer/CommandLineTools/usr/bin/git', '--no-pager', '--git-dir=' + str(view), '--work-tree=' + str(repo)]
         env = dict(os.environ, HOME=str(view), GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
                    GIT_ATTR_NOSYSTEM='1', GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0',
                    GIT_NO_REPLACE_OBJECTS='1', DEVELOPER_DIR='/Library/Developer/CommandLineTools')

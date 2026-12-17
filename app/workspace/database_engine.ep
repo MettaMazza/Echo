@@ -16,8 +16,87 @@ Done.
 Give back builder_to_string(output).
 Done.
 
+
+# Reject SQL statements that can escape the pinned workspace database file
+# (ATTACH, VACUUM INTO, load_extension, writable_schema), ignoring strings and comments.
+To workspace_database_ident_char with b (Number) returning Number.
+If b is at least 48 and b is at most 57, give back 1.
+If b is at least 65 and b is at most 90, give back 1.
+If b is at least 97 and b is at most 122, give back 1.
+If b is 95, give back 1.
+Give back 0.
+Done.
+
+To workspace_database_sql_allowed with script (Text) returning Number.
+Let n be the length of script.
+Let ptr be str_to_ptr(script).
+Let i be 0.
+Let prev_upper be "".
+Repeat while i is less than n.
+Let b be peek_byte(ptr, i).
+If b is 45 and i + 1 is less than n and peek_byte(ptr, i + 1) is 45:
+    Increase i by 2.
+    Repeat while i is less than n and peek_byte(ptr, i) is not 10.
+    Increase i by 1.
+    Done.
+Otherwise if b is 47 and i + 1 is less than n and peek_byte(ptr, i + 1) is 42:
+    Increase i by 2.
+    Repeat while i + 1 is less than n.
+    If peek_byte(ptr, i) is 42 and peek_byte(ptr, i + 1) is 47.
+    Increase i by 2.
+    Stop.
+    Done.
+    Increase i by 1.
+    Done.
+Otherwise if b is 39:
+    Increase i by 1.
+    Repeat while i is less than n.
+    If peek_byte(ptr, i) is 39.
+    Increase i by 1.
+    If i is less than n and peek_byte(ptr, i) is 39, increase i by 1.
+    Otherwise, stop.
+    Otherwise, increase i by 1.
+    Done.
+Otherwise if b is 34 or b is 96:
+    Let q be b.
+    Let qstart be i + 1.
+    Increase i by 1.
+    Repeat while i is less than n.
+    If peek_byte(ptr, i) is q.
+    If i + 1 is less than n and peek_byte(ptr, i + 1) is q, increase i by 2.
+    Otherwise, stop.
+    Otherwise, increase i by 1.
+    Done.
+    Let qword be ptr_to_str(string_to_upper(substring(script, qstart, i - qstart))).
+    If qword is "LOAD_EXTENSION" or qword is "WRITABLE_SCHEMA", give back 0.
+    If i is less than n, increase i by 1.
+Otherwise if b is 91:
+    Let bstart be i + 1.
+    Increase i by 1.
+    Repeat while i is less than n and peek_byte(ptr, i) is not 93.
+    Increase i by 1.
+    Done.
+    Let bword be ptr_to_str(string_to_upper(substring(script, bstart, i - bstart))).
+    If bword is "LOAD_EXTENSION" or bword is "WRITABLE_SCHEMA", give back 0.
+    If i is less than n, increase i by 1.
+Otherwise if workspace_database_ident_char(b) is 1:
+    Let start be i.
+    Repeat while i is less than n and workspace_database_ident_char(peek_byte(ptr, i)) is 1.
+    Increase i by 1.
+    Done.
+    Let word be ptr_to_str(string_to_upper(substring(script, start, i - start))).
+    If word is "ATTACH" or word is "LOAD_EXTENSION" or word is "WRITABLE_SCHEMA", give back 0.
+    If prev_upper is "VACUUM" and word is "INTO", give back 0.
+    Change prev_upper to word.
+Otherwise:
+    If b is 59, change prev_upper to "".
+    Increase i by 1.
+Done.
+Give back 1.
+Done.
+
 To workspace_database_cell with library (Number), statement (Number), and column (Number) returning Text.
-Let kind be ep_dlcall2(ep_dlsym(library, "sqlite3_column_type"), statement, column).
+Let kind be socket_signed_result(ep_dlcall2(echo_dlsym(library, "sqlite3_column_type"), statement, column)).
 If kind is 5, give back "{\"type\":\"null\",\"value\":null}".
 Let label be "text".
 If kind is 1, change label to "integer".
@@ -25,11 +104,11 @@ Otherwise if kind is 2, change label to "real".
 Otherwise if kind is 4, change label to "blob".
 Let pointer be 0.
 If kind is 4.
-Change pointer to ep_dlcall2(ep_dlsym(library, "sqlite3_column_blob"), statement, column).
+Change pointer to ep_dlcall2(echo_dlsym(library, "sqlite3_column_blob"), statement, column).
 Otherwise.
-Change pointer to ep_dlcall2(ep_dlsym(library, "sqlite3_column_text"), statement, column).
+Change pointer to ep_dlcall2(echo_dlsym(library, "sqlite3_column_text"), statement, column).
 Done.
-Let count be ep_dlcall2(ep_dlsym(library, "sqlite3_column_bytes"), statement, column).
+Let count be socket_signed_result(ep_dlcall2(echo_dlsym(library, "sqlite3_column_bytes"), statement, column)).
 Let value be "".
 If kind is not 4, change value to ptr_to_str(pointer).
 Let encoding be "utf8".
@@ -43,7 +122,7 @@ Done.
 To workspace_database_error with library (Number), database (Number), stage (Text), and code (Number) returning Number.
 Let message be "SQLite operation failed".
 If database is not 0.
-Change message to ptr_to_str(ep_dlcall1(ep_dlsym(library, "sqlite3_errmsg"), database)).
+Change message to ptr_to_str(ep_dlcall1(echo_dlsym(library, "sqlite3_errmsg"), database)).
 Done.
 Say "{\"kind\":\"error\",\"stage\":" joined with (provider_quote(stage) joined with (",\"code\":" joined with (int_to_string(code) joined with (",\"message\":" joined with (provider_quote(message) joined with "}"))))).
 Give back 1.
@@ -52,6 +131,10 @@ Done.
 # Run a script statement-by-statement; never silently ignore its remaining SQL.
 # Output is JSON Lines captured by the durable execution guardian.
 To workspace_database_script with library (Number), database (Number), and script (Text) returning Number.
+If workspace_database_sql_allowed(script) is 0.
+Say "{\"kind\":\"error\",\"stage\":\"forbidden-sql\",\"code\":1,\"message\":\"ATTACH, VACUUM INTO, load_extension, and writable_schema are prohibited in workspace databases.\"}".
+Give back 1.
+Done.
 Let offset be 0.
 Let number be 0.
 Let status be 0.
@@ -59,7 +142,7 @@ Repeat while offset is less than the length of script.
 Let statement be [0].
 Let tail be [0].
 Let start be str_to_ptr(script) + offset.
-Let prepared be ep_dlcall5(ep_dlsym(library, "sqlite3_prepare_v2"), database, start, -1, get_list_data_ptr(statement), get_list_data_ptr(tail)).
+Let prepared be socket_signed_result(ep_dlcall5(echo_dlsym(library, "sqlite3_prepare_v2"), database, start, -1, get_list_data_ptr(statement), get_list_data_ptr(tail))).
 If prepared is not 0.
 Change status to workspace_database_error(library, database, "prepare", prepared).
 Stop.
@@ -73,19 +156,19 @@ Change offset to next.
 Let handle be the first item of statement.
 If handle is not 0.
 Increase number by 1.
-Let columns be ep_dlcall1(ep_dlsym(library, "sqlite3_column_count"), handle).
+Let columns be socket_signed_result(ep_dlcall1(echo_dlsym(library, "sqlite3_column_count"), handle)).
 Let names be create_builder().
 Let index be 0.
 Repeat while index is less than columns.
 If index is greater than 0, let added be builder_append(names, ",").
-Let name be ptr_to_str(ep_dlcall2(ep_dlsym(library, "sqlite3_column_name"), handle, index)).
+Let name be ptr_to_str(ep_dlcall2(echo_dlsym(library, "sqlite3_column_name"), handle, index)).
 Let added be builder_append(names, provider_quote(name)).
 Increase index by 1.
 Done.
 Let column_names be builder_to_string(names).
 Say "{\"kind\":\"statement\",\"index\":" joined with (int_to_string(number) joined with (",\"columns\":[" joined with (column_names joined with "]}"))).
 Let rows be 0.
-Let stepped be ep_dlcall1(ep_dlsym(library, "sqlite3_step"), handle).
+Let stepped be socket_signed_result(ep_dlcall1(echo_dlsym(library, "sqlite3_step"), handle)).
 Repeat while stepped is 100.
 Let cells be create_builder().
 Change index to 0.
@@ -96,12 +179,12 @@ Increase index by 1.
 Done.
 Say "{\"kind\":\"row\",\"statement\":" joined with (int_to_string(number) joined with (",\"values\":[" joined with (builder_to_string(cells) joined with "]}"))).
 Increase rows by 1.
-Change stepped to ep_dlcall1(ep_dlsym(library, "sqlite3_step"), handle).
+Change stepped to socket_signed_result(ep_dlcall1(echo_dlsym(library, "sqlite3_step"), handle)).
 Done.
 If stepped is not 101.
 Change status to workspace_database_error(library, database, "step", stepped).
 Done.
-Let finalized be ep_dlcall1(ep_dlsym(library, "sqlite3_finalize"), handle).
+Let finalized be socket_signed_result(ep_dlcall1(echo_dlsym(library, "sqlite3_finalize"), handle)).
 If status is 0 and finalized is not 0.
 Change status to workspace_database_error(library, database, "finalize", finalized).
 Done.
@@ -109,8 +192,8 @@ If status is not 0, stop.
 Say "{\"kind\":\"statement-complete\",\"index\":" joined with (int_to_string(number) joined with (",\"rows\":" joined with (int_to_string(rows) joined with "}"))).
 Done.
 Done.
-If ep_dlcall1(ep_dlsym(library, "sqlite3_get_autocommit"), database) is 0.
-Let rolled_back be ep_dlcall5(ep_dlsym(library, "sqlite3_exec"), database, str_to_ptr("ROLLBACK;"), 0, 0, 0).
+If socket_signed_result(ep_dlcall1(echo_dlsym(library, "sqlite3_get_autocommit"), database)) is 0.
+Let rolled_back be socket_signed_result(ep_dlcall5(echo_dlsym(library, "sqlite3_exec"), database, str_to_ptr("ROLLBACK;"), 0, 0, 0)).
 Say "{\"kind\":\"transaction-rolled-back\",\"reason\":\"script-ended-with-open-transaction\"}".
 Change status to 1.
 Done.

@@ -367,32 +367,62 @@ def recent_findings(archive, scope):
             ORDER BY e.sequence DESC LIMIT 4''',(scope,)).fetchall()
     summaries = []
     for (text,) in rows:
+        if not isinstance(text, str) or '\n' not in text:
+            continue
         try:
-            prior = json.loads(text.split('\n',1)[1])
-            for finding in prior['findings'][:3]:
-                summaries.append({'title':str(finding['title'])[:160],
-                                  'observation':str(finding['observation'])[:400]})
-        except (ValueError,TypeError,KeyError,IndexError):
+            prior = json.loads(text.split('\n', 1)[1])
+            findings = prior.get('findings') if isinstance(prior, dict) else None
+            if not isinstance(findings, list):
+                continue
+            for finding in findings[:3]:
+                if not isinstance(finding, dict):
+                    continue
+                summaries.append({'title': str(finding['title'])[:160],
+                                  'observation': str(finding['observation'])[:400]})
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
             continue
     return summaries
 
 
-def redact(value, secrets):
-    """Credential scrubbing is separate from model-based issue assessment."""
-    if isinstance(value, dict):
-        return {k: '[REDACTED]' if k.lower() in
-                {'password', 'passwd', 'api_key', 'access_token', 'auth_token', 'secret_key'}
-                else redact(v, secrets) for k, v in value.items()}
-    if isinstance(value, list):
-        return [redact(v, secrets) for v in value]
-    if not isinstance(value, str):
-        return value
+_SENSITIVE_KEYS = {'password', 'passwd', 'api_key', 'access_token', 'auth_token', 'secret_key'}
+_REDACT_MAX_DEPTH = 64
+
+
+def _redact_str(value, secrets):
     for secret in secrets:
+        if not secret:
+            continue
         value = value.replace(secret, '[REDACTED]')
+        esc = json.dumps(secret)[1:-1]
+        if esc != secret:
+            value = value.replace(esc, '[REDACTED]')
     value = re.sub(r'(?i)(Bearer|Basic)\s+[A-Za-z0-9_./+=-]{12,}', '[REDACTED]', value)
     value = re.sub(r'(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret[_-]?key)\s*[=:]\s*["\']?[^\s"\',;<>]+', '[REDACTED]', value)
     value = re.sub(r'<__media(?:_[A-Za-z0-9_]+)?__>', '[MEDIA_MARKER]', value)
     return value
+
+
+def redact(value, secrets, _depth=0):
+    """Credential scrubbing is separate from model-based issue assessment."""
+    if _depth >= _REDACT_MAX_DEPTH:
+        return '[TRUNCATED]'
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            clean_k = _redact_str(k, secrets) if isinstance(k, str) else k
+            if clean_k in out:
+                idx = 2
+                while f'{clean_k}_{idx}' in out:
+                    idx += 1
+                clean_k = f'{clean_k}_{idx}'
+            is_sensitive = isinstance(k, str) and k.lower() in _SENSITIVE_KEYS
+            out[clean_k] = '[REDACTED]' if is_sensitive else redact(v, secrets, _depth + 1)
+        return out
+    if isinstance(value, list):
+        return [redact(v, secrets, _depth + 1) for v in value]
+    if not isinstance(value, str):
+        return value
+    return _redact_str(value, secrets)
 
 
 def review(bridge, archive, run, after, port, secret_files, report_dir, preemption_check=None):

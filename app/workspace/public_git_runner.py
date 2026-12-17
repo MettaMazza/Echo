@@ -134,7 +134,7 @@ def main():
         child_profile = profile + f'\n(allow network-outbound (remote tcp "localhost:{port}"))\n(allow file-read* (subpath "/private/etc/ssl"))\n'
         command = ['/usr/bin/sandbox-exec', '-D', 'ECHO_RUNTIME=' + runtime,
                    '-D', 'ECHO_ERNOS_RUNTIME=' + compiler, '-D', 'ECHO_WORKSPACE=' + workspace,
-                   '-D', 'ECHO_EXECUTABLE=/usr/bin/git', '-p', child_profile, '/usr/bin/git'] + argv
+                   '-D', 'ECHO_EXECUTABLE=/usr/bin/git', '-p', child_profile, '--', '/usr/bin/git'] + argv
         env = dict(os.environ)
         endpoint = f'http://127.0.0.1:{port}'
         env.update(GIT_SSL_CAINFO='/private/etc/ssl/cert.pem', DEVELOPER_DIR='/Library/Developer/CommandLineTools', HOME=workspace, GIT_CONFIG_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0',
@@ -142,7 +142,7 @@ def main():
                    HTTP_PROXY=endpoint, HTTPS_PROXY=endpoint, no_proxy='', NO_PROXY='')
         # Fixed argv transport, retaining SSH's normal host-key verification.
         env['GIT_PROXY_COMMAND'] = f'/usr/bin/nc -X connect -x 127.0.0.1:{port}'
-        env['GIT_SSH_COMMAND'] = '/usr/bin/ssh -o ' + shlex.quote(f'ProxyCommand=/usr/bin/nc -X connect -x 127.0.0.1:{port} %h %p')
+        env['GIT_SSH_COMMAND'] = '/usr/bin/ssh -o ' + shlex.quote(f'ProxyCommand=/usr/bin/nc -X connect -x 127.0.0.1:{port} -- %h %p')
         try:
             return subprocess.call(command, env=env)
         finally:

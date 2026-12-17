@@ -6,7 +6,7 @@ Use "../agent/runner".
 # Only their digests are retained. Invitations are consumed in the same
 # transaction that creates the device, so concurrent redemption cannot share it.
 To web_device_schema with database (Number) returning Number.
-Give back sql_execute(database, "CREATE TABLE IF NOT EXISTS echo_devices(device TEXT PRIMARY KEY,name TEXT NOT NULL,credential_hash TEXT NOT NULL UNIQUE,revoked INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS echo_pairing(invitation_hash TEXT PRIMARY KEY,consumed INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS echo_session_owners(session TEXT PRIMARY KEY REFERENCES echo_sessions(session),device TEXT NOT NULL REFERENCES echo_devices(device));").
+Give back sql_execute(database, "CREATE TABLE IF NOT EXISTS echo_devices(device TEXT PRIMARY KEY,name TEXT NOT NULL,credential_hash TEXT NOT NULL UNIQUE,revoked INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS echo_pairing(invitation_hash TEXT PRIMARY KEY,consumed INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS echo_pairing_meta(invitation_hash TEXT PRIMARY KEY,created_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS echo_pairing_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT,attempted_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS echo_session_owners(session TEXT PRIMARY KEY REFERENCES echo_sessions(session),device TEXT NOT NULL REFERENCES echo_devices(device));").
 Done.
 
 To web_device_write with database (Number), query (Text), and values (List) returning Number.
@@ -15,11 +15,33 @@ If statement is 0, give back 1.
 Give back archive_finish(statement, 101).
 Done.
 
+To web_pairing_ensure_security_tables with database (Number) returning Number.
+Give back sql_execute(database, "CREATE TABLE IF NOT EXISTS echo_pairing_meta(invitation_hash TEXT PRIMARY KEY,created_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS echo_pairing_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT,attempted_ms INTEGER NOT NULL);").
+Done.
+
+To web_pairing_throttled with database (Number) returning Number.
+If web_pairing_ensure_security_tables(database) is not 0, give back 0.
+Let cutoff be ep_time_now_ms() - 300000.
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT COUNT(*) FROM echo_pairing_attempts WHERE attempted_ms>=CAST(?1 AS INTEGER);", [int_to_string(cutoff)])).
+If not (archive_list_text(row, 0) is "found"), give back 0.
+If http_decimal(archive_list_text(row, 1)) is at least 10, give back 1.
+Give back 0.
+Done.
+
+To web_pairing_record_failure with database (Number) returning Number.
+If web_pairing_ensure_security_tables(database) is not 0, give back 1.
+Let now_ms be ep_time_now_ms().
+Let prune be web_device_write(database, "DELETE FROM echo_pairing_attempts WHERE attempted_ms<CAST(?1 AS INTEGER);", [int_to_string(now_ms - 300000)]).
+Give back web_device_write(database, "INSERT INTO echo_pairing_attempts(attempted_ms) VALUES(CAST(?1 AS INTEGER));", [int_to_string(now_ms)]).
+Done.
+
 To web_pairing_invite with database (Number) and invitation (Text) returning Number.
 If the length of invitation is 0, give back 1.
-Let values be an empty list.
-Let added be append_list(values, ep_sha256(invitation)).
-Give back web_device_write(database, "INSERT INTO echo_pairing(invitation_hash) VALUES(?);", values).
+Let ensured be web_pairing_ensure_security_tables(database).
+Let digest be ep_sha256(invitation).
+Let rc be web_device_write(database, "INSERT INTO echo_pairing(invitation_hash) VALUES(?);", [digest]).
+If rc is not 0, give back rc.
+Give back web_device_write(database, "INSERT OR REPLACE INTO echo_pairing_meta(invitation_hash,created_ms) VALUES(?,CAST(? AS INTEGER));", [digest, int_to_string(ep_time_now_ms())]).
 Done.
 
 To web_device_pair with database (Number), invitation (Text), device (Text), name (Text), and credential (Text) returning Number.
@@ -33,6 +55,17 @@ Let row be history_collect_one(checkpoint_prepare(database, "SELECT invitation_h
 If not (archive_list_text(row, 0) is "found").
 Let ignored be sql_execute(database, "ROLLBACK;").
 Give back 1.
+Done.
+Let meta_tbl be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_pairing_meta';")).
+If archive_list_text(meta_tbl, 0) is "found".
+Let mrow be history_collect_one(checkpoint_prepare(database, "SELECT CAST(created_ms AS TEXT) FROM echo_pairing_meta WHERE invitation_hash=?;", values)).
+If archive_list_text(mrow, 0) is "found".
+Let age_ms be ep_time_now_ms() - http_decimal(archive_list_text(mrow, 1)).
+If age_ms is less than 0 or age_ms is greater than 3600000.
+Let ignored be sql_execute(database, "ROLLBACK;").
+Give back 1.
+Done.
+Done.
 Done.
 If web_device_write(database, "UPDATE echo_pairing SET consumed=1 WHERE invitation_hash=?;", values) is not 0.
 Let ignored be sql_execute(database, "ROLLBACK;").
