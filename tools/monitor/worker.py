@@ -14,7 +14,9 @@ import sys
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from review import readonly, review
+from review import ForegroundPreempted, readonly, review
+
+DEFAULT_IDLE_COOLDOWN_SECONDS = 300
 
 
 def initialise(path):
@@ -70,10 +72,26 @@ def _optional_port_unloaded(port):
     return False
 
 
-def idle(config):
-    # Fail closed on unavailable health/archives. Calls are localhost only.
+def _archive_recent_activity_ms(db):
+    newest = 0
+    for kind in ('user', 'user_guidance', 'assistant_final', 'model_request', 'rsi_candidate_request'):
+        row = db.execute(
+            'SELECT occurred FROM echo_events WHERE kind=? ORDER BY sequence DESC LIMIT 1',
+            (kind,),
+        ).fetchone()
+        if row and isinstance(row[0], str) and row[0].startswith('unix-ms:'):
+            try:
+                newest = max(newest, int(row[0][8:]))
+            except ValueError:
+                pass
+    return newest
+
+
+def _foreground_active(config, inflight=False):
+    # Fail closed / yield conservatively when maintenance is active, foreground runs are live,
+    # or (pre-launch) foreground activity occurred within the idle cooldown window.
     if config.get('maintenance') and Path(config['maintenance']).exists():
-        return False
+        return True
     model_port = config.get('model_port')
     for port in config['ports']:
         try:
@@ -82,16 +100,39 @@ def idle(config):
         except OSError:
             if port != model_port and _optional_port_unloaded(port):
                 continue
+            if inflight:
+                return True
             raise
-        if not slots or any(slot['is_processing'] for slot in slots):
-            return False
+        if not slots:
+            return True
+        busy_count = sum(1 for slot in slots if slot.get('is_processing'))
+        if inflight and port == model_port:
+            if busy_count >= 2:
+                return True
+        elif busy_count >= 1:
+            return True
+    cooldown_s = float(config.get('idle_cooldown_seconds', DEFAULT_IDLE_COOLDOWN_SECONDS))
+    now_ms = int(time.time() * 1000)
     for archive in config['archives']:
-        with readonly(archive) as db:
-            if db.execute("SELECT 1 FROM echo_runs WHERE state IN ('generating','tools') LIMIT 1").fetchone():
-                return False
-            if db.execute("SELECT 1 FROM echo_tool_calls WHERE run IN (SELECT run FROM echo_runs WHERE state NOT IN ('completed','failed','cancelled')) AND state IN ('queued','running','uncertain') LIMIT 1").fetchone():
-                return False
-    return True
+        try:
+            with readonly(archive) as db:
+                if db.execute("SELECT 1 FROM echo_runs WHERE state IN ('ready','generating','tools') LIMIT 1").fetchone():
+                    return True
+                if db.execute("SELECT 1 FROM echo_tool_calls WHERE run IN (SELECT run FROM echo_runs WHERE state NOT IN ('completed','failed','cancelled')) AND state IN ('queued','running','uncertain') LIMIT 1").fetchone():
+                    return True
+                if not inflight and cooldown_s > 0:
+                    newest_ms = _archive_recent_activity_ms(db)
+                    if newest_ms > 0 and (now_ms - newest_ms) < int(cooldown_s * 1000):
+                        return True
+        except sqlite3.OperationalError:
+            if inflight:
+                return True
+            raise
+    return False
+
+
+def idle(config):
+    return not _foreground_active(config, inflight=False)
 
 
 def tick(state, config, directory):
@@ -110,8 +151,11 @@ def tick(state, config, directory):
         return 'idle'
     archive, run, terminal, after = row
     try:
-        result = review(config['bridge'], archive, run, after, config['model_port'],
-                        config['secret_files'], directory)
+        result = review(
+            config['bridge'], archive, run, after, config['model_port'],
+            config['secret_files'], directory,
+            preemption_check=lambda: _foreground_active(config, inflight=True),
+        )
         if result['status'] == 'saved':
             state.execute('INSERT INTO budget VALUES(?,1) ON CONFLICT(day) DO UPDATE SET reports=reports+1', (day,))
         if result['complete']:
@@ -122,6 +166,9 @@ def tick(state, config, directory):
         state.execute('DELETE FROM budget WHERE day < date(?,\'-7 days\')', (day,))
         state.commit()
         return result['status']
+    except ForegroundPreempted:
+        # Yielded cleanly to live foreground chat; retry automatically once idle again.
+        return 'preempted'
     except PermissionError:
         # Revocation is respected; it is not classified as a defect or retried.
         state.execute('DELETE FROM pending WHERE archive=? AND run=? AND terminal=?', row[:3])

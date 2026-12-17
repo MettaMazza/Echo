@@ -425,7 +425,9 @@ If the length of entry is at least 6.
 Let bucket be archive_list_text(entry, 1).
 Let epoch be archive_list_text(entry, 3).
 Let age be ep_time_now_ms() - the item 5 of entry.
-If (bucket is "GET:channel" or bucket is "GET:guild" or bucket is "GET:roles") and age is at least 0 and age is less than 120000 and epoch contains ":" and not (epoch contains ":uncertain:").
+Let ttl_ms be 120000.
+If bucket is "GET:member", change ttl_ms to 60000.
+If (bucket is "GET:channel" or bucket is "GET:guild" or bucket is "GET:roles" or bucket is "GET:member") and age is at least 0 and age is less than ttl_ms and epoch contains ":" and not (epoch contains ":uncertain:").
 Let added be append_list(retained, entry).
 Done.
 Done.
@@ -433,8 +435,27 @@ Done.
 Give back retained.
 Done.
 
+To discord_access_pass_uncertain_stamp with snapshot (List) returning Text.
+For each entry in snapshot.
+If the length of entry is 2 and archive_list_text(entry, 0) is "discord-pass-uncertain-stamp".
+Give back archive_list_text(entry, 1).
+Done.
+Done.
+Let stamp be int_to_string(ep_time_now_ms()).
+Let added be append_list(snapshot, ["discord-pass-uncertain-stamp", stamp]).
+Give back stamp.
+Done.
+
+To discord_access_resource_epoch_in_pass with journal (Number), bucket (Text), major (Text), and snapshot (List) returning Text.
+Let raw_epoch be discord_access_resource_epoch(journal, bucket, major).
+If the length of raw_epoch is 0, give back "".
+Let u_pos be string_index_of(raw_epoch, ":uncertain:").
+If u_pos is less than 0, give back raw_epoch.
+Give back substring(raw_epoch, 0, u_pos) joined with (":uncertain:" joined with discord_access_pass_uncertain_stamp(snapshot)).
+Done.
+
 To discord_access_snapshot_get with library (Text), token (Text), journal (Number), directory_path (Text), route (Text), bucket (Text), major (Text), and snapshot (List) returning List.
-Let epoch be discord_access_resource_epoch(journal, bucket, major).
+Let epoch be discord_access_resource_epoch_in_pass(journal, bucket, major, snapshot).
 If the length of epoch is 0.
 Give back history_status("audience-observation-unavailable").
 Done.
@@ -455,7 +476,7 @@ Change connection to the item 1 of entry.
 Done.
 Done.
 Let observed be discord_access_get_receipted_connection(library, token, journal, directory_path, route, bucket, major, 1, connection).
-If archive_list_text(observed, 0) is "observed" and discord_access_resource_epoch(journal, bucket, major) is epoch.
+If archive_list_text(observed, 0) is "observed" and discord_access_resource_epoch_in_pass(journal, bucket, major, snapshot) is epoch.
 Let observed_ms be ep_time_now_ms().
 Let added be append_list(snapshot, [route, bucket, major, epoch, observed, observed_ms]).
 Let saved be discord_access_metadata_save(journal, route, bucket, major, epoch, observed, observed_ms).
@@ -507,11 +528,60 @@ Done.
 Give back discord_access_observed(journal, bucket, major, result, body, headers, receipt).
 Done.
 
+# Zero-disk in-memory REST transport for high-frequency #EchoPlays polling and
+# live viewport streaming: preserves fixed-origin TLS, secret redaction, and
+# shared Discord rate-limit deadlines without creating ExFAT spool files.
+To discord_access_memory_bytes with library (Text), token (Text), journal (Number), method (Text), route (Text), bucket (Text), major (Text), pointer (Number), bytes (Number), and media_type (Text) returning List.
+If discord_delivery_schema(journal) is not 0.
+Give back history_status("rate-store-unavailable").
+Done.
+Let deadline be discord_rate_deadline(journal, bucket, major).
+If deadline is less than 0, give back history_status("rate-store-unavailable").
+If deadline is greater than ep_time_now_ms().
+Give back ["rate-limited", int_to_string(deadline)].
+Done.
+Let result be discord_rest_transfer_bytes_memory(library, token, method, route, pointer, bytes, media_type, 20000, 60000).
+Let body be archive_list_text(result, 4).
+Let headers be archive_list_text(result, 5).
+If not (archive_list_text(result, 0) is "complete").
+Let diagnostic be "transfer-unresolved:" joined with (archive_list_text(result, 0) joined with (":curl=" joined with (archive_list_text(result, 2) joined with (":http=" joined with archive_list_text(result, 1))))).
+Give back [diagnostic, "memory"].
+Done.
+Give back discord_access_observed(journal, bucket, major, result, body, headers, "memory").
+Done.
+
+To discord_access_memory_body with library (Text), token (Text), journal (Number), method (Text), route (Text), bucket (Text), major (Text), and request_body (Text) returning List.
+Give back discord_access_memory_bytes(library, token, journal, method, route, bucket, major, str_to_ptr(request_body), the length of request_body, "application/json").
+Done.
+
+To discord_access_memory_request with library (Text), token (Text), journal (Number), method (Text), route (Text), bucket (Text), and major (Text) returning List.
+Give back discord_access_memory_body(library, token, journal, method, route, bucket, major, "").
+Done.
+
+To discord_access_memory_get with library (Text), token (Text), journal (Number), route (Text), bucket (Text), and major (Text) returning List.
+Let budget be ep_time_now_ms() + 15000.
+Let attempt be 0.
+Repeat while attempt is less than 5.
+Let result be discord_access_memory_request(library, token, journal, "GET", route, bucket, major).
+Let delay be discord_access_retry_delay(archive_list_text(result, 0), discord_rate_deadline(journal, bucket, major), ep_time_now_ms(), budget).
+If delay is less than 0 or attempt is 4, give back result.
+Let system be ep_dlopen("/usr/lib/libSystem.B.dylib").
+If system is 0, give back result.
+Let until be ep_time_now_ms() + delay.
+Repeat while ep_time_now_ms() is less than until.
+Let waited be ep_dlcall1(ep_dlsym(system, "usleep"), 50000).
+Done.
+Let closed be ep_dlclose(system).
+Increase attempt by 1.
+Done.
+Give back history_status("rate-limited").
+Done.
+
 # Share only the same bounded metadata already eligible for continuation reuse.
 # Membership, source messages and authorization decisions are never cached.
 # The Gateway generation and audience epoch must still match at every read.
 To discord_access_metadata_eligible with bucket (Text) and epoch (Text) returning Number.
-Give back (bucket is "GET:channel" or else bucket is "GET:guild" or else bucket is "GET:roles") and also epoch contains ":" and also not (epoch contains ":uncertain:").
+Give back (bucket is "GET:channel" or else bucket is "GET:guild" or else bucket is "GET:roles" or else bucket is "GET:member") and also epoch contains ":" and also not (epoch contains ":uncertain:").
 Done.
 
 To discord_access_metadata_schema with journal (Number) returning Number.
@@ -524,7 +594,9 @@ If not discord_access_metadata_eligible(bucket, epoch) or discord_access_metadat
 Give back missing.
 Done.
 Let now be ep_time_now_ms().
-Let row be history_collect_one(checkpoint_prepare(journal, "SELECT body,digest,receipt,observed_ms FROM discord_access_metadata_cache WHERE route=?1 AND bucket=?2 AND major=?3 AND epoch=?4 AND observed_ms<=CAST(?5 AS INTEGER) AND observed_ms>CAST(?5 AS INTEGER)-120000;", [route, bucket, major, epoch, int_to_string(now)])).
+Let ttl_ms be "120000".
+If bucket is "GET:member", change ttl_ms to "60000".
+Let row be history_collect_one(checkpoint_prepare(journal, "SELECT body,digest,receipt,observed_ms FROM discord_access_metadata_cache WHERE route=?1 AND bucket=?2 AND major=?3 AND epoch=?4 AND observed_ms<=CAST(?5 AS INTEGER) AND observed_ms>CAST(?5 AS INTEGER)-CAST(?6 AS INTEGER);", [route, bucket, major, epoch, int_to_string(now), ttl_ms])).
 If not (archive_list_text(row, 0) is "found") or not (discord_access_resource_epoch(journal, bucket, major) is epoch).
 Give back missing.
 Done.

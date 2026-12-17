@@ -7,7 +7,31 @@ Use "intake_source".
 # receipt before confirming acceptance. A crash leaves the reservation visible.
 To discord_steering_schema with journal (Number) returning Number.
 If discord_worker_schema(journal) is not 0, give back 1.
-Give back sql_execute(journal, "CREATE TABLE IF NOT EXISTS discord_steering_intents(source TEXT PRIMARY KEY REFERENCES discord_inbox(identity),target TEXT NOT NULL REFERENCES discord_inbox(identity),actor TEXT NOT NULL,source_digest TEXT NOT NULL,identity TEXT NOT NULL UNIQUE,created_ms INTEGER NOT NULL); CREATE TRIGGER IF NOT EXISTS discord_steering_intents_no_update BEFORE UPDATE ON discord_steering_intents BEGIN SELECT RAISE(ABORT,'Steering intent is immutable'); END; CREATE TRIGGER IF NOT EXISTS discord_steering_intents_no_delete BEFORE DELETE ON discord_steering_intents BEGIN SELECT RAISE(ABORT,'Steering intent is immutable'); END;").
+Give back sql_execute(journal, "CREATE TABLE IF NOT EXISTS discord_steering_intents(source TEXT PRIMARY KEY REFERENCES discord_inbox(identity),target TEXT NOT NULL REFERENCES discord_inbox(identity),actor TEXT NOT NULL,source_digest TEXT NOT NULL,identity TEXT NOT NULL UNIQUE,created_ms INTEGER NOT NULL); CREATE TRIGGER IF NOT EXISTS discord_steering_intents_no_update BEFORE UPDATE ON discord_steering_intents BEGIN SELECT RAISE(ABORT,'Steering intent is immutable'); END; CREATE TRIGGER IF NOT EXISTS discord_steering_intents_no_delete BEFORE DELETE ON discord_steering_intents BEGIN SELECT RAISE(ABORT,'Steering intent is immutable'); END; CREATE TABLE IF NOT EXISTS discord_queue_offer_runs(source TEXT PRIMARY KEY REFERENCES discord_inbox(identity),run TEXT NOT NULL); CREATE TRIGGER IF NOT EXISTS discord_queue_offer_runs_no_update BEFORE UPDATE ON discord_queue_offer_runs BEGIN SELECT RAISE(ABORT,'Queue offer run is immutable'); END; CREATE TRIGGER IF NOT EXISTS discord_queue_offer_runs_no_delete BEFORE DELETE ON discord_queue_offer_runs BEGIN SELECT RAISE(ABORT,'Queue offer run is immutable'); END;").
+Done.
+
+# Resolve the exact active or immutably bound run for a steering source/target pair.
+# Uses the immutable discord_queue_offer_runs binding when present so a delayed click
+# on a scheduled run can never hijack a later occurrence; falls back to an active
+# exclusive background run or the root message/command run for legacy rows.
+To discord_steering_target_run with journal (Number), source (Text), and target (Text) returning Text.
+Let bound_tbl be history_collect_one(archive_prepare(journal, "SELECT name FROM sqlite_master WHERE type='table' AND name='discord_queue_offer_runs';")).
+If archive_list_text(bound_tbl, 0) is "found".
+Let bound be history_collect_one(checkpoint_prepare(journal, "SELECT run FROM discord_queue_offer_runs WHERE source=?1;", [source])).
+If archive_list_text(bound, 0) is "found" and the length of archive_list_text(bound, 1) is greater than 0.
+Give back archive_list_text(bound, 1).
+Done.
+Done.
+Let bg be history_collect_one(checkpoint_prepare(journal, "SELECT run FROM discord_background_runs WHERE inbox=?1 AND exclusive=1 AND state IN ('reserved','running','recovery') ORDER BY updated_ms DESC, rowid DESC LIMIT 1;", [target])).
+If archive_list_text(bg, 0) is "found" and the length of archive_list_text(bg, 1) is greater than 0.
+Give back archive_list_text(bg, 1).
+Done.
+Let origin be discord_intake_source(journal, target).
+If not (archive_list_text(origin, 0) is "found"), give back "".
+If archive_list_text(origin, 1) is "INTERACTION_CREATE".
+Give back "discord-command:" joined with target.
+Done.
+Give back "discord-message:" joined with archive_list_text(origin, 6).
 Done.
 
 To discord_steering_reserve with journal (Number), source (Text), target (Text), and actor (Text) returning Text.
@@ -35,8 +59,14 @@ Let projection be discord_intake_source(journal, target).
 If not (archive_list_text(projection, 0) is "found") or not (archive_list_text(projection, 3) is actor).
 Give back migration_fail(journal, "queue-or-target-unavailable").
 Done.
+Let bound_run be history_collect_one(checkpoint_prepare(journal, "SELECT run FROM discord_queue_offer_runs WHERE source=?1;", [source])).
 Let query be "SELECT s.digest FROM discord_inbox s JOIN discord_inbox t ON t.identity=?2 WHERE s.identity=?1 AND s.kind='MESSAGE_CREATE' AND json_extract(s.payload,'$.author.id')=?3 AND json_extract(s.payload,'$.channel_id')=json_extract(t.payload,'$.channel_id') AND COALESCE(json_extract(s.payload,'$.guild_id'),'')=COALESCE(json_extract(t.payload,'$.guild_id'),'') AND NOT EXISTS(SELECT 1 FROM discord_agent_jobs used WHERE used.inbox=s.identity) AND (EXISTS(SELECT 1 FROM discord_agent_jobs j WHERE j.inbox=t.identity AND j.state='claimed') OR EXISTS(SELECT 1 FROM discord_background_runs b WHERE b.inbox=t.identity AND b.exclusive=1 AND b.state IN ('reserved','running')));".
-Let row be history_collect_one(checkpoint_prepare(journal, query, values)).
+Let check_values be [source, target, actor].
+If archive_list_text(bound_run, 0) is "found" and the length of archive_list_text(bound_run, 1) is greater than 0.
+Change query to "SELECT s.digest FROM discord_inbox s JOIN discord_inbox t ON t.identity=?2 WHERE s.identity=?1 AND s.kind='MESSAGE_CREATE' AND json_extract(s.payload,'$.author.id')=?3 AND json_extract(s.payload,'$.channel_id')=json_extract(t.payload,'$.channel_id') AND COALESCE(json_extract(s.payload,'$.guild_id'),'')=COALESCE(json_extract(t.payload,'$.guild_id'),'') AND NOT EXISTS(SELECT 1 FROM discord_agent_jobs used WHERE used.inbox=s.identity) AND (EXISTS(SELECT 1 FROM discord_agent_jobs j WHERE j.inbox=t.identity AND j.state='claimed' AND (CASE WHEN t.kind='INTERACTION_CREATE' THEN 'discord-command:'||t.identity ELSE 'discord-message:'||json_extract(t.payload,'$.id') END)=?4) OR EXISTS(SELECT 1 FROM discord_background_runs b WHERE b.inbox=t.identity AND b.run=?4 AND b.exclusive=1 AND b.state IN ('reserved','running')));".
+Change added to append_list(check_values, archive_list_text(bound_run, 1)).
+Done.
+Let row be history_collect_one(checkpoint_prepare(journal, query, check_values)).
 If not (archive_list_text(row, 0) is "found").
 Give back migration_fail(journal, "queue-or-target-unavailable").
 Done.

@@ -1,19 +1,62 @@
 Use "web/run_store".
 Use "agent/runner".
 
-# Invoked by the local Embodiment Presence Worker to wake an attached admin
-# session (either Web private session or Discord group session) when a live
-# world event (in-game chat, #EchoPlays/Voice viewer chat, urgent System-1
-# reflex, player join, damage) or calm presence heartbeat fires.
-#
-# Modes:
-#   A. 6-arg Web mode:
-#        embodiment_wake <db_path> <device> <session> <wake_id> <prompt>
-#   B. 16-arg Discord --job mode (satisfies discord_memory_live_access_snapshot):
-#        embodiment_wake <libcurl> <token_file> <journal_db> <agent_db> <spool>
-#                        <stop_file> <bot_id> <guilds> <admins> <model> <port>
-#                        <snapshots> --job <device> <session>
-#        with ECHO_WAKE_ID and ECHO_WAKE_PROMPT set in environment.
+# Watch Discord journal + Web DB every 100ms during a direct embodiment wake so
+# any arriving foreground Discord/Web human message immediately closes the
+# cancellation pipe and aborts in-flight :8080 Metal streaming within ~150ms.
+To embodiment_wake_fg_monitor with journal_path (Text), web_db_path (Text), stop_file (Text), stop_reader (Number), cancellation_writer (Number), and completed (Number) returning Number.
+Let library be ep_dlopen("/usr/lib/libSystem.B.dylib").
+Let journal be 0.
+If the length of journal_path is greater than 0 and file_exists(journal_path).
+Change journal to sql_open(journal_path).
+If journal is not 0.
+Let pj be sql_execute(journal, "PRAGMA busy_timeout=1000; PRAGMA query_only=ON;").
+Done.
+Done.
+Let web_db be 0.
+If the length of web_db_path is greater than 0 and file_exists(web_db_path).
+Change web_db to sql_open(web_db_path).
+If web_db is not 0.
+Let pw be sql_execute(web_db, "PRAGMA busy_timeout=1000; PRAGMA query_only=ON;").
+Done.
+Done.
+Let idle be channel.
+Let waits be [idle].
+Let reason be "finished".
+Repeat while 1 is 1.
+If library is not 0 and agent_cancellation_pending(library, stop_reader) is not 0.
+Change reason to "wake-finished".
+Stop.
+Done.
+If the length of stop_file is greater than 0 and file_exists(stop_file).
+Change reason to "service-stop".
+Stop.
+Done.
+If journal is not 0.
+Let dj be history_collect_one(archive_prepare(journal, "SELECT 1 FROM discord_agent_jobs WHERE state='claimed' LIMIT 1;")).
+If archive_list_text(dj, 0) is "found".
+Change reason to "discord-foreground-active".
+Stop.
+Done.
+Done.
+If web_db is not 0.
+Let wj be history_collect_one(archive_prepare(web_db, "SELECT 1 FROM echo_runs WHERE run NOT LIKE 'embodiment-wake:%' AND state IN ('ready','generating','tools','waiting') LIMIT 1;")).
+If archive_list_text(wj, 0) is "found".
+Change reason to "web-foreground-active".
+Stop.
+Done.
+Done.
+Let waited be select(waits, 100).
+Done.
+If journal is not 0, let cj be sql_close(journal).
+If web_db is not 0, let cw be sql_close(web_db).
+If library is not 0, let cl be ep_dlclose(library).
+Let cs be net_close(stop_reader).
+Let cc be net_close(cancellation_writer).
+Send reason to completed.
+Give back 0.
+Done.
+
 To start returning Number.
 Let argc be get_argument_count().
 Let db_path be "".
@@ -21,12 +64,20 @@ Let device be "".
 Let session be "".
 Let wake_id be "".
 Let prompt be "".
+Let journal_path be ptr_to_str(get_env("ECHO_WAKE_FG_JOURNAL")).
+Let stop_file be "".
+Let web_db_path be ptr_to_str(get_env("ECHO_WAKE_WEB_DB")).
+If the length of web_db_path is 0.
+Change web_db_path to "/Users/Shared/EchoData/mlx-browser-001.sqlite".
+Done.
 Let model_path be ptr_to_str(get_env("ECHO_WAKE_MODEL")).
 Let model_port be 8080.
 
 If argc is 16 and get_argument(13) is "--job".
 Let keep_curl be ep_dlopen(get_argument(1)).
+If the length of journal_path is 0, change journal_path to get_argument(3).
 Change db_path to get_argument(4).
+Change stop_file to get_argument(6).
 Change model_path to get_argument(10).
 Change model_port to http_decimal(get_argument(11)).
 If model_port is less than 1, change model_port to 8080.
@@ -63,7 +114,6 @@ Let c be sql_close(db).
 Say "{\"status\":\"schema-error\"}".
 Give back 5.
 Done.
-# Verify device is active and holds admin role
 If principal_device_active(db, device) is 0.
 Let c be sql_close(db).
 Say "{\"status\":\"device-inactive\"}".
@@ -75,7 +125,6 @@ Let c be sql_close(db).
 Say "{\"status\":\"admin-required\"}".
 Give back 7.
 Done.
-# Skip if any run is already active on this session (never fight live chat!)
 Let busy be history_collect_one(checkpoint_prepare(db, "SELECT run FROM echo_runs WHERE session=?1 AND state IN ('ready','generating','tools','waiting') LIMIT 1;", [session])).
 If archive_list_text(busy, 0) is "found".
 Let c be sql_close(db).
@@ -83,7 +132,6 @@ Say "{\"status\":\"session-busy\",\"run\":" joined with (provider_quote(archive_
 Give back 0.
 Done.
 
-# Branch A: private Web-owned session -> submit via web_submit_owned
 If web_device_session_allowed(db, device, session) is 1.
 Let res be web_submit_owned(db, device, wake_id, session, prompt).
 Let status be archive_list_text(res, 0).
@@ -95,8 +143,6 @@ If status is "accepted", give back 0.
 Give back 8.
 Done.
 
-# Branch B: Discord group session owned/authorized for this admin device ->
-# create immutable run with echo_group_run_origins and execute 1 bounded embodied turn
 Let grp be history_collect_one(checkpoint_prepare(db, "SELECT group_id FROM echo_group_sessions WHERE session=?1 LIMIT 1;", [session])).
 If not (archive_list_text(grp, 0) is "found").
 Let c be sql_close(db).
@@ -121,6 +167,7 @@ Let c be sql_close(db).
 Say "{\"status\":\"run-create-failed\"}".
 Give back 11.
 Done.
+Let cp_rec be archive_finish(checkpoint_prepare(db, "INSERT OR IGNORE INTO echo_group_run_recipients(run,principal) SELECT ?1,principal FROM echo_group_run_recipients WHERE run=(SELECT run FROM echo_runs WHERE session=?2 AND run<>?1 ORDER BY rowid DESC LIMIT 1);", [wake_id, session]), 101).
 If sql_execute(db, "COMMIT;") is not 0.
 Let rb be sql_execute(db, "ROLLBACK;").
 Let c be sql_close(db).
@@ -130,7 +177,36 @@ Done.
 
 If the length of model_path is 0, change model_path to "models/Qwen3.8-Flash-Next-Q8_0.gguf".
 Let profile be provider_llama_profile(model_path, model_port).
-Let outcome be agent_loop_provider(db, wake_id, profile, 4096, -1, 65536).
+Let outcome be "".
+Let ran_with_mon be 0.
+Let disable_mon be ptr_to_str(get_env("ECHO_WAKE_DISABLE_FG_MONITOR")) is "1".
+If disable_mon is 0 and (the length of journal_path is greater than 0 or the length of stop_file is greater than 0).
+Let syslib be ep_dlopen("/usr/lib/libSystem.B.dylib").
+If syslib is not 0.
+Let cancellation be socket_cancellation_create(syslib).
+Let stop_pipe be socket_cancellation_create(syslib).
+If cancellation is not 0 and stop_pipe is not 0.
+Let mon_done be channel.
+Let mon_j be journal_path joined with "".
+Let mon_w be web_db_path joined with "".
+Let mon_s be stop_file joined with "".
+Spawn embodiment_wake_fg_monitor(mon_j, mon_w, mon_s, the first item of stop_pipe, the item 1 of cancellation, mon_done).
+Change outcome to agent_loop_provider_managed(db, wake_id, profile, 4096, the first item of cancellation, 65536, stop_file).
+Let cs_w be net_close(the item 1 of stop_pipe).
+Let mon_reason be receive from mon_done.
+Let cc_r be net_close(the first item of cancellation).
+Change ran_with_mon to 1.
+Done.
+If ran_with_mon is 0.
+If cancellation is not 0, let x1 be socket_cancellation_close(cancellation).
+If stop_pipe is not 0, let x2 be socket_cancellation_close(stop_pipe).
+Done.
+Let cl_sys be ep_dlclose(syslib).
+Done.
+Done.
+If ran_with_mon is 0.
+Change outcome to agent_loop_provider_managed(db, wake_id, profile, 4096, -1, 65536, stop_file).
+Done.
 Let c be sql_close(db).
 Say "{\"status\":\"accepted\",\"mode\":\"direct\",\"session\":" joined with (provider_quote(session) joined with (",\"run\":" joined with (provider_quote(wake_id) joined with (",\"outcome\":" joined with (provider_quote(outcome) joined with "}"))))).
 Give back 0.

@@ -11,46 +11,74 @@ To discord_memory_prepare with database (Number) and run (Text) returning Number
 # still performs its existing live GET, rate check, durable receipt and epoch
 # validation. No response, membership or grant lifetime is extended. Early
 # returns from the inner preparation always pass through this cleanup wrapper.
-To discord_memory_prepare_snapshot with database (Number), run (Text), and snapshot (List) returning Number.
+To discord_pass_resources_open with snapshot (List) returning List.
 If not (get_argument_count() is 15 and also get_argument(13) is "--turn" or else get_argument_count() is 16 and also get_argument(13) is "--job").
-Give back discord_memory_prepare_connected(database, run, snapshot).
+Give back an empty list.
 Done.
-Let library be discord_library_open(get_argument(1)).
-If library is 0.
-Give back discord_memory_prepare_connected(database, run, snapshot).
-Done.
-Let connection be ep_dlcall0(ep_dlsym(library, "curl_easy_init")).
+Let has_conn be 0.
+Let has_j be 0.
 Let holder be an empty list.
 Let journal_holder be an empty list.
 For each entry in snapshot.
 If the length of entry is 2 and archive_list_text(entry, 0) is "discord-pass-transport".
 Change holder to entry.
-Otherwise if the length of entry is 2 and archive_list_text(entry, 0) is "discord-pass-journal".
+If the item 1 of entry is not 0, change has_conn to 1.
+Done.
+If the length of entry is 2 and archive_list_text(entry, 0) is "discord-pass-journal".
 Change journal_holder to entry.
+If the item 1 of entry is not 0, change has_j to 1.
 Done.
 Done.
+If has_conn is 1 and has_j is 1, give back an empty list.
+Let library be discord_library_open(get_argument(1)).
+If library is 0, give back an empty list.
+Let connection be 0.
+If has_conn is 0.
+Change connection to ep_dlcall0(ep_dlsym(library, "curl_easy_init")).
 If the length of holder is 0.
 Change holder to ["discord-pass-transport", connection].
 Let added be append_list(snapshot, holder).
 Otherwise, let changed be set_list(holder, 1, connection).
-Let pass_journal be discord_store_open(get_argument(3), get_argument(7)).
+Done.
+Let pass_journal be 0.
+If has_j is 0.
+Change pass_journal to discord_store_open(get_argument(3), get_argument(7)).
 If the length of journal_holder is 0.
 Change journal_holder to ["discord-pass-journal", pass_journal].
 Let added be append_list(snapshot, journal_holder).
 Otherwise, let changed be set_list(journal_holder, 1, pass_journal).
-Let result be discord_memory_prepare_connected(database, run, snapshot).
-Let changed be set_list(holder, 1, 0).
-Change changed to set_list(journal_holder, 1, 0).
-If pass_journal is not 0, let closed_journal be sql_close(pass_journal).
-If connection is not 0.
+Done.
+Give back [library, connection, pass_journal, holder, journal_holder].
+Done.
+
+To discord_pass_resources_close with res (List) returning Number.
+If the length of res is not 5, give back 0.
+Let library be the item 0 of res.
+Let connection be the item 1 of res.
+Let pass_journal be the item 2 of res.
+Let holder be the item 3 of res.
+Let journal_holder be the item 4 of res.
+If connection is not 0 and the length of holder is 2.
+Let c1 be set_list(holder, 1, 0).
 Let cleaned be ep_dlcall1(ep_dlsym(library, "curl_easy_cleanup"), connection).
 Done.
-Let closed be ep_dlclose(library).
+If pass_journal is not 0 and the length of journal_holder is 2.
+Let c2 be set_list(journal_holder, 1, 0).
+Let closed_j be sql_close(pass_journal).
+Done.
+If library is not 0, let closed_lib be ep_dlclose(library).
+Give back 0.
+Done.
+
+To discord_memory_prepare_snapshot with database (Number), run (Text), and snapshot (List) returning Number.
+Let res be discord_pass_resources_open(snapshot).
+Let result be discord_memory_prepare_connected(database, run, snapshot).
+Let released be discord_pass_resources_close(res).
 Give back result.
 Done.
 
 To discord_memory_prepare_connected with database (Number), run (Text), and snapshot (List) returning Number.
-If sql_execute(database, "CREATE TEMP TABLE IF NOT EXISTS echo_discord_memory_access(current_session TEXT NOT NULL,source_session TEXT NOT NULL,PRIMARY KEY(current_session,source_session)); DELETE FROM temp.echo_discord_memory_access;") is not 0.
+If sql_execute(database, "CREATE TEMP TABLE IF NOT EXISTS echo_discord_memory_access(current_session TEXT NOT NULL,source_session TEXT NOT NULL,PRIMARY KEY(current_session,source_session)); DELETE FROM temp.echo_discord_memory_access; CREATE TEMP TABLE IF NOT EXISTS echo_discord_memory_prepared(current_session TEXT PRIMARY KEY,audience_epoch TEXT NOT NULL DEFAULT ''); DELETE FROM temp.echo_discord_memory_prepared;") is not 0.
 Give back 1.
 Done.
 Let current be agent_run_read(database, run).
@@ -98,12 +126,65 @@ Give back 1.
 Done.
 Done.
 Done.
+Let prep_epoch be "".
+For each snap_entry in snapshot.
+If the length of snap_entry is 2 and archive_list_text(snap_entry, 0) is "discord-pass-journal" and the item 1 of snap_entry is not 0.
+Change prep_epoch to discord_access_snapshot_epoch(the item 1 of snap_entry).
+Done.
+Done.
+Let mark_prep be archive_finish(checkpoint_prepare(database, "INSERT OR REPLACE INTO temp.echo_discord_memory_prepared(current_session,audience_epoch) VALUES(?1,?2);", [session, prep_epoch]), 101).
 Give back 0.
 Done.
 
+# Fast-path for Round 2+ tool continuations in the same turn process: if
+# temp.echo_discord_memory_prepared already holds this session at the exact
+# same non-uncertain Gateway audience epoch, skip redundant REST rebuilds.
+To discord_memory_prepared_fresh with database (Number), run (Text), and snapshot (List) returning Number.
+If the length of group_memory_scope(database, run) is 0, give back 0.
+Let current be agent_run_read(database, run).
+If current is 0, give back 0.
+Let session be archive_list_text(current, 0).
+Let installed be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_temp_master WHERE name='echo_discord_memory_prepared';")).
+If not (archive_list_text(installed, 0) is "found"), give back 0.
+Let saved be history_collect_one(checkpoint_prepare(database, "SELECT audience_epoch FROM temp.echo_discord_memory_prepared WHERE current_session=?1 LIMIT 1;", [session])).
+If not (archive_list_text(saved, 0) is "found"), give back 0.
+Let saved_epoch be archive_list_text(saved, 1).
+If the length of saved_epoch is 0 or saved_epoch contains ":uncertain:", give back 0.
+Let pass_j be 0.
+For each entry in snapshot.
+If the length of entry is 2 and archive_list_text(entry, 0) is "discord-pass-journal".
+Change pass_j to the item 1 of entry.
+Done.
+Done.
+Let opened_res be an empty list.
+If pass_j is 0.
+Change opened_res to discord_pass_resources_open(snapshot).
+If the length of opened_res is 5, change pass_j to the item 2 of opened_res.
+Done.
+Let cur_epoch be "".
+If pass_j is not 0.
+Change cur_epoch to discord_access_snapshot_epoch(pass_j).
+Done.
+If the length of opened_res is 5.
+Let closed_res be discord_pass_resources_close(opened_res).
+Done.
+If the length of cur_epoch is 0 or cur_epoch contains ":uncertain:", give back 0.
+If cur_epoch is saved_epoch, give back 1.
+Give back 0.
+Done.
+
+# Hash authorized Discord channels rather than individual rollover session UUIDs
+# so MC / idle rollovers within an already-authorized channel never shatter the
+# KV prefix; channel revocation, terms retraction, and visibility changes still
+# invalidate immediately.
 To discord_memory_access_revision with database (Number) returning Text.
 Let installed be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_temp_master WHERE name='echo_discord_memory_access';")).
 If not (archive_list_text(installed, 0) is "found"), give back "".
+Let has_groups be history_collect_one(archive_prepare(database, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('echo_group_sessions','echo_groups');")).
+If archive_list_text(has_groups, 0) is "found" and archive_list_text(has_groups, 1) is "2".
+Let row be history_collect_one(archive_prepare(database, "SELECT COALESCE(json_group_array(json_array(current_session,channel_key)),'[]') FROM (SELECT DISTINCT a.current_session,COALESCE(g.platform||':'||g.server||':'||g.channel,a.source_session) AS channel_key FROM temp.echo_discord_memory_access a LEFT JOIN echo_group_sessions s ON s.session=a.source_session LEFT JOIN echo_groups g ON g.identity=s.group_id ORDER BY a.current_session,channel_key);")).
+Give back archive_list_text(row, 1).
+Done.
 Let row be history_collect_one(archive_prepare(database, "SELECT COALESCE(json_group_array(json_array(current_session,source_session)),'[]') FROM (SELECT current_session,source_session FROM temp.echo_discord_memory_access ORDER BY current_session,source_session);")).
 Give back archive_list_text(row, 1).
 Done.

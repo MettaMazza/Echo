@@ -21,9 +21,13 @@ Give back agent_loop_inner_provider_gated(database, run, profile, output_reserve
 Done.
 
 To agent_loop_inner_provider_gated with database (Number), run (Text), profile (Text), output_reserve (Number), cancellation_reader (Number), read_size (Number), library (Number), service_stop (Text), and memory_gate (List) returning Text.
+Give back agent_loop_inner_provider_gated_snapshot(database, run, profile, output_reserve, cancellation_reader, read_size, library, service_stop, memory_gate, an empty list).
+Done.
+
+To agent_loop_inner_provider_gated_snapshot with database (Number), run (Text), profile (Text), output_reserve (Number), cancellation_reader (Number), read_size (Number), library (Number), service_stop (Text), memory_gate (List), and initial_access (List) returning Text.
 Let provider_config be provider_json_tokens(profile).
 Let model be provider_value(provider_config, provider_member(provider_config, 0, "model")).
-Let recall_access be an empty list.
+Let recall_access be discord_access_continuation_snapshot(initial_access).
 Let idle be channel.
 Let waits be an empty list.
 Let added be append_list(waits, idle).
@@ -82,6 +86,7 @@ Otherwise if state is "ready":
     Let rebuild be recap_rebuild_pending(database, run).
     If rebuild is "recorded", skip.
     If rebuild is "required".
+    If ptr_to_str(get_env("ECHO_WAKE_NO_COMPACT")) is "1" and string_index_of(run, "embodiment-wake:") is 0, give back "compaction-required".
     Let rebuilt be context_compact_provider(database, run, profile, output_reserve, cancellation_reader, read_size, library).
     If rebuilt is "activated", skip.
     Give back rebuilt.
@@ -95,13 +100,31 @@ Otherwise if state is "ready":
     Change model to provider_value(provider_config, provider_member(provider_config, 0, "model")).
     Let media_finished be ep_time_now_ms().
     Change recall_access to discord_access_continuation_snapshot(recall_access).
+    Let want_effort be provider_value(provider_config, provider_member(provider_config, 0, "adapter")) is "llama.cpp".
+    Let effort_async be 0.
+    Let effort_ch be channel.
+    Let effort_ack be channel.
+    If want_effort is 1.
+    Let eff_db_path be archive_main_path(database).
+    If the length of eff_db_path is greater than 0.
+    Let eff_path_copy be eff_db_path joined with "".
+    Let eff_sess_copy be archive_list_text(row, 0) joined with "".
+    Let eff_run_copy be run joined with "".
+    Change effort_async to 1.
+    Spawn agent_reasoning_effort_worker(eff_path_copy, eff_sess_copy, eff_run_copy, cancellation_reader, effort_ch, effort_ack).
+    Done.
+    Done.
     Let messages be session_messages_access_snapshot(database, archive_list_text(row, 0), run, recall_access).
-    If the length of messages is 0, give back "context-recovery-required".
     Let context_finished be ep_time_now_ms().
     Let reasoning_effort be "".
-    If provider_value(provider_config, provider_member(provider_config, 0, "adapter")) is "llama.cpp".
+    If effort_async is 1.
+    Let raw_eff be receive from effort_ch.
+    Change reasoning_effort to ptr_to_str(raw_eff) joined with "".
+    Send 1 to effort_ack.
+    Otherwise if want_effort is 1.
     Change reasoning_effort to live_observer_select_reasoning_effort(database, archive_list_text(row, 0), run, cancellation_reader).
     Done.
+    If the length of messages is 0, give back "context-recovery-required".
     Let body be session_request_body_owned_effort(database, run, model, messages, reasoning_effort).
     Let body_finished be ep_time_now_ms().
     Let request be agent_identity().
@@ -123,6 +146,7 @@ Otherwise if state is "ready":
     Done.
     Done.
     If status is "compaction-required".
+    If ptr_to_str(get_env("ECHO_WAKE_NO_COMPACT")) is "1" and string_index_of(run, "embodiment-wake:") is 0, give back "compaction-required".
     Change status to context_compact_provider(database, run, profile, output_reserve, cancellation_reader, read_size, library).
     If status is "activated".
     Change proactive_compacted to 1.
@@ -177,6 +201,10 @@ Give back agent_loop_provider_managed(database, run, profile, output_reserve, ca
 Done.
 
 To agent_loop_provider_managed with database (Number), run (Text), profile (Text), output_reserve (Number), cancellation_reader (Number), read_size (Number), and service_stop (Text) returning Text.
+Give back agent_loop_provider_managed_snapshot(database, run, profile, output_reserve, cancellation_reader, read_size, service_stop, an empty list).
+Done.
+
+To agent_loop_provider_managed_snapshot with database (Number), run (Text), profile (Text), output_reserve (Number), cancellation_reader (Number), read_size (Number), service_stop (Text), and initial_access (List) returning Text.
 Let provider_config be provider_json_tokens(profile).
 Let model be provider_value(provider_config, provider_member(provider_config, 0, "model")).
 Let existing be agent_run_read(database, run).
@@ -208,7 +236,7 @@ Spawn agent_memory_prepare_gated(memory_path, memory_run, memory_profile, output
 Otherwise.
 Let remembered be memory_prepare(database, run, effective, output_reserve, cancellation_reader, read_size).
 Done.
-Let result be agent_loop_inner_provider_gated(database, run, effective, output_reserve, cancellation_reader, read_size, library, service_stop, memory_gate).
+Let result be agent_loop_inner_provider_gated_snapshot(database, run, effective, output_reserve, cancellation_reader, read_size, library, service_stop, memory_gate, initial_access).
 Let foreground_recorded be 0.
 If result is "completed".
 Change foreground_recorded to agent_foreground_complete(database, run) is 0.
@@ -224,7 +252,7 @@ Change result to agent_loop_inner_provider_managed(database, run, effective, out
 Let recorded be agent_attempt_record(database, run, result).
 Done.
 Done.
-If autonomy_enabled(database, run) and not (result is "question-suspended").
+If autonomy_enabled(database, run) and autonomy_paused(database, run) is 0 and not (result is "question-suspended").
 Let disabled be autonomy_off(database, run, run joined with (":auto-exit:" joined with agent_identity()), "Loop stopped: " joined with result).
 If not (result is "completed" or else result is "cancelled" or else result is "service-stopped").
 Let stop_row be agent_run_read(database, run).
@@ -259,16 +287,118 @@ Let profile be provider_llama_profile(model, port).
 Give back agent_loop_provider(database, run, profile, output_reserve, cancellation_reader, read_size).
 Done.
 
+# Concurrently evaluate dynamic reasoning_effort on :8082 while session_messages
+# runs memory/QoL assembly on SQLite + :8081 + Discord REST.
+To agent_reasoning_effort_worker with db_path (Text), session (Text), run (Text), cancellation (Number), effort_ch (Number), and effort_ack (Number) returning Number.
+Let eff be "medium".
+Let db be archive_open(db_path).
+If db is not 0.
+Change eff to live_observer_select_reasoning_effort(db, session, run, cancellation).
+Let closed be sql_close(db).
+Done.
+Let eff_copy be eff joined with "".
+Send eff_copy to effort_ch.
+Let acked be receive from effort_ack.
+Give back 0.
+Done.
+
+# Preempt background post-turn automatic-memory :8080 extraction within ~150ms
+# if a new foreground Discord message arrives or is claimed. Idempotent: pending
+# sources remain archived and extract cleanly after the next idle turn.
+To agent_memory_fg_watcher with journal_path (Text), own_inbox (Text), stop_file (Text), parent_cancel (Number), done_read (Number), mem_cancel_write (Number), and watch_done (Number) returning Number.
+Let lib be ep_dlopen("/usr/lib/libSystem.B.dylib").
+Let journal be 0.
+Let own_ms be "0".
+If the length of journal_path is greater than 0 and file_exists(journal_path).
+Change journal to sql_open(journal_path).
+If journal is not 0.
+Let pj be sql_execute(journal, "PRAGMA busy_timeout=1000; PRAGMA query_only=ON;").
+Let orow be history_collect_one(checkpoint_prepare(journal, "SELECT CAST(COALESCE(received_ms,0) AS TEXT) FROM discord_inbox WHERE identity=?1 LIMIT 1;", [own_inbox])).
+If archive_list_text(orow, 0) is "found", change own_ms to archive_list_text(orow, 1).
+Done.
+Done.
+Let yielded be 0.
+Let idle be channel.
+Let waits be [idle].
+If lib is not 0.
+Repeat while 1 is 1.
+If agent_cancellation_pending(lib, done_read) is not 0, stop.
+If parent_cancel is at least 0 and agent_cancellation_pending(lib, parent_cancel) is not 0, stop.
+If the length of stop_file is greater than 0 and file_exists(stop_file), stop.
+If journal is not 0.
+Let claimed_other be history_collect_one(checkpoint_prepare(journal, "SELECT 1 FROM discord_agent_jobs WHERE state='claimed' AND inbox<>?1 LIMIT 1;", [own_inbox])).
+If archive_list_text(claimed_other, 0) is "found".
+Change yielded to 1.
+Stop.
+Done.
+Let new_inbox be history_collect_one(checkpoint_prepare(journal, "SELECT 1 FROM discord_inbox i WHERE i.kind='MESSAGE_CREATE' AND i.identity LIKE 'message:create:%' AND COALESCE(json_extract(i.payload,'$.author.bot'),0)=0 AND i.identity<>?1 AND i.received_ms>CAST(?2 AS INTEGER) AND NOT EXISTS(SELECT 1 FROM discord_agent_jobs j WHERE j.inbox=i.identity) LIMIT 1;", [own_inbox, own_ms])).
+If archive_list_text(new_inbox, 0) is "found".
+Change yielded to 1.
+Stop.
+Done.
+Done.
+Let waited be select(waits, 150).
+Done.
+Let ul be ep_dlclose(lib).
+Done.
+If journal is not 0, let cj be sql_close(journal).
+Let c1 be net_close(mem_cancel_write).
+Let c2 be net_close(done_read).
+Send yielded to watch_done.
+Give back 0.
+Done.
+
 To agent_memory_prepare_parallel with path (Text), run (Text), profile (Text), reserve (Number), cancellation (Number), read_size (Number), and completed (Number) returning Number.
+If ptr_to_str(get_env("ECHO_WAKE_SKIP_AUTO_MEMORY")) is "1" and string_index_of(run, "embodiment-wake:") is 0.
+Send 0 to completed.
+Give back 0.
+Done.
 Let database be archive_open(path).
 Let status be "archive-unavailable".
+Let fg_yielded be 0.
 If database is not 0.
-Change status to memory_prepare(database, run, profile, reserve, cancellation, read_size).
+Let use_watcher be get_argument_count() is 15 and also get_argument(13) is "--turn".
+Let w_lib be 0.
+Let mem_cancel be 0.
+Let mem_done be 0.
+Let watch_done be channel.
+Let eff_cancel be cancellation.
+If use_watcher is 1.
+Change w_lib to ep_dlopen("/usr/lib/libSystem.B.dylib").
+If w_lib is not 0.
+Change mem_cancel to socket_cancellation_create(w_lib).
+Change mem_done to socket_cancellation_create(w_lib).
+If mem_cancel is not 0 and mem_done is not 0.
+Change eff_cancel to the first item of mem_cancel.
+Let w_jpath be get_argument(3) joined with "".
+Let w_inbox be get_argument(14) joined with "".
+Let w_stop be get_argument(6) joined with "".
+Spawn agent_memory_fg_watcher(w_jpath, w_inbox, w_stop, cancellation, the first item of mem_done, the item 1 of mem_cancel, watch_done).
+Otherwise.
+If mem_cancel is not 0, let cl1 be socket_cancellation_close(mem_cancel).
+If mem_done is not 0, let cl2 be socket_cancellation_close(mem_done).
+Change mem_cancel to 0.
+Change mem_done to 0.
+Change use_watcher to 0.
+Done.
+Otherwise.
+Change use_watcher to 0.
+Done.
+Done.
+Change status to memory_prepare(database, run, profile, reserve, eff_cancel, read_size).
+If use_watcher is 1.
+Let cl_dw be net_close(the item 1 of mem_done).
+Change fg_yielded to receive from watch_done.
+Let cl_cr be net_close(the first item of mem_cancel).
+Let cl_wl be ep_dlclose(w_lib).
+Done.
 If status is "ready".
 Let indexed be memory_semantic_index(database, run).
 If indexed is not 0, change status to "semantic-index-incomplete".
 Done.
-If not (status is "ready").
+If fg_yielded is 1 and (status is "memory-generation:cancelled" or status is "memory-preflight:cancelled").
+Say "Background automatic-memory yielded cleanly for incoming foreground Discord turn.".
+Otherwise if not (status is "ready").
 Let owner be agent_run_read(database, run).
 Let payload be "{\"run_id\":" joined with (provider_quote(run) joined with (",\"status\":" joined with (provider_quote(status) joined with "}"))).
 Let recorded be archive_append(database, archive_list_text(owner, 0), "memory-failure:" joined with agent_identity(), "memory_failure", payload, "unix-ms:" joined with int_to_string(ep_time_now_ms())).

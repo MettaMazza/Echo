@@ -360,6 +360,99 @@ Done.
 Give back "continued-next-step".
 Done.
 
+# When an /auto run paused itself to submit self_improve and the release
+# activated-and-verified across reboot, atomically record autonomy_resumed_from_rsi,
+# transition completed -> ready, post a concise reboot notice, and re-enter /auto.
+To discord_rsi_followup_resume_autonomy with journal (Number), database (Number), run (Text), inbox (Text), request_event (Text), status_text (Text), and receipt_json (Text) returning Text.
+If autonomy_enabled(database, run) is 0 or not (autonomy_paused_kind(database, run) is "rsi").
+Give back "not-auto".
+Done.
+Let current be agent_run_read(database, run).
+If current is 0, give back "not-auto".
+Let session be archive_list_text(current, 0).
+If not (archive_list_text(current, 2) is "completed"), give back "waiting".
+If group_history_allows(database, session) is 0 or run_authority_allows(database, run, "user") is 0.
+Give back "not-auto".
+Done.
+Let cancel_tbl be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_cancel_requests';")).
+If archive_list_text(cancel_tbl, 0) is "found".
+Let cancelled be history_collect_one(checkpoint_prepare(database, "SELECT run FROM echo_cancel_requests WHERE run=?1;", [run])).
+If archive_list_text(cancelled, 0) is "found", give back "not-auto".
+Done.
+Let worker_check be history_collect_one(checkpoint_prepare(database, "SELECT status FROM echo_web_workers WHERE run=?1;", [run])).
+If archive_list_text(worker_check, 0) is "error", give back "waiting".
+If archive_list_text(worker_check, 0) is "found" and not (archive_list_text(worker_check, 1) is "completed" or else archive_list_text(worker_check, 1) is "launch-failed").
+Give back "waiting".
+Done.
+Let build_sha be ptr_to_str(get_env("ECHO_RUNTIME_BUILD_SHA256")).
+Let ev_base be discord_rsi_followup_evidence(database, request_event, receipt_json, status_text, 0, "rsi-auto-resume").
+If the length of ev_base is 0, give back "not-auto".
+Let checked be discord_redact_text(ev_base).
+If not (archive_list_text(checked, 0) is "ready"), give back "not-auto".
+Let redacted_evidence be archive_list_text(checked, 1).
+Let exclusive be discord_background_exclusive(database, run).
+If exclusive is less than 0, give back "waiting".
+Let held be discord_background_reserve(journal, run, inbox, exclusive).
+If held is "conversation-busy" or held is "busy".
+Give back "waiting".
+Done.
+If not (held is "reserved" or else held is "already-reserved"), give back "waiting".
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0.
+If held is "reserved", let released be discord_background_transition(journal, run, "reserved", "released", "", 0, "rsi-auto-db-busy").
+Give back "waiting".
+Done.
+Let fresh be agent_run_read(database, run).
+If fresh is 0 or not (archive_list_text(fresh, 2) is "completed") or autonomy_enabled(database, run) is 0.
+Let rolled be migration_fail(database, "run-state-changed").
+If held is "reserved", let released be discord_background_transition(journal, run, "reserved", "released", "", 0, "rsi-auto-state-changed").
+Give back "waiting".
+Done.
+Let active be history_collect_one(checkpoint_prepare(database, "SELECT COUNT(*) FROM echo_runs WHERE session=?1 AND run<>?2 AND state NOT IN ('completed','cancelled','failed');", [archive_list_text(fresh, 0), run])).
+If not (archive_list_text(active, 0) is "found") or not (archive_list_text(active, 1) is "0").
+Let rolled be migration_fail(database, "conversation-active").
+If held is "reserved", let released be discord_background_transition(journal, run, "reserved", "released", "", 0, "rsi-auto-conversation-active").
+Give back "waiting".
+Done.
+Let resume_event be request_event joined with ":rsi_followup:auto_resume".
+If archive_read_event(database, resume_event) is not 0.
+Let rolled be migration_fail(database, "already-resumed").
+Give back "resumed-autonomy".
+Done.
+Let last_event be archive_list_text(fresh, 3).
+Let goal be autonomy_goal(database, run).
+Let payload be agent_event_envelope(run, last_event) joined with (",\"rsi_request\":" joined with provider_quote(request_event)).
+Change payload to payload joined with (",\"rsi_status\":" joined with provider_quote(status_text)).
+Change payload to payload joined with (",\"live_runtime_build_sha256\":" joined with provider_quote(build_sha)).
+Change payload to payload joined with (",\"goal\":" joined with provider_quote(goal)).
+Change payload to payload joined with (",\"evidence_json\":" joined with (provider_quote(redacted_evidence) joined with "}")).
+If archive_append_pending(database, archive_list_text(fresh, 0), resume_event, "autonomy_resumed_from_rsi", payload, "unix-ms:" joined with int_to_string(ep_time_now_ms())) is not 0 or agent_run_transition(database, run, "completed", last_event, "ready", resume_event) is not 0.
+Let rolled be migration_fail(database, "write-failed").
+If held is "reserved", let released be discord_background_transition(journal, run, "reserved", "released", "", 0, "rsi-auto-write-failed").
+Give back "waiting".
+Done.
+If sql_execute(database, "COMMIT;") is not 0.
+Let rolled be migration_fail(database, "commit-failed").
+If held is "reserved", let released be discord_background_transition(journal, run, "reserved", "released", "", 0, "rsi-auto-commit-failed").
+Give back "waiting".
+Done.
+Let short_sha be build_sha.
+If the length of short_sha is greater than 12, change short_sha to ptr_to_str(substring(short_sha, 0, 12)).
+Let notice_event be request_event joined with ":rsi_followup:auto_notice".
+If archive_read_event(database, notice_event) is 0.
+Let notice_text be "RSI activated-and-verified after reboot (request `" joined with (request_event joined with ("`, live build `" joined with (short_sha joined with "`). Automatically re-entering /auto..."))).
+Let notice_payload be "{\"run_id\":" joined with provider_quote(run).
+Change notice_payload to notice_payload joined with (",\"parent_event\":" joined with provider_quote(request_event)).
+Change notice_payload to notice_payload joined with ",\"purpose\":\"rsi-auto-resume-notice\"".
+Change notice_payload to notice_payload joined with (",\"rsi_request\":" joined with provider_quote(request_event)).
+Change notice_payload to notice_payload joined with (",\"rsi_status\":" joined with provider_quote(status_text)).
+Change notice_payload to notice_payload joined with (",\"content\":" joined with (provider_quote(notice_text) joined with "}")).
+If archive_append(database, session, notice_event, "assistant_final", notice_payload, "unix-ms:" joined with int_to_string(ep_time_now_ms())) is 0.
+Let ignored be discord_agent_output_final(journal, database, inbox, run, notice_event).
+Done.
+Done.
+Give back "resumed-autonomy".
+Done.
+
 To discord_rsi_followup_body with model (Text) and evidence (Text) returning Text.
 Let identity_text be "".
 Let identity_path be ptr_to_str(get_env("ECHO_IDENTITY_FILE")).
@@ -491,12 +584,21 @@ Otherwise if cont is "waiting".
 Change outcome to "waiting".
 Change done_outcome to "waiting".
 Otherwise.
+Let auto_res be discord_rsi_followup_resume_autonomy(journal, database, run, inbox, request_event, status_text, receipt_json).
+If auto_res is "resumed-autonomy".
+Change outcome to "completed".
+Change done_outcome to "resumed-autonomy".
+Otherwise if auto_res is "waiting".
+Change outcome to "waiting".
+Change done_outcome to "waiting".
+Otherwise.
 Let generated be discord_rsi_followup_generate(database, run, request_event, receipt_json, status_text, "", profile, the first item of cancellation).
 Change outcome to archive_list_text(generated, 0).
 If outcome is "ready".
 Change outcome to discord_agent_output_final(journal, database, inbox, run, archive_list_text(generated, 1)).
 Done.
 Change done_outcome to outcome.
+Done.
 Done.
 Otherwise.
 Let fail_pol be rsi_cycle_failure_policy(database, run).
@@ -509,8 +611,17 @@ Change outcome to discord_agent_output_final(journal, database, inbox, run, arch
 Done.
 Change done_outcome to "cycle-halted:" joined with outcome.
 Otherwise.
-Let resumed be discord_rsi_followup_resume_on_failure(journal, database, run, inbox, request_event, status_text, receipt_json).
-If resumed is "resumed-for-fix".
+Let superseded be 0.
+If status_text is "candidate-preimage-mismatch".
+Let sup_row be history_collect_one(checkpoint_prepare(database, "SELECT 1 FROM echo_events e WHERE e.session=?1 AND ((e.kind='rsi_candidate_request' AND e.sequence>COALESCE((SELECT sequence FROM echo_events WHERE event=?2),0)) OR (e.kind='rsi_followup_outcome' AND json_extract(e.payload,'$.rsi_status')='activated-and-verified')) LIMIT 1;", [archive_list_text(record, 0), request_event])).
+If archive_list_text(sup_row, 0) is "found", change superseded to 1.
+Done.
+Let resumed be "superseded-duplicate".
+If superseded is 0, change resumed to discord_rsi_followup_resume_on_failure(journal, database, run, inbox, request_event, status_text, receipt_json).
+If resumed is "superseded-duplicate".
+Change outcome to "completed".
+Change done_outcome to "superseded-duplicate".
+Otherwise if resumed is "resumed-for-fix".
 Change outcome to "completed".
 Change done_outcome to "resumed-for-fix".
 Otherwise if resumed is "waiting".

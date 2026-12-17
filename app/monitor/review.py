@@ -8,6 +8,9 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import hashlib
+import http.client
+import socket
+import threading
 import itertools
 import json
 import os
@@ -24,6 +27,117 @@ FIELDS = {'title', 'severity', 'observation', 'hypothesis', 'evidence',
 MAX_REPORT_BYTES = 24000
 MAX_EVIDENCE_BYTES = 96000
 MAX_FIELD_CHARS = 3000
+
+
+class ForegroundPreempted(Exception):
+    """Raised when foreground activity arrives and background review yields :8080."""
+
+
+def _request_completion(port, body, preemption_check=None):
+    if preemption_check is None:
+        request = urllib.request.Request(
+            f'http://127.0.0.1:{port}/v1/chat/completions',
+            data=json.dumps(body).encode(),
+            headers={'Content-Type': 'application/json'},
+        )
+        with urllib.request.urlopen(request, timeout=300) as response:
+            data = response.read(262145)
+        if len(data) > 262144:
+            raise ValueError('oversize model response')
+        return json.loads(data)
+    if preemption_check():
+        raise ForegroundPreempted('foreground active before launch')
+    stream_body = dict(body, stream=True)
+    payload = json.dumps(stream_body).encode()
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=300)
+    done = threading.Event()
+    preempted = threading.Event()
+
+    def _abort_socket():
+        sock = getattr(conn, 'sock', None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _watchdog():
+        while not done.wait(0.4):
+            try:
+                should_yield = bool(preemption_check())
+            except Exception:
+                should_yield = True
+            if should_yield:
+                preempted.set()
+                _abort_socket()
+                return
+
+    watcher = threading.Thread(target=_watchdog, daemon=True)
+    try:
+        conn.connect()
+        watcher.start()
+        if preempted.is_set() or preemption_check():
+            preempted.set()
+            _abort_socket()
+            raise ForegroundPreempted('foreground active before request')
+        conn.request('POST', '/v1/chat/completions', body=payload,
+                     headers={'Content-Type': 'application/json'})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            raise RuntimeError(f'model server returned HTTP {resp.status}')
+        chunks = []
+        content_bytes = 0
+        finish_reason = None
+        while True:
+            raw_line = resp.fp.readline()
+            if not raw_line:
+                break
+            if preempted.is_set():
+                raise ForegroundPreempted('foreground active during stream')
+            line = raw_line.decode('utf-8', 'replace').strip()
+            if not line.startswith('data:'):
+                continue
+            data_str = line[5:].strip()
+            if data_str == '[DONE]':
+                break
+            try:
+                evt = json.loads(data_str)
+            except ValueError:
+                continue
+            choices = evt.get('choices') or []
+            if not choices:
+                continue
+            c0 = choices[0]
+            if c0.get('finish_reason') is not None:
+                finish_reason = c0.get('finish_reason')
+            delta = c0.get('delta') or {}
+            piece = delta.get('content')
+            if isinstance(piece, str) and piece:
+                content_bytes += len(piece.encode('utf-8'))
+                if content_bytes > 262144:
+                    raise ValueError('oversize model response')
+                chunks.append(piece)
+        if preempted.is_set():
+            raise ForegroundPreempted('foreground active at stream end')
+        return {'choices': [{'finish_reason': finish_reason, 'message': {'content': ''.join(chunks)}}]}
+    except ForegroundPreempted:
+        raise
+    except Exception:
+        if preempted.is_set():
+            raise ForegroundPreempted('foreground active aborted socket') from None
+        raise
+    finally:
+        done.set()
+        if watcher.is_alive():
+            watcher.join(timeout=2.0)
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def unique_object(pairs):
@@ -281,7 +395,7 @@ def redact(value, secrets):
     return value
 
 
-def review(bridge, archive, run, after, port, secret_files, report_dir):
+def review(bridge, archive, run, after, port, secret_files, report_dir, preemption_check=None):
     scope = bridge_call(bridge, archive, 'scope', run)
     if scope.get('status') != 'authorized':
         raise PermissionError('source authority unavailable')
@@ -300,14 +414,7 @@ def review(bridge, archive, run, after, port, secret_files, report_dir):
                 response_format={"type": "json_object"},
                 messages=[dict(role='system', content=prompt),
                           dict(role='user', content=json.dumps(clean, ensure_ascii=False))])
-    request = urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions',
-                                     data=json.dumps(body).encode(),
-                                     headers={'Content-Type': 'application/json'})
-    with urllib.request.urlopen(request, timeout=300) as response:
-        data = response.read(262145)
-    if len(data) > 262144:
-        raise ValueError('oversize model response')
-    result = json.loads(data)
+    result = _request_completion(port, body, preemption_check=preemption_check)
     choice = result['choices'][0]
     if choice.get('finish_reason') != 'stop':
         raise ValueError('incomplete model review')
