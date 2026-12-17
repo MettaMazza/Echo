@@ -1,8 +1,12 @@
 # Current deployed build — 17 December 2026
 
-The installed release is **`echo-rsi-autoheal-v4c71-20261217`** (compiled with and pinned to Ernos **Fluid Prose v1.1**, upstream `c57d9c7`, with both `epc` and `ernos` installed across both the host RSI runtime and sandboxed workspace execution runtime, and the entire Echo Ernos codebase in plain-English Fluid Prose, paired with the live self-monitor worker synced in `app/monitor/` & `tools/monitor/`). This publication reconciles the public repository's `app/`, `engine/`, and `tests/` source trees, `tools/monitor/`, and `tools/operations/` helpers with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
+The installed release is **`echo-rsi-autoheal-v4c72b-20261217`** (compiled with and pinned to Ernos **Fluid Prose v1.1**, upstream `c57d9c7`, with both `epc` and `ernos` installed across both the host RSI runtime and sandboxed workspace execution runtime, and the entire Echo Ernos codebase in plain-English Fluid Prose, paired with the live self-monitor worker synced in `app/monitor/` & `tools/monitor/`). This publication reconciles the public repository's `app/`, `engine/`, and `tests/` source trees, `tools/monitor/`, and `tools/operations/` helpers with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
 
 ## What is deployed
+
+- **Substack Inbox Sort, Publication Archive Listing & Comment Edit/Delete (`v4c72`):**
+  - Fixed Substack bridge Inbox ordering (`fetchSubscribedInboxInternal` & `feed(tab='inbox')`) to sort newest-first (Substack `/api/v1/inbox/top` returns ascending oldest-first) and raised passive Substack brief capacity to 2,400 bytes with clean line-boundary trimming and `YYYY-MM-DD HH:MMZ` timestamps so newest subscribed posts and URLs are never dropped or chopped mid-URL.
+  - Added `list_posts` (and `feed(tab='posts')`) querying publication archives (`/api/v1/archive?sort=new`), expanded `read_post` comment previews to 2,000 chars and `read_thread` to accept `post_id`/`post_url`, and added live-verified `edit_comment` (`PATCH /api/v1/comment/:id`) and `delete_comment` (`DELETE /api/v1/comment/:id`) across the bridge, `substack_tools.ep`, and `system_awareness.ep`.
 
 - **Comprehensive First-Party Security & Reliability Hardening (`v4c71`):**
   - **Embodiment & Skin Tool Fix:** Allowlisted `/v1/minecraft/skin_create` in `local_embodiment_request`, blocked caller-supplied `_`-prefixed key smuggling and `{ }` splicing in `embodiment_envelope`, added token-validated `embodiment_inject_audience`, and enforced trailing-`/` root normalization & strict relative-segment checks.
