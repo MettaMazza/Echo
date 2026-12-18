@@ -1,0 +1,96 @@
+Use "../../app/agent/generation".
+Use "../../app/agent/tool_dispatch".
+Use "../../app/tools/sft_tools".
+Use "../../app/web/run_store".
+
+# Regression test for v4c76:
+# 1. Free /auto (autonomy_enabled=1, goal="") unlocks task_checklist:
+#    - autonomy_free_mode == 1
+#    - agent_pending_checklist_continuation == 0 even when checklist is pending
+#    - agent_direct_lookup stays 1 and tool_dispatch does NOT block with
+#      "task-complete-return-result" when checklist reaches complete.
+# 2. Assigned /auto <goal> (autonomy_enabled=1, goal != "") AND regular
+#    foreground runs (autonomy_enabled=0) keep BOTH guards 100% enforced:
+#    - autonomy_free_mode == 0
+#    - agent_pending_checklist_continuation == 1 when checklist is pending
+#    - agent_direct_lookup == 0 and tool_dispatch returns
+#      "task-complete-return-result" when checklist reaches complete.
+# 3. Trimmed SFT schema & balanced /auto prompt sanity checks.
+To make_complete_checklist with database (Number) and run (Text) returning Number.
+Let pending be "{\"items\":[{\"id\":\"a\",\"requirement\":\"Item A\",\"status\":\"pending\",\"evidence\":\"\"}]}".
+If (task_checklist_save(database, run, "cl-start", pending) contains "saved") is 0, give back 1.
+Let done_up be "{\"updates\":[{\"id\":\"a\",\"status\":\"done\",\"evidence\":\"Verified A\"}]}".
+If (task_checklist_save(database, run, "cl-done", done_up) contains "saved") is 0, give back 2.
+If not (task_checklist_state(database, run) is "complete"), give back 3.
+Give back 0.
+Done.
+
+To test_dispatch_complete with database (Number), session (Text), run (Text), call_id (Text) returning Text.
+Let req_ev be run joined with (":call:" joined with call_id).
+Let payload be "{\"run_id\":" joined with (provider_quote(run) joined with (",\"call_id\":" joined with (provider_quote(call_id) joined with ",\"name\":\"tool_search\",\"arguments\":\"{\\\"query\\\":\\\"sft\\\",\\\"after\\\":0,\\\"catalog_digest\\\":\\\"\\\"}\"}"))) .
+If archive_append(database, session, req_ev, "tool_call", payload, "unix-ms:5000") is not 0, give back "err-append".
+If tool_ledger_queue(database, run, call_id, session, req_ev) is not 0, give back "err-queue".
+If sql_execute(database, "UPDATE echo_runs SET state='tools',last_event='" joined with (req_ev joined with ("' WHERE run='" joined with (run joined with "';")))) is not 0, give back "err-run".
+If agent_tool_step(database, run) is not 0, give back "err-dispatch".
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT payload FROM echo_events WHERE session=?1 AND kind='tool_result' AND json_extract(payload,'$.call_id')=?2 ORDER BY sequence DESC LIMIT 1;", [session, call_id])).
+If not (archive_list_text(row, 0) is "found"), give back "err-result".
+Give back archive_list_text(row, 1).
+Done.
+
+To start returning Number.
+If get_argument_count() is not 2 or file_exists(get_argument(1)), give back 1.
+Let db be archive_open(get_argument(1)).
+If db is 0 or web_run_schema(db) is not 0 or not (delegation_schema(db) is "applied"), give back 2.
+If web_pairing_invite(db, "inv") is not 0 or web_device_pair(db, "inv", "owner", "Owner", "sec") is not 0, give back 3.
+
+# Case 1: Foreground user run (autonomy_enabled=0) -> checklist strictly enforced
+Let fg be web_submit_owned(db, "owner", "fg-run", "", "Do item A.").
+If not (archive_list_text(fg, 0) is "accepted"), give back 4.
+Let fg_sess be archive_list_text(fg, 1).
+If autonomy_free_mode(db, "fg-run") is not 0, give back 5.
+Let pend be "{\"items\":[{\"id\":\"a\",\"requirement\":\"Item A\",\"status\":\"pending\",\"evidence\":\"\"}]}".
+If (task_checklist_save(db, "fg-run", "p1", pend) contains "saved") is 0, give back 6.
+If agent_pending_checklist_continuation(db, "fg-run") is not 1, give back 7.
+If make_complete_checklist(db, "fg-run") is not 0, give back 8.
+If agent_direct_lookup(db, "fg-run", "tool_search", "{\"query\":\"sft\",\"after\":0,\"catalog_digest\":\"\"}") is not 0, give back 9.
+Let fg_res be test_dispatch_complete(db, fg_sess, "fg-run", "c-fg").
+If (fg_res contains "task-complete-return-result") is 0, give back 10.
+
+# Case 2: Assigned /auto <goal> (autonomy_enabled=1, goal != "") -> checklist strictly enforced
+Let ag be web_submit_owned(db, "owner", "goal-auto", "", "/auto Finish item A").
+If not (archive_list_text(ag, 0) is "accepted"), give back 11.
+Let ag_sess be archive_list_text(ag, 1).
+If sql_execute(db, "BEGIN IMMEDIATE;") is not 0 or autonomy_record_details_pending(db, "goal-auto", "goal-auto:on", 1, "goal test", "Finish item A") is not 0 or sql_execute(db, "COMMIT;") is not 0, give back 12.
+If autonomy_free_mode(db, "goal-auto") is not 0, give back 13.
+If (task_checklist_save(db, "goal-auto", "p2", pend) contains "saved") is 0, give back 14.
+If agent_pending_checklist_continuation(db, "goal-auto") is not 1, give back 15.
+If make_complete_checklist(db, "goal-auto") is not 0, give back 16.
+If agent_direct_lookup(db, "goal-auto", "tool_search", "{\"query\":\"sft\",\"after\":0,\"catalog_digest\":\"\"}") is not 0, give back 17.
+Let ag_res be test_dispatch_complete(db, ag_sess, "goal-auto", "c-ag").
+If (ag_res contains "task-complete-return-result") is 0, give back 18.
+
+# Case 3: Free /auto (autonomy_enabled=1, goal == "") -> checklist UNLOCKED
+Let fa be web_submit_owned(db, "owner", "free-auto", "", "/auto").
+If not (archive_list_text(fa, 0) is "accepted"), give back 19.
+Let fa_sess be archive_list_text(fa, 1).
+If sql_execute(db, "BEGIN IMMEDIATE;") is not 0 or autonomy_record_details_pending(db, "free-auto", "free-auto:on", 1, "free auto test", "") is not 0 or sql_execute(db, "COMMIT;") is not 0, give back 20.
+If autonomy_free_mode(db, "free-auto") is not 1, give back 21.
+If (task_checklist_save(db, "free-auto", "p3", pend) contains "saved") is 0, give back 22.
+If agent_pending_checklist_continuation(db, "free-auto") is not 0, give back 23.
+If make_complete_checklist(db, "free-auto") is not 0, give back 24.
+If agent_direct_lookup(db, "free-auto", "tool_search", "{\"query\":\"sft\",\"after\":0,\"catalog_digest\":\"\"}") is not 1, give back 25.
+Let fa_res be test_dispatch_complete(db, fa_sess, "free-auto", "c-fa").
+If (fa_res contains "task-complete-return-result") is not 0, give back 26.
+If (fa_res contains "catalog_digest") is 0, give back 27.
+
+# Case 4: Balanced /auto prompt & trimmed SFT schema checks
+Let ap be autonomy_prompt().
+If (ap contains "bookmark an in-progress proof") is 0, give back 28.
+Let ss be sft_tool_schemas().
+If the length of ss is greater than 12000, give back 29.
+If (ss contains "\"sft_lean_prove\"") is 0 or (ss contains "lab_guide") is 0, give back 30.
+
+Let c be sql_close(db).
+Say "PASS: v4c76 free-/auto checklist unlock verified (free /auto unlocked; foreground + /auto <goal> strictly enforced; balanced /auto prompt + trimmed SFT schema verified).".
+Give back 0.
+Done.
