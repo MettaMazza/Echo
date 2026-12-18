@@ -1,8 +1,13 @@
 # Current deployed build — 17 December 2026
 
-The installed release is **`echo-rsi-autoheal-v4c73-20261217`** (compiled with and pinned to Ernos **Fluid Prose v1.1**, upstream `c57d9c7`, with both `epc` and `ernos` installed across both the host RSI runtime and sandboxed workspace execution runtime, and the entire Echo Ernos codebase in plain-English Fluid Prose, paired with the live self-monitor worker synced in `app/monitor/` & `tools/monitor/`). This publication reconciles the public repository's `app/`, `engine/`, and `tests/` source trees, `tools/monitor/`, and `tools/operations/` helpers with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
+The installed release is **`echo-rsi-autoheal-v4c74-20261218`** (compiled with and pinned to Ernos **Fluid Prose v1.1**, upstream `c57d9c7`, with both `epc` and `ernos` installed across both the host RSI runtime and sandboxed workspace execution runtime, and the entire Echo Ernos codebase in plain-English Fluid Prose, paired with the live self-monitor worker synced in `app/monitor/` & `tools/monitor/`). This publication reconciles the public repository's `app/`, `engine/`, and `tests/` source trees, `tools/monitor/`, and `tools/operations/` helpers with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
 
 ## What is deployed
+
+- **Discord Gateway Reconnect `GUILD_CREATE` Effective-Role Barrier Fix & Preflight Cancellation (`v4c74`):**
+  - Fixed `app/discord/gateway_roles.ep`, `app/discord/run_barrier.ep`, and `app/discord/turn_guard.ep` so a routine Discord Gateway reconnect `GUILD_CREATE` is compared against the effective guild role-permission state (latest prior `GUILD_CREATE` replayed with intervening `GUILD_ROLE_CREATE`/`GUILD_ROLE_UPDATE`/`GUILD_ROLE_DELETE` deltas) rather than only the raw prior `GUILD_CREATE` snapshot. Eliminates false `source-or-audience-barrier` cancellations of `/auto` and active runs on reconnect after earlier role changes while keeping all unannounced role/permission changes and `GUILD_DELETE`/`GUILD_UPDATE` strictly fail-closed.
+  - Fixed `app/providers/llama_preflight.ep` to return `cancelled` immediately when the cancellation pipe fires instead of misreporting `discovery-failed` and retrying 4 times.
+  - Added verified `--resume-autonomy-false-barrier` operator recovery to `app/discord_retry_cancelled.ep` (and clean recovery rendering in `app/agent/run_messages.ep`) preserving archive hash chains and full live barrier/access checks.
 
 - **Observer `ambiguity_spiral` Narrowing & Single-Turn Cap (`v4c73`):**
   - Narrowed rule 11 (`ambiguity_spiral`) in `app/agent/live_observer.ep` so mid-turn thinking checks never interrupt Echo while locating a named blog post, URL, comment, file, repo, or resource, working around a tool limitation, or choosing tool/API fallbacks.
