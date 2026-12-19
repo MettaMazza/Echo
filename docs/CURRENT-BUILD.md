@@ -1,10 +1,10 @@
 # Current deployed build — 17 December 2026
 
-The installed release is **`echo-rsi-autoheal-v4c80-20261219`** (compiled with and pinned to Ernos **Fluid Prose v1.1**, upstream `c57d9c7`, with both `epc` and `ernos` installed across both the host RSI runtime and sandboxed workspace execution runtime, and the entire Echo Ernos codebase in plain-English Fluid Prose, paired with the live self-monitor worker synced in `app/monitor/` & `tools/monitor/`). This publication reconciles the public repository's `app/`, `engine/`, and `tests/` source trees, `tools/monitor/`, and `tools/operations/` helpers with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
+The installed release is **`echo-rsi-autoheal-v4c81-20261219`** (compiled with and pinned to Ernos **Fluid Prose v1.1**, upstream `c57d9c7`, with both `epc` and `ernos` installed across both the host RSI runtime and sandboxed workspace execution runtime, and the entire Echo Ernos codebase in plain-English Fluid Prose, paired with the live self-monitor worker synced in `app/monitor/` & `tools/monitor/`). This publication reconciles the public repository's `app/`, `engine/`, and `tests/` source trees, `tools/monitor/`, and `tools/operations/` helpers with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
 
 ## What is deployed
 
-- **Live Host IANA Timezone Awareness (`v4c81` — compiled, natively tested, staged for next idle restart):**
+- **Live Host IANA Timezone Awareness (`v4c81`):**
   - Added dynamic `/etc/localtime` IANA timezone resolution (`echo_clock_iana_timezone`, `echo_clock_local_display`) in `app/context/clock.ep` and wired it into `CURRENT RUNTIME TIME` (`app/context/temporal.ep`), `Turn admitted:` (`app/agent/run_messages.ep`), and `echo_clock_observation` so Echo always sees the host's live local time and IANA timezone (e.g. `Europe/London` GMT/BST) instead of bare UTC.
   - Clarified in `app/context/system_awareness.ep` rule 6 that host local timezone is Maria's default local timezone for unqualified wall-clock times so Echo never asks for timezone confirmation; verified by native regression `tests/providers/test_v4c81_host_timezone.ep`.
 
