@@ -1,23 +1,32 @@
 Use "web/run_store".
 Use "agent/runner".
+Use "interaction/autonomy".
 
-# Watch Discord journal + Web DB every 100ms during a direct embodiment wake so
-# any arriving foreground Discord/Web human message immediately closes the
-# cancellation pipe and aborts in-flight :8080 Metal streaming within ~150ms.
-To embodiment_wake_fg_monitor with journal_path (Text), web_db_path (Text), stop_file (Text), stop_reader (Number), cancellation_writer (Number), and completed (Number) returning Number.
+# Watch Discord journal + Web DB (for embodiment wakes) OR echo_cancel_requests
+# (for flow/auto wakes) every 100ms so foreground preemption or explicit /stop /
+# /auto off immediately closes the cancellation pipe and aborts in-flight :8080
+# Metal streaming within ~150ms.
+To embodiment_wake_fg_monitor with journal_path (Text), web_db_path (Text), agent_db_path (Text), wake_id (Text), flow_mode (Number), stop_file (Text), stop_reader (Number), cancellation_writer (Number), and completed (Number) returning Number.
 Let library be ep_dlopen("/usr/lib/libSystem.B.dylib").
 Let journal be 0.
-If the length of journal_path is greater than 0 and file_exists(journal_path).
+If flow_mode is 0 and the length of journal_path is greater than 0 and file_exists(journal_path).
 Change journal to sql_open(journal_path).
 If journal is not 0.
 Let pj be sql_execute(journal, "PRAGMA busy_timeout=1000; PRAGMA query_only=ON;").
 Done.
 Done.
 Let web_db be 0.
-If the length of web_db_path is greater than 0 and file_exists(web_db_path).
+If flow_mode is 0 and the length of web_db_path is greater than 0 and file_exists(web_db_path).
 Change web_db to sql_open(web_db_path).
 If web_db is not 0.
 Let pw be sql_execute(web_db, "PRAGMA busy_timeout=1000; PRAGMA query_only=ON;").
+Done.
+Done.
+Let agent_db be 0.
+If flow_mode is 1 and the length of agent_db_path is greater than 0 and file_exists(agent_db_path).
+Change agent_db to sql_open(agent_db_path).
+If agent_db is not 0.
+Let pa be sql_execute(agent_db, "PRAGMA busy_timeout=1000; PRAGMA query_only=ON;").
 Done.
 Done.
 Let idle be channel.
@@ -32,14 +41,24 @@ If the length of stop_file is greater than 0 and file_exists(stop_file).
 Change reason to "service-stop".
 Stop.
 Done.
-If journal is not 0.
+If flow_mode is 1 and agent_db is not 0 and the length of wake_id is greater than 0.
+Let ct be history_collect_one(archive_prepare(agent_db, "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_cancel_requests';")).
+If archive_list_text(ct, 0) is "found".
+Let cr be history_collect_one(checkpoint_prepare(agent_db, "SELECT 1 FROM echo_cancel_requests WHERE run=?1 LIMIT 1;", [wake_id])).
+If archive_list_text(cr, 0) is "found".
+Change reason to "explicit-cancellation-request".
+Stop.
+Done.
+Done.
+Done.
+If flow_mode is 0 and journal is not 0.
 Let dj be history_collect_one(archive_prepare(journal, "SELECT 1 FROM discord_agent_jobs WHERE state='claimed' LIMIT 1;")).
 If archive_list_text(dj, 0) is "found".
 Change reason to "discord-foreground-active".
 Stop.
 Done.
 Done.
-If web_db is not 0.
+If flow_mode is 0 and web_db is not 0.
 Let wj be history_collect_one(archive_prepare(web_db, "SELECT 1 FROM echo_runs WHERE run NOT LIKE 'embodiment-wake:%' AND state IN ('ready','generating','tools','waiting') LIMIT 1;")).
 If archive_list_text(wj, 0) is "found".
 Change reason to "web-foreground-active".
@@ -50,6 +69,7 @@ Let waited be select(waits, 100).
 Done.
 If journal is not 0, let cj be sql_close(journal).
 If web_db is not 0, let cw be sql_close(web_db).
+If agent_db is not 0, let ca be sql_close(agent_db).
 If library is not 0, let cl be ep_dlclose(library).
 Let cs be net_close(stop_reader).
 Let cc be net_close(cancellation_writer).
@@ -72,6 +92,10 @@ Change web_db_path to "/Users/Shared/EchoData/mlx-browser-001.sqlite".
 Done.
 Let model_path be ptr_to_str(get_env("ECHO_WAKE_MODEL")).
 Let model_port be 8080.
+Let flow_mode be ptr_to_str(get_env("ECHO_WAKE_FLOW_MODE")) is "1".
+Let auto_mode be ptr_to_str(get_env("ECHO_WAKE_AUTO_MODE")) is "1".
+Let resume_run be ptr_to_str(get_env("ECHO_WAKE_RESUME_RUN")) is "1".
+Let auto_goal be ptr_to_str(get_env("ECHO_WAKE_AUTO_GOAL")).
 
 If argc is 16 and get_argument(13) is "--job".
 Let keep_curl be ep_dlopen(get_argument(1)).
@@ -96,7 +120,7 @@ Say "{\"status\":\"invalid-arguments\"}".
 Give back 2.
 Done.
 
-If the length of db_path is 0 or the length of device is 0 or the length of session is 0 or the length of wake_id is 0 or the length of prompt is 0.
+If the length of db_path is 0 or the length of device is 0 or the length of session is 0 or the length of wake_id is 0 or (resume_run is 0 and the length of prompt is 0).
 Say "{\"status\":\"invalid-arguments\"}".
 Give back 2.
 Done.
@@ -125,6 +149,41 @@ Let c be sql_close(db).
 Say "{\"status\":\"admin-required\"}".
 Give back 7.
 Done.
+
+If resume_run is 1.
+Let existing_run be agent_run_read(db, wake_id).
+If existing_run is 0 or not (archive_list_text(existing_run, 0) is session).
+Let c be sql_close(db).
+Say "{\"status\":\"resume-run-not-found\"}".
+Give back 14.
+Done.
+Let existing_state be archive_list_text(existing_run, 2).
+If not (existing_state is "ready" or else existing_state is "tools").
+Let c be sql_close(db).
+Say "{\"status\":\"resume-run-not-ready\",\"state\":" joined with (provider_quote(existing_state) joined with "}").
+Give back 0.
+Done.
+If run_authority_allows(db, wake_id, "admin") is 0.
+Let c be sql_close(db).
+Say "{\"status\":\"resume-not-authorized\"}".
+Give back 7.
+Done.
+Let other_busy be history_collect_one(checkpoint_prepare(db, "SELECT run FROM echo_runs WHERE session=?1 AND run<>?2 AND state IN ('ready','generating','tools','waiting') LIMIT 1;", [session, wake_id])).
+If archive_list_text(other_busy, 0) is "found".
+Let c be sql_close(db).
+Say "{\"status\":\"session-busy\",\"run\":" joined with (provider_quote(archive_list_text(other_busy, 1)) joined with "}").
+Give back 0.
+Done.
+Otherwise.
+If auto_mode is 1.
+Let owned_auto be autonomy_owned_runs(db, device).
+If owned_auto is not 0 and the length of owned_auto is greater than 0.
+Let active_auto be archive_list_text(owned_auto, 0).
+Let c be sql_close(db).
+Say "{\"status\":\"autonomy-already-running\",\"mode\":\"auto\",\"run\":" joined with (provider_quote(active_auto) joined with "}").
+Give back 0.
+Done.
+Done.
 Let busy be history_collect_one(checkpoint_prepare(db, "SELECT run FROM echo_runs WHERE session=?1 AND state IN ('ready','generating','tools','waiting') LIMIT 1;", [session])).
 If archive_list_text(busy, 0) is "found".
 Let c be sql_close(db).
@@ -132,7 +191,7 @@ Say "{\"status\":\"session-busy\",\"run\":" joined with (provider_quote(archive_
 Give back 0.
 Done.
 
-If web_device_session_allowed(db, device, session) is 1.
+If web_device_session_allowed(db, device, session) is 1 and auto_mode is 0.
 Let res be web_submit_owned(db, device, wake_id, session, prompt).
 Let status be archive_list_text(res, 0).
 Let out_sess be archive_list_text(res, 1).
@@ -168,11 +227,20 @@ Say "{\"status\":\"run-create-failed\"}".
 Give back 11.
 Done.
 Let cp_rec be archive_finish(checkpoint_prepare(db, "INSERT OR IGNORE INTO echo_group_run_recipients(run,principal) SELECT ?1,principal FROM echo_group_run_recipients WHERE run=(SELECT run FROM echo_runs WHERE session=?2 AND run<>?1 ORDER BY rowid DESC LIMIT 1);", [wake_id, session]), 101).
+If auto_mode is 1.
+If autonomy_record_details_pending(db, wake_id, wake_id joined with ":auto-enable", 1, "Scheduled/Flow autonomy wake", auto_goal) is not 0.
+Let rb be sql_execute(db, "ROLLBACK;").
+Let c be sql_close(db).
+Say "{\"status\":\"autonomy-enable-failed\"}".
+Give back 13.
+Done.
+Done.
 If sql_execute(db, "COMMIT;") is not 0.
 Let rb be sql_execute(db, "ROLLBACK;").
 Let c be sql_close(db).
 Say "{\"status\":\"commit-failed\"}".
 Give back 12.
+Done.
 Done.
 
 If the length of model_path is 0, change model_path to "/PATH/TO/USER/EchoModels/Qwen3.8-Flash-Next-Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf".
@@ -180,7 +248,7 @@ Let profile be provider_llama_profile(model_path, model_port).
 Let outcome be "".
 Let ran_with_mon be 0.
 Let disable_mon be ptr_to_str(get_env("ECHO_WAKE_DISABLE_FG_MONITOR")) is "1".
-If disable_mon is 0 and (the length of journal_path is greater than 0 or the length of stop_file is greater than 0).
+If disable_mon is 0 and (flow_mode is 1 or the length of journal_path is greater than 0 or the length of stop_file is greater than 0).
 Let syslib be ep_dlopen("/usr/lib/libSystem.B.dylib").
 If syslib is not 0.
 Let cancellation be socket_cancellation_create(syslib).
@@ -189,8 +257,10 @@ If cancellation is not 0 and stop_pipe is not 0.
 Let mon_done be channel.
 Let mon_j be journal_path joined with "".
 Let mon_w be web_db_path joined with "".
+Let mon_a be db_path joined with "".
+Let mon_id be wake_id joined with "".
 Let mon_s be stop_file joined with "".
-Spawn embodiment_wake_fg_monitor(mon_j, mon_w, mon_s, the first item of stop_pipe, the item 1 of cancellation, mon_done).
+Spawn embodiment_wake_fg_monitor(mon_j, mon_w, mon_a, mon_id, flow_mode, mon_s, the first item of stop_pipe, the item 1 of cancellation, mon_done).
 Change outcome to agent_loop_provider_managed(db, wake_id, profile, 4096, the first item of cancellation, 65536, stop_file).
 Let cs_w be net_close(the item 1 of stop_pipe).
 Let mon_reason be receive from mon_done.
@@ -208,6 +278,9 @@ If ran_with_mon is 0.
 Change outcome to agent_loop_provider_managed(db, wake_id, profile, 4096, -1, 65536, stop_file).
 Done.
 Let c be sql_close(db).
-Say "{\"status\":\"accepted\",\"mode\":\"direct\",\"session\":" joined with (provider_quote(session) joined with (",\"run\":" joined with (provider_quote(wake_id) joined with (",\"outcome\":" joined with (provider_quote(outcome) joined with "}"))))).
+Let mode_label be "direct".
+If flow_mode is 1 and auto_mode is 1, change mode_label to "flow-auto".
+Otherwise if flow_mode is 1, change mode_label to "flow-wake".
+Say "{\"status\":\"accepted\",\"mode\":" joined with (provider_quote(mode_label) joined with (",\"session\":" joined with (provider_quote(session) joined with (",\"run\":" joined with (provider_quote(wake_id) joined with (",\"outcome\":" joined with (provider_quote(outcome) joined with "}"))))))).
 Give back 0.
 Done.
