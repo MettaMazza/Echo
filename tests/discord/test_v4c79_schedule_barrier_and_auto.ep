@@ -1,0 +1,105 @@
+Use "../../app/discord/background_store".
+Use "../../app/discord/run_barrier".
+
+To start returning Number.
+If get_argument_count() is 3 and get_argument(1) is "--probe-live".
+Let live_j be sql_open(get_argument(2)).
+If live_j is 0, give back 90.
+If sql_execute(live_j, "PRAGMA busy_timeout=5000; PRAGMA query_only=ON;") is not 0.
+Let c0 be sql_close(live_j).
+Give back 91.
+Done.
+Let msg be "1582881787552735243".
+Let inbox be "message:create:" joined with msg.
+Let orig be history_collect_one(checkpoint_prepare(live_j, "SELECT rowid,json_extract(payload,'$.channel_id'),json_extract(payload,'$.guild_id') FROM discord_inbox WHERE identity=?1;", [inbox])).
+If not (archive_list_text(orig, 0) is "found").
+Let c1 be sql_close(live_j).
+Give back 92.
+Done.
+Let stale_cursor be http_decimal(archive_list_text(orig, 1)).
+Let room be archive_list_text(orig, 2).
+Let guild be archive_list_text(orig, 3).
+Let stale_b be discord_run_barrier(live_j, inbox, stale_cursor, msg, room, guild).
+Let wm_row be history_collect_one(archive_prepare(live_j, "SELECT COALESCE(MAX(rowid),0) FROM discord_inbox;")).
+If not (archive_list_text(wm_row, 0) is "found").
+Let c2 be sql_close(live_j).
+Give back 93.
+Done.
+Let fresh_cursor be http_decimal(archive_list_text(wm_row, 1)).
+Let fresh_b be discord_run_barrier(live_j, inbox, fresh_cursor, msg, room, guild).
+Let c3 be sql_close(live_j).
+If not (stale_b is 1) or not (fresh_b is 0).
+Say "LIVE_PROBE_MISMATCH stale=" joined with (int_to_string(stale_b) joined with (" fresh=" joined with int_to_string(fresh_b))).
+Give back 94.
+Done.
+Say "LIVE_PROBE_OK stale_cursor_blocked=1 fresh_watermark_allowed=0 msg=" joined with msg.
+Give back 0.
+Done.
+
+If get_argument_count() is not 2 or file_exists(get_argument(1)).
+Give back 1.
+Done.
+Let journal be discord_store_open(get_argument(1), "900").
+If journal is 0 or discord_worker_schema(journal) is not 0.
+Give back 2.
+Done.
+
+# 1. Record original schedule message (cursor=1), an /auto interaction in same (channel=300, actor=400), and its anchor.
+Let msg_src be "{\"id\":\"100\",\"channel_id\":\"300\",\"guild_id\":\"200\",\"type\":0,\"author\":{\"id\":\"400\"},\"mentions\":[{\"id\":\"900\"}],\"content\":\"Daily 9:55 cron\"}".
+If not (discord_inbox_record(journal, "message:create:100", "MESSAGE_CREATE", msg_src) is "recorded"), give back 3.
+Let auto_src be "{\"id\":\"701\",\"channel_id\":\"300\",\"guild_id\":\"200\",\"type\":2,\"member\":{\"user\":{\"id\":\"400\"}},\"data\":{\"name\":\"auto\"}}".
+If not (discord_inbox_record(journal, "interaction:701", "INTERACTION_CREATE", auto_src) is "recorded"), give back 4.
+Let anchor_body be "{\"id\":\"801\",\"channel_id\":\"300\",\"flags\":0,\"content\":\"Autonomy started\"}".
+If discord_command_anchor_schema(journal) is not 0, give back 5.
+Let akeys be ["interaction:701", "801", "900", "400", "200", "300", ep_sha256(auto_src), ep_sha256(anchor_body), "Autonomy started", anchor_body].
+If archive_finish(checkpoint_prepare(journal, "INSERT INTO discord_command_anchors VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10);", akeys), 101) is not 0, give back 5.
+
+# 2. Reserve /auto as exclusive=1 and transition to running (simulates active overnight /auto).
+Let r6 be discord_background_reserve(journal, "discord-command:interaction:701", "interaction:701", 1).
+If not (r6 is "reserved").
+Say "FAIL_R6=" joined with r6.
+Give back 6.
+Done.
+If not (discord_background_transition(journal, "discord-command:interaction:701", "reserved", "running", "auto-worker", 1234, "running auto") is "recorded"), give back 7.
+
+# 3. A scheduled occurrence in the same (channel=300, actor=400) MUST NOT be blocked by active /auto!
+Let sched_run be "discord-message:100:schedule:daily:due:2000".
+If not (discord_background_reserve(journal, sched_run, "message:create:100", 1) is "reserved"), give back 8.
+
+# 4. A non-scheduled exclusive background run in the same (channel=300, actor=400) MUST still be blocked by /auto.
+If not (discord_background_reserve(journal, "discord-message:100", "message:create:100", 1) is "conversation-busy"), give back 9.
+
+# Release scheduled run AND /auto so we can test foreground claim blocking cleanly.
+If not (discord_background_transition(journal, sched_run, "reserved", "released", "", 0, "done") is "recorded"), give back 10.
+If not (discord_background_transition(journal, "discord-command:interaction:701", "running", "released", "auto-worker", 0, "auto done") is "recorded"), give back 10.
+
+# 5. A claimed foreground message in (channel=300, actor=400) MUST still block the scheduled occurrence.
+Let claimed be discord_worker_claim(journal).
+If not (archive_list_text(claimed, 0) is "claimed"), give back 11.
+If not (discord_background_reserve(journal, sched_run, "message:create:100", 1) is "conversation-busy"), give back 12.
+If not (discord_worker_finish(journal, "message:create:100", "enqueued") is "recorded"), give back 13.
+
+# 6. Simulate a server role create + Discord gateway reconnect GUILD_CREATE after message:create:100.
+If not (discord_inbox_record(journal, "audience:s1:1", "GUILD_ROLE_CREATE", "{\"guild_id\":\"200\",\"role_id\":\"555\",\"permissions\":\"8\"}") is "recorded"), give back 14.
+If not (discord_inbox_record(journal, "audience:s2:2", "GUILD_CREATE", "{\"guild_id\":\"200\",\"roles\":[]}") is "recorded"), give back 15.
+
+# Stale cursor (orig rowid) fails barrier (reproducing the Dec 17/18 bug), while fresh watermark cursor passes!
+Let orig_row be history_collect_one(archive_prepare(journal, "SELECT rowid FROM discord_inbox WHERE identity='message:create:100';")).
+Let wm_row be history_collect_one(archive_prepare(journal, "SELECT COALESCE(MAX(rowid),0) FROM discord_inbox;")).
+Let stale_c be http_decimal(archive_list_text(orig_row, 1)).
+Let fresh_c be http_decimal(archive_list_text(wm_row, 1)).
+If not (discord_run_barrier(journal, "message:create:100", stale_c, "100", "300", "200") is 1), give back 16.
+If not (discord_run_barrier(journal, "message:create:100", fresh_c, "100", "300", "200") is 0), give back 17.
+
+# 7. A NEW audience event arriving AFTER the fresh execution-start watermark MUST still trip the monitor barrier!
+If not (discord_inbox_record(journal, "audience:s2:3", "GUILD_ROLE_UPDATE", "{\"guild_id\":\"200\",\"role_id\":\"555\"}") is "recorded"), give back 18.
+If not (discord_run_barrier(journal, "message:create:100", fresh_c, "100", "300", "200") is 1), give back 19.
+
+# 8. Explicit cancellation in discord_cancel_sources MUST still trip even at the latest watermark!
+If sql_execute(journal, "INSERT INTO discord_cancel_sources VALUES('message:create:100','400','test-cancel',1000);") is not 0, give back 20.
+Let wm2 be history_collect_one(archive_prepare(journal, "SELECT COALESCE(MAX(rowid),0) FROM discord_inbox;")).
+If not (discord_run_barrier(journal, "message:create:100", http_decimal(archive_list_text(wm2, 1)), "100", "300", "200") is 1), give back 21.
+
+Say "PASS: v4c79 scheduled runs bypass /auto lock, survive reconnect/role history via fresh watermark, and still honor foreground claims, live barriers, and explicit cancels.".
+Give back sql_close(journal).
+Done.
