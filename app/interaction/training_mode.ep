@@ -1,0 +1,355 @@
+Use "../agent/run_state".
+
+# Per-channel admin-controlled Training Mode for structured synthetic dataset
+# generation (e.g. Unison JSONL attachments with separate speaker/message/reason
+# fields and adjustable max_tokens). Immutable append-only receipt table in
+# agent.sqlite so both Discord command workers and agent inference share the
+# exact same channel configuration without affecting other channels or DMs.
+To training_mode_schema with database (Number) returning Number.
+Give back sql_execute(database, "CREATE TABLE IF NOT EXISTS echo_training_mode_receipts(sequence INTEGER PRIMARY KEY AUTOINCREMENT,interaction TEXT NOT NULL UNIQUE,actor TEXT NOT NULL,server TEXT NOT NULL,channel TEXT NOT NULL,enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),max_tokens INTEGER NOT NULL,reasoning_effort TEXT NOT NULL,format TEXT NOT NULL,tools TEXT NOT NULL,history_turns INTEGER NOT NULL,digest TEXT NOT NULL,observed_ms INTEGER NOT NULL); CREATE TRIGGER IF NOT EXISTS echo_training_mode_no_update BEFORE UPDATE ON echo_training_mode_receipts BEGIN SELECT RAISE(ABORT,'Training mode receipts are immutable'); END; CREATE TRIGGER IF NOT EXISTS echo_training_mode_no_delete BEFORE DELETE ON echo_training_mode_receipts BEGIN SELECT RAISE(ABORT,'Training mode receipts persist'); END;").
+Done.
+
+To training_mode_defaults returning List.
+Give back ["0", "2048", "low", "jsonl_dialogue", "off", "0"].
+Done.
+
+To training_mode_read_channel with database (Number), server (Text), and room (Text) returning List.
+Let tbl be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_training_mode_receipts';")).
+If not (archive_list_text(tbl, 0) is "found"), give back training_mode_defaults().
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT CAST(enabled AS TEXT),CAST(max_tokens AS TEXT),reasoning_effort,format,tools,CAST(history_turns AS TEXT) FROM echo_training_mode_receipts WHERE server=?1 AND channel=?2 ORDER BY sequence DESC LIMIT 1;", [server, room])).
+If not (archive_list_text(row, 0) is "found"), give back training_mode_defaults().
+Give back [archive_list_text(row, 1), archive_list_text(row, 2), archive_list_text(row, 3), archive_list_text(row, 4), archive_list_text(row, 5), archive_list_text(row, 6)].
+Done.
+
+To training_mode_for_run with database (Number) and run (Text) returning List.
+If string_length(run) is 0, give back training_mode_defaults().
+Let tbl be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_training_mode_receipts';")).
+If not (archive_list_text(tbl, 0) is "found"), give back training_mode_defaults().
+Let gtbl be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_groups';")).
+If not (archive_list_text(gtbl, 0) is "found"), give back training_mode_defaults().
+Let grp be history_collect_one(checkpoint_prepare(database, "SELECT g.server,g.channel FROM echo_runs r JOIN echo_group_sessions s ON s.session=r.session JOIN echo_groups g ON g.identity=s.group_id WHERE r.run=?1 AND g.platform='discord' LIMIT 1;", [run])).
+If not (archive_list_text(grp, 0) is "found"), give back training_mode_defaults().
+Give back training_mode_read_channel(database, archive_list_text(grp, 1), archive_list_text(grp, 2)).
+Done.
+
+To training_mode_active with database (Number) and run (Text) returning Number.
+Let cfg be training_mode_for_run(database, run).
+If archive_list_text(cfg, 0) is "1", give back 1.
+Give back 0.
+Done.
+
+To training_mode_format_status with server (Text), room (Text), and cfg (List) returning Text.
+Let state_lbl be "OFF".
+If archive_list_text(cfg, 0) is "1", change state_lbl to "ON".
+Let max_tok_lbl be archive_list_text(cfg, 1).
+If max_tok_lbl is "0", change max_tok_lbl to "0 (uncapped)".
+Let out be "Training mode is " joined with (state_lbl joined with (" in channel <#" joined with (room joined with ">.\n"))).
+Change out to out joined with ("Config: `max_tokens=" joined with (max_tok_lbl joined with ("` | `reasoning_effort=" joined with (archive_list_text(cfg, 2) joined with ("` | `format=" joined with (archive_list_text(cfg, 3) joined with ("` | `tools=" joined with (archive_list_text(cfg, 4) joined with ("` | `history_turns=" joined with (archive_list_text(cfg, 5) joined with "`.")))))))))).
+If archive_list_text(cfg, 0) is "1".
+Change out to out joined with "\nWhile ON: replies attach a validated `.jsonl` (or `.txt`) file, skip `:8082` conversational observer and automatic memory recall/extraction, and enforce `max_tokens`. Other channels and DMs are unaffected.".
+Done.
+Give back out.
+Done.
+
+To training_mode_apply with database (Number), interaction (Text), actor (Text), server (Text), room (Text), action (Text), max_tokens (Number), reasoning_effort (Text), fmt (Text), tools (Text), history_turns (Number), and body (Text) returning Text.
+If training_mode_schema(database) is not 0, give back "training-mode-error:Could not initialize training mode receipt store.".
+Let current be training_mode_read_channel(database, server, room).
+If action is "status".
+Give back "training-mode:" joined with training_mode_format_status(server, room, current).
+Done.
+Let prior be history_collect_one(checkpoint_prepare(database, "SELECT CAST(enabled AS TEXT),CAST(max_tokens AS TEXT),reasoning_effort,format,tools,CAST(history_turns AS TEXT),digest FROM echo_training_mode_receipts WHERE interaction=?1 LIMIT 1;", [interaction])).
+If archive_list_text(prior, 0) is "found".
+If not (archive_list_text(prior, 7) is ep_sha256(body)).
+Give back "training-mode-error:Conflicting interaction receipt.".
+Done.
+Let p_cfg be [archive_list_text(prior, 1), archive_list_text(prior, 2), archive_list_text(prior, 3), archive_list_text(prior, 4), archive_list_text(prior, 5), archive_list_text(prior, 6)].
+Give back "training-mode:" joined with training_mode_format_status(server, room, p_cfg).
+Done.
+Let next_enabled be 1.
+Let next_max_tokens be 2048.
+Let next_effort be "low".
+Let next_fmt be "jsonl_dialogue".
+Let next_tools be "off".
+Let next_hist be 0.
+If action is "set".
+If not (archive_list_text(current, 0) is "1").
+Give back "training-mode-error:Training mode is currently OFF in this channel. Use `/training action:on` to enable it first.".
+Done.
+Change next_enabled to 1.
+Change next_max_tokens to string_to_int(archive_list_text(current, 1)).
+Change next_effort to archive_list_text(current, 2).
+Change next_fmt to archive_list_text(current, 3).
+Change next_tools to archive_list_text(current, 4).
+Change next_hist to string_to_int(archive_list_text(current, 5)).
+Otherwise if action is "off".
+Change next_enabled to 0.
+Change next_max_tokens to string_to_int(archive_list_text(current, 1)).
+Change next_effort to archive_list_text(current, 2).
+Change next_fmt to archive_list_text(current, 3).
+Change next_tools to archive_list_text(current, 4).
+Change next_hist to string_to_int(archive_list_text(current, 5)).
+Done.
+If max_tokens is at least 0, change next_max_tokens to max_tokens.
+If string_length(reasoning_effort) is greater than 0, change next_effort to reasoning_effort.
+If string_length(fmt) is greater than 0, change next_fmt to fmt.
+If string_length(tools) is greater than 0, change next_tools to tools.
+If history_turns is at least 0, change next_hist to history_turns.
+Let ins_vals be [interaction, actor, server, room, int_to_string(next_enabled), int_to_string(next_max_tokens), next_effort, next_fmt, next_tools, int_to_string(next_hist), ep_sha256(body), int_to_string(ep_time_now_ms())].
+If archive_finish(checkpoint_prepare(database, "INSERT INTO echo_training_mode_receipts(interaction,actor,server,channel,enabled,max_tokens,reasoning_effort,format,tools,history_turns,digest,observed_ms) VALUES(?1,?2,?3,?4,CAST(?5 AS INTEGER),CAST(?6 AS INTEGER),?7,?8,?9,CAST(?10 AS INTEGER),?11,CAST(?12 AS INTEGER));", ins_vals), 101) is not 0.
+Give back "training-mode-error:Could not save training mode receipt.".
+Done.
+Let next_cfg be [int_to_string(next_enabled), int_to_string(next_max_tokens), next_effort, next_fmt, next_tools, int_to_string(next_hist)].
+Give back "training-mode:" joined with training_mode_format_status(server, room, next_cfg).
+Done.
+
+To training_mode_calc_tool_schema returning Text.
+Give back "[{\"type\":\"function\",\"function\":{\"name\":\"workspace_execute\",\"description\":\"Execute one sandboxed command (e.g. python3 -c for arithmetic verification) in this session workspace. Supply separate argv strings.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"program\":{\"type\":\"string\"},\"arguments\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"program\",\"arguments\"],\"additionalProperties\":false}}}]".
+Done.
+
+To training_mode_system_prompt with cfg (List) returning Text.
+Let fmt be archive_list_text(cfg, 3).
+Let max_tok be archive_list_text(cfg, 1).
+Let tools_mode be archive_list_text(cfg, 4).
+Let b be create_builder().
+Let a be builder_append(b, "You are Echo (Echo Ernos Smith), operating in Channel Training Data Mode for synthetic dataset authoring.\n").
+Change a to builder_append(b, "CORE PRINCIPLES:\n").
+Change a to builder_append(b, "- Honesty first: never fabricate facts, verification checks, external actions, or real personal/private data. All characters, names, and scenarios must be completely original and fictional.\n").
+Change a to builder_append(b, "- No private data, no prior personal conversations, no URLs, no @mentions, no Discord invites, and no system/harness internals inside generated examples.\n").
+If tools_mode is "off".
+Change a to builder_append(b, "- Tools are OFF in this channel. Do not attempt tool calls or claim to have run files, scripts, or commands.\n").
+Otherwise if tools_mode is "calc_only".
+Change a to builder_append(b, "- Only workspace_execute is enabled for quick arithmetic checks when needed; avoid creating/editing scratch files unless necessary.\n").
+Done.
+If not (max_tok is "0").
+Change a to builder_append(b, "- Output token budget cap: max_tokens=").
+Change a to builder_append(b, max_tok).
+Change a to builder_append(b, " (shared by reasoning + final output). Keep internal thinking concise so your complete output fits cleanly inside max_tokens.\n").
+Done.
+If fmt is "jsonl_dialogue".
+Change a to builder_append(b, "\nSTRICT OUTPUT FORMAT (JSONL DIALOGUE — delivered automatically as a .jsonl file attachment):\n").
+Change a to builder_append(b, "- Emit ONLY valid JSON Lines (one compact JSON object per line). No preamble, no trailing commentary, no markdown fences.\n").
+Change a to builder_append(b, "- Every line MUST be a single JSON object with these three required keys:\n").
+Change a to builder_append(b, "  {\"speaker\":\"<Name>\",\"message\":\"<spoken text>\",\"reason\":null}\n").
+Change a to builder_append(b, "  {\"speaker\":\"Unison\",\"message\":\"<spoken reply>\",\"reason\":\"<brief honest public justification or calculation>\"}\n").
+Change a to builder_append(b, "- Use `\"reason\":null` on human turns, and a short plain-text string for `\"reason\"` on assistant/Unison turns (unless the prompt specifies otherwise).\n").
+Change a to builder_append(b, "- For multi-conversation batches, you may include extra keys requested by the prompt (such as `\"conversation\"`, `\"turn\"`, or `\"eos\"`).\n").
+Change a to builder_append(b, "- NEVER emit angle brackets (`<` or `>`), `<think>`, `</think>`, `<|eos|>`, `<tool_call>`, or control characters inside any field — downstream tooling applies native special tokens locally from the separate `speaker`, `message`, and `reason` JSON fields.\n").
+Otherwise if fmt is "jsonl_raw".
+Change a to builder_append(b, "\nSTRICT OUTPUT FORMAT (JSONL — delivered automatically as a .jsonl file attachment):\n").
+Change a to builder_append(b, "- Emit ONLY valid JSON Lines (one valid JSON object `{...}` per line). No preamble, no trailing commentary, no markdown fences, and no `<tool_call>` markup.\n").
+Otherwise.
+Change a to builder_append(b, "\nOUTPUT FORMAT (PLAIN TEXT — delivered automatically as a .txt file attachment):\n").
+Change a to builder_append(b, "- Follow the user's requested output format directly and cleanly with no filler.\n").
+Done.
+Give back ptr_to_str(builder_to_string(b)).
+Done.
+
+# Check for forbidden angle brackets or ASCII control bytes (0..31) inside a decoded JSON string value.
+To training_mode_has_banned_markup with text (Text) and allow_angles (Number) returning Number.
+Let n be string_length(text).
+Let i be 0.
+Repeat while i is less than n.
+Let ch be char_at(text, i).
+If ch is less than 32, give back 1.
+If allow_angles is 0 and (ch is 60 or ch is 62), give back 1.
+Increase i by 1.
+Done.
+If allow_angles is 1 and (text contains "<tool_call>"), give back 1.
+Give back 0.
+Done.
+
+# Extract content inside the first fenced code block if present, else return trimmed raw text.
+To training_mode_strip_fences with raw (Text) returning Text.
+Let trimmed be ptr_to_str(the trimmed of raw).
+Let fence_pos be string_index_of(trimmed, "```").
+If fence_pos is less than 0, give back trimmed.
+Let after_open be substring(trimmed, fence_pos + 3, string_length(trimmed) - fence_pos - 3).
+Let nl_pos be string_index_of(after_open, "\n").
+If nl_pos is less than 0, give back trimmed.
+Let body be substring(after_open, nl_pos + 1, string_length(after_open) - nl_pos - 1).
+Let close_pos be string_index_of(body, "```").
+If close_pos is at least 0.
+Give back ptr_to_str(the trimmed of substring(body, 0, close_pos)).
+Done.
+Give back ptr_to_str(the trimmed of body).
+Done.
+
+# Validate a single JSONL line deterministically using Echo's native JSON parser.
+# Returns "ok" or an explicit deterministic error reason.
+To training_mode_validate_line with line (Text) and fmt (Text) returning Text.
+Let tokens be provider_json_tokens(line).
+If tokens is 0 or provider_unique_objects(tokens) is 0.
+Give back "line is not valid JSON with unique keys".
+Done.
+If not (provider_kind(tokens, 0) is "{").
+Give back "line must be a JSON object {...}".
+Done.
+If provider_after(tokens, 0) is not the length of tokens.
+Give back "trailing tokens after JSON object on the same line".
+Done.
+If fmt is "jsonl_raw".
+If line contains "<tool_call>".
+Give back "forbidden <tool_call> markup in JSONL".
+Done.
+Give back "ok".
+Done.
+Let sp_idx be provider_member(tokens, 0, "speaker").
+If sp_idx is less than 0 or not (provider_kind(tokens, sp_idx) is "string").
+Give back "missing required string field 'speaker'".
+Done.
+Let sp_val be ptr_to_str(the trimmed of provider_value(tokens, sp_idx)).
+If string_length(sp_val) is 0 or string_length(sp_val) is greater than 64.
+Give back "field 'speaker' must be 1..64 bytes".
+Done.
+If training_mode_has_banned_markup(sp_val, 0) is 1.
+Give back "field 'speaker' contains forbidden angle brackets or control characters".
+Done.
+Let msg_idx be provider_member(tokens, 0, "message").
+If msg_idx is less than 0 or not (provider_kind(tokens, msg_idx) is "string").
+Give back "missing required string field 'message'".
+Done.
+Let msg_val be ptr_to_str(the trimmed of provider_value(tokens, msg_idx)).
+If string_length(msg_val) is 0.
+Give back "field 'message' must be non-empty".
+Done.
+If training_mode_has_banned_markup(msg_val, 0) is 1.
+Give back "field 'message' contains forbidden angle brackets (< or >) or control characters".
+Done.
+Let r_idx be provider_member(tokens, 0, "reason").
+If r_idx is less than 0.
+Give back "missing required field 'reason' (must be string or null)".
+Done.
+Let r_kind be provider_kind(tokens, r_idx).
+If not (r_kind is "null" or else r_kind is "string").
+Give back "field 'reason' must be a string or null".
+Done.
+If r_kind is "string".
+Let r_val be provider_value(tokens, r_idx).
+If training_mode_has_banned_markup(r_val, 0) is 1.
+Give back "field 'reason' contains forbidden angle brackets (< or >) or control characters".
+Done.
+Done.
+Give back "ok".
+Done.
+
+# Extract and validate complete training output.
+# Returns ["ok", canonical_utf8_text, line_count_str, dropped_partial_tail_str]
+# or ["error", reason_str].
+To training_mode_extract_jsonl with raw (Text), fmt (Text), and allow_partial_tail (Number) returning List.
+If fmt is "text".
+Let cleaned be ptr_to_str(the trimmed of raw).
+If string_length(cleaned) is 0, give back ["error", "empty text output"].
+Let lines_cnt be 1.
+Let ti be 0.
+Let tn be string_length(cleaned).
+Repeat while ti is less than tn.
+If char_at(cleaned, ti) is 10, increase lines_cnt by 1.
+Increase ti by 1.
+Done.
+Give back ["ok", cleaned joined with "\n", int_to_string(lines_cnt), "0"].
+Done.
+Let body be training_mode_strip_fences(raw).
+If string_length(body) is 0, give back ["error", "empty JSONL output"].
+Let raw_lines be an empty list.
+Let n be string_length(body).
+Let start be 0.
+Let pos be 0.
+Repeat while pos is at most n.
+Let at_end be pos is n.
+Let is_nl be 0.
+If at_end is 0 and char_at(body, pos) is 10, change is_nl to 1.
+If at_end is 1 or is_nl is 1.
+Let seg be ptr_to_str(the trimmed of substring(body, start, pos - start)).
+If string_length(seg) is greater than 0.
+Let add_l be append_list(raw_lines, seg).
+Done.
+Change start to pos + 1.
+Done.
+Increase pos by 1.
+Done.
+Let total be the length of raw_lines.
+If total is 0, give back ["error", "no non-empty JSONL lines found"].
+Let out_b be create_builder().
+Let valid_count be 0.
+Let dropped_tail be 0.
+Let idx be 0.
+Repeat while idx is less than total.
+Let line be archive_list_text(raw_lines, idx).
+Let vres be training_mode_validate_line(line, fmt).
+If not (vres is "ok").
+If allow_partial_tail is 1 and idx is total - 1 and valid_count is greater than 0.
+Change dropped_tail to 1.
+Stop.
+Done.
+Give back ["error", "line " joined with (int_to_string(idx + 1) joined with (": " joined with vres))].
+Done.
+Let app1 be builder_append(out_b, line).
+Let app2 be builder_append(out_b, "\n").
+Increase valid_count by 1.
+Increase idx by 1.
+Done.
+If valid_count is 0, give back ["error", "no valid JSONL lines produced"].
+Give back ["ok", ptr_to_str(builder_to_string(out_b)), int_to_string(valid_count), int_to_string(dropped_tail)].
+Done.
+
+To training_mode_is_id_char with ch (Number) returning Number.
+If ch is at least 48 and ch is at most 57, give back 1.
+If ch is at least 65 and ch is at most 90, give back 1.
+If ch is at least 97 and ch is at most 122, give back 1.
+If ch is 45 or ch is 95, give back 1.
+Give back 0.
+Done.
+
+# Derive a clean deterministic filename such as U2-C003.jsonl from the user
+# prompt when a batch ID like U2-... appears, else training-<message_id>.jsonl.
+To training_mode_filename with prompt_text (Text), message_id (Text), and fmt (Text) returning Text.
+Let ext be ".jsonl".
+If fmt is "text", change ext to ".txt".
+Let prefix_pos be string_index_of(prompt_text, "U2-").
+If prefix_pos is at least 0.
+Let n be string_length(prompt_text).
+Let end_pos be prefix_pos + 3.
+Repeat while end_pos is less than n and end_pos - prefix_pos is less than 32 and training_mode_is_id_char(char_at(prompt_text, end_pos)) is 1.
+Increase end_pos by 1.
+Done.
+If end_pos is greater than prefix_pos + 3.
+Give back substring(prompt_text, prefix_pos, end_pos - prefix_pos) joined with ext.
+Done.
+Done.
+Let safe_id be "".
+Let mi be 0.
+Let mn be string_length(message_id).
+Repeat while mi is less than mn and mi is less than 32.
+Let mc be char_at(message_id, mi).
+If training_mode_is_id_char(mc) is 1, change safe_id to safe_id joined with substring(message_id, mi, 1).
+Increase mi by 1.
+Done.
+If string_length(safe_id) is 0, change safe_id to "output".
+Give back "training-" joined with (safe_id joined with ext).
+Done.
+
+To training_mode_tools_used_summary with database (Number) and run (Text) returning Text.
+Let tbl be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_tool_calls';")).
+If not (archive_list_text(tbl, 0) is "found"), give back "none".
+Let stmt be checkpoint_prepare(database, "SELECT COALESCE(json_extract(q.payload,'$.name'),''),COUNT(*) FROM echo_tool_calls t JOIN echo_events q ON q.event=t.request_event WHERE t.run=?1 GROUP BY COALESCE(json_extract(q.payload,'$.name'),'') ORDER BY MIN(q.sequence) ASC;", [run]).
+If stmt is 0, give back "none".
+Let b be create_builder().
+Let count be 0.
+Let step be ep_sqlite3_step(stmt).
+Repeat while step is 100.
+Let nm be ptr_to_str(ep_sqlite3_column_text(stmt, 0)) joined with "".
+Let cnt be ptr_to_str(ep_sqlite3_column_text(stmt, 1)) joined with "".
+If string_length(nm) is greater than 0.
+If count is greater than 0, let sep be builder_append(b, ", ").
+Let a1 be builder_append(b, nm).
+Let a2 be builder_append(b, " (").
+Let a3 be builder_append(b, cnt).
+Let a4 be builder_append(b, ")").
+Increase count by 1.
+Done.
+Change step to ep_sqlite3_step(stmt).
+Done.
+Let fin be ep_sqlite3_finalize(stmt).
+If count is 0, give back "none".
+Give back ptr_to_str(builder_to_string(b)).
+Done.

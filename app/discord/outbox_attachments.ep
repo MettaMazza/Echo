@@ -1,0 +1,182 @@
+Use "multipart_audio".
+Use "delivery".
+Use "../archive/file_stage".
+Use "../archive/location".
+Use "../workspace/directories".
+
+# Immutable attachment bindings for normal Discord outbox replies (used by
+# Channel Training Mode to deliver validated .jsonl/.txt files alongside the
+# reply receipt via Discord multipart upload without 2,000-char chunking).
+To discord_outbox_attachments_schema with journal (Number) returning Number.
+Give back sql_execute(journal, "CREATE TABLE IF NOT EXISTS discord_outbox_attachments(identity TEXT PRIMARY KEY REFERENCES discord_outbox(identity),path TEXT NOT NULL,digest TEXT NOT NULL,bytes INTEGER NOT NULL,filename TEXT NOT NULL,media TEXT NOT NULL); CREATE TRIGGER IF NOT EXISTS discord_outbox_attachments_no_update BEFORE UPDATE ON discord_outbox_attachments BEGIN SELECT RAISE(ABORT,'Outbox attachment provenance is immutable'); END; CREATE TRIGGER IF NOT EXISTS discord_outbox_attachments_no_delete BEFORE DELETE ON discord_outbox_attachments BEGIN SELECT RAISE(ABORT,'Outbox attachment provenance persists'); END;").
+Done.
+
+To discord_outbox_attachment_safe_name with raw (Text) returning Text.
+Let out be "".
+Let n be string_length(raw).
+Let i be 0.
+Repeat while i is less than n and i is less than 120.
+Let ch be char_at(raw, i).
+If (ch is at least 48 and ch is at most 57) or (ch is at least 65 and ch is at most 90) or (ch is at least 97 and ch is at most 122) or ch is 45 or ch is 95 or ch is 46.
+Change out to out joined with substring(raw, i, 1).
+Otherwise, change out to out joined with "_".
+Increase i by 1.
+Done.
+If string_length(out) is 0 or out is "." or out is "..".
+Give back "training-output.jsonl".
+Done.
+Give back out.
+Done.
+
+To discord_outbox_attachment_dir with journal (Number) returning Text.
+Let env_dir be ptr_to_str(get_env("ECHO_TRAINING_ATTACHMENTS_DIR")).
+If string_length(env_dir) is greater than 0, give back env_dir.
+Let jpath be archive_main_path(journal).
+If string_length(jpath) is 0, give back "".
+Let last_slash be -1.
+Let i be 0.
+Let n be string_length(jpath).
+Repeat while i is less than n.
+If char_at(jpath, i) is 47, change last_slash to i.
+Increase i by 1.
+Done.
+If last_slash is less than 1, give back "".
+Give back substring(jpath, 0, last_slash) joined with "/training-attachments".
+Done.
+
+# Atomically stage, write, fsync, and verify an immutable attachment file on
+# disk BEFORE enqueuing the outbox reply. Returns ["staged", path, sha256, bytes_str, safe_filename]
+# or ["error", reason].
+To discord_outbox_attachment_stage with journal (Number), filename (Text), and content_text (Text) returning List.
+Let dir_path be discord_outbox_attachment_dir(journal).
+If string_length(dir_path) is 0, give back ["error", "attachment-dir-unavailable"].
+Let safe_name be discord_outbox_attachment_safe_name(filename).
+Let sha be ep_sha256(content_text).
+Let size be string_length(content_text).
+If size is less than 1 or size is greater than 8388608.
+Give back ["error", "attachment-size-invalid"].
+Done.
+Let library be ep_dlopen("/usr/lib/libSystem.B.dylib").
+If library is 0, give back ["error", "platform-unavailable"].
+Let mkdir_fn be ep_dlsym(library, "mkdir").
+If mkdir_fn is not 0, let mk be ep_dlcall2(mkdir_fn, str_to_ptr(dir_path), 493).
+Let prefix16 be substring(sha, 0, 16).
+Let dst_path be dir_path joined with ("/" joined with (prefix16 joined with ("-" joined with safe_name))).
+If file_exists(dst_path).
+Let existing_check be file_digest(dst_path, 65536).
+If archive_list_text(existing_check, 0) is "verified" and archive_list_text(existing_check, 1) is sha and int_to_string(the item 2 of existing_check) is int_to_string(size).
+Let cl_ex be ep_dlclose(library).
+Give back ["staged", dst_path, sha, int_to_string(size), safe_name].
+Done.
+Done.
+Let tmp_path be dir_path joined with ("/.stage-" joined with (ptr_to_str(ep_uuid_v4()) joined with ".tmp")).
+Let fd be file_stage_open(library, tmp_path).
+If fd is less than 0.
+Let cl1 be ep_dlclose(library).
+Give back ["error", "attachment-open-failed"].
+Done.
+Let wr be file_stage_write(library, fd, str_to_ptr(content_text), size).
+Let fin be file_stage_finish(library, fd).
+If wr is not 0 or fin is not 0.
+Let unlink_fn be ep_dlsym(library, "unlink").
+If unlink_fn is not 0, let ign be ep_dlcall1(unlink_fn, str_to_ptr(tmp_path)).
+Let cl2 be ep_dlclose(library).
+Give back ["error", "attachment-write-failed"].
+Done.
+Let rename_fn be ep_dlsym(library, "rename").
+If rename_fn is 0.
+Let cl3 be ep_dlclose(library).
+Give back ["error", "platform-unavailable"].
+Done.
+Let ren be socket_signed_result(ep_dlcall2(rename_fn, str_to_ptr(tmp_path), str_to_ptr(dst_path))).
+If ren is not 0.
+Let unlink_fn be ep_dlsym(library, "unlink").
+If unlink_fn is not 0, let ign be ep_dlcall1(unlink_fn, str_to_ptr(tmp_path)).
+Let cl4 be ep_dlclose(library).
+Give back ["error", "attachment-rename-failed"].
+Done.
+Let dir_fd be workspace_root_open(library, dir_path).
+If dir_fd is at least 0.
+Let fsync_fn be ep_dlsym(library, "fsync").
+If fsync_fn is not 0, let ign be ep_dlcall1(fsync_fn, dir_fd).
+Let cl_dir be net_close(dir_fd).
+Done.
+Let cl5 be ep_dlclose(library).
+Give back ["staged", dst_path, sha, int_to_string(size), safe_name].
+Done.
+
+To discord_outbox_attachment_bind with journal (Number), identity (Text), staged (List), and media (Text) returning Text.
+If discord_outbox_attachments_schema(journal) is not 0 or not (archive_list_text(staged, 0) is "staged").
+Give back "outbox-attachment-store-unavailable".
+Done.
+Let vals be [identity, archive_list_text(staged, 1), archive_list_text(staged, 2), archive_list_text(staged, 3), archive_list_text(staged, 4), media].
+If archive_finish(checkpoint_prepare(journal, "INSERT OR IGNORE INTO discord_outbox_attachments VALUES(?1,?2,?3,CAST(?4 AS INTEGER),?5,?6);", vals), 101) is not 0.
+Give back "outbox-attachment-bind-failed".
+Done.
+Let row be history_collect_one(checkpoint_prepare(journal, "SELECT identity FROM discord_outbox_attachments WHERE identity=?1 AND path=?2 AND digest=?3 AND bytes=CAST(?4 AS INTEGER) AND filename=?5 AND media=?6;", vals)).
+If not (archive_list_text(row, 0) is "found"), give back "outbox-attachment-bind-conflict".
+Give back "bound".
+Done.
+
+# Atomically enqueue a Discord reply and its verified attachment binding in a
+# single SQLite transaction so the delivery worker can never observe a pending
+# outbox row before its attachment metadata is committed.
+To discord_outbox_enqueue_with_attachment with journal (Number), identity (Text), inbox (Text), room (Text), body (Text), staged (List), media (Text), and known_secrets (List) returning Text.
+If discord_outbox_attachments_schema(journal) is not 0 or not (archive_list_text(staged, 0) is "staged").
+Give back "outbox-attachment-store-unavailable".
+Done.
+Let redacted be an empty list.
+If known_secrets is not 0.
+Change redacted to discord_redact_json_known(body, "", known_secrets).
+Otherwise, change redacted to discord_redact_json(body, "").
+If not (archive_list_text(redacted, 0) is "ready"), give back "secret-check-failed".
+Change body to archive_list_text(redacted, 1).
+Let tokens be provider_json_tokens(body).
+If string_length(identity) is 0 or discord_snowflake(room) is 0 or tokens is 0 or provider_unique_objects(tokens) is 0 or not (provider_kind(tokens, 0) is "{").
+Give back "invalid-delivery".
+Done.
+If sql_execute(journal, "BEGIN IMMEDIATE;") is not 0, give back "writer-unavailable".
+Let old be history_collect_one(checkpoint_prepare(journal, "SELECT inbox,channel,body FROM discord_outbox WHERE identity=?1;", [identity])).
+If archive_list_text(old, 0) is "found".
+Let att_vals_ex be [identity, archive_list_text(staged, 1), archive_list_text(staged, 2), archive_list_text(staged, 3), archive_list_text(staged, 4), media].
+If archive_finish(checkpoint_prepare(journal, "INSERT OR IGNORE INTO discord_outbox_attachments VALUES(?1,?2,?3,CAST(?4 AS INTEGER),?5,?6);", att_vals_ex), 101) is not 0.
+Give back migration_fail(journal, "outbox-attachment-bind-failed").
+Done.
+If sql_execute(journal, "COMMIT;") is not 0, give back migration_fail(journal, "commit-failed").
+If archive_list_text(old, 1) is inbox and archive_list_text(old, 2) is room and archive_list_text(old, 3) is body.
+Give back "already-enqueued".
+Done.
+Give back "identity-conflict".
+Done.
+If not (archive_list_text(old, 0) is "end"), give back migration_fail(journal, "read-failed").
+Let nonce be substring(ep_sha256(identity), 0, 24).
+If archive_finish(checkpoint_prepare(journal, "INSERT INTO discord_outbox(identity,inbox,channel,body,nonce,state) VALUES(?1,?2,?3,?4,?5,'pending');", [identity, inbox, room, body, nonce]), 101) is not 0.
+Give back migration_fail(journal, "write-failed").
+Done.
+Let att_vals be [identity, archive_list_text(staged, 1), archive_list_text(staged, 2), archive_list_text(staged, 3), archive_list_text(staged, 4), media].
+If archive_finish(checkpoint_prepare(journal, "INSERT INTO discord_outbox_attachments VALUES(?1,?2,?3,CAST(?4 AS INTEGER),?5,?6);", att_vals), 101) is not 0.
+Give back migration_fail(journal, "outbox-attachment-bind-failed").
+Done.
+If sql_execute(journal, "COMMIT;") is not 0, give back migration_fail(journal, "commit-failed").
+Give back "enqueued".
+Done.
+
+# Prepare frozen multipart payload for a pending outbox reply if it has a bound
+# attachment. Returns ["none"] when no attachment exists, ["multipart-ready", ...]
+# with payload sha256 at index 5 on success, or ["<error>"] on integrity failure.
+To discord_outbox_attachment_prepare with journal (Number), identity (Text), and maximum (Number) returning List.
+Let tbl be history_collect_one(archive_prepare(journal, "SELECT name FROM sqlite_master WHERE type='table' AND name='discord_outbox_attachments';")).
+If not (archive_list_text(tbl, 0) is "found"), give back history_status("none").
+Let row be history_collect_one(checkpoint_prepare(journal, "SELECT a.path,a.digest,CAST(a.bytes AS TEXT),a.filename,a.media,o.body,o.nonce FROM discord_outbox_attachments a JOIN discord_outbox o ON o.identity=a.identity WHERE a.identity=?1;", [identity])).
+If archive_list_text(row, 0) is "end", give back history_status("none").
+If not (archive_list_text(row, 0) is "found"), give back history_status("outbox-attachment-lookup-failed").
+Let request be discord_delivery_body(archive_list_text(row, 6), archive_list_text(row, 7)).
+If string_length(request) is 0, give back history_status("outbox-attachment-invalid-body").
+Let media be archive_list_text(row, 5).
+If string_length(media) is 0 or discord_file_header_safe(media) is 0, change media to "text/plain; charset=utf-8".
+Let ready be discord_file_multipart(archive_list_text(row, 1), archive_list_text(row, 2), http_decimal(archive_list_text(row, 3)), maximum, request, archive_list_text(row, 4), media).
+If archive_list_text(ready, 0) is "multipart-ready".
+Let added be append_list(ready, ep_sha256(request)).
+Done.
+Give back ready.
+Done.

@@ -55,6 +55,7 @@ Use "../tools/memory_hygiene_tools".
 Use "../tools/automation_flows_tools".
 Use "../tools/weight_rsi_tools".
 Use "../tools/reasoning_effort_tool".
+Use "../interaction/training_mode".
 Use "../memory/context_snapshot".
 Use "../tools/protected_tools".
 Use "../agent/run_messages".
@@ -526,6 +527,31 @@ Give back prefix joined with ("{\"role\":\"user\",\"echo_runtime_observation\":t
 Done.
 
 To session_request_body_owned_effort with database (Number), run (Text), model (Text), messages (Text), and reasoning_effort (Text) returning Text.
+Let train_cfg be training_mode_for_run(database, run).
+If archive_list_text(train_cfg, 0) is "1".
+Let t_max_tok be string_to_int(archive_list_text(train_cfg, 1)).
+Let t_eff be archive_list_text(train_cfg, 2).
+If string_length(reasoning_effort) is greater than 0, change t_eff to reasoning_effort.
+Let t_tools be archive_list_text(train_cfg, 4).
+Let tbody be "{\"model\":" joined with provider_quote(model).
+Change tbody to tbody joined with ",\"stream\":true".
+If t_max_tok is greater than 0.
+Change tbody to tbody joined with (",\"max_tokens\":" joined with int_to_string(t_max_tok)).
+Done.
+If t_eff is "none".
+Change tbody to tbody joined with ",\"reasoning_effort\":\"none\",\"chat_template_kwargs\":{\"enable_thinking\":false,\"reasoning_effort\":\"none\"}".
+Otherwise if t_eff is "low" or t_eff is "medium" or t_eff is "high" or t_eff is "xhigh".
+Change tbody to tbody joined with (",\"reasoning_effort\":" joined with (provider_quote(t_eff) joined with (",\"chat_template_kwargs\":{\"enable_thinking\":true,\"reasoning_effort\":" joined with (provider_quote(t_eff) joined with "}")))).
+Done.
+Change tbody to tbody joined with (",\"messages\":" joined with messages).
+If t_tools is "off".
+Give back tbody joined with "}".
+Done.
+Let t_schemas be training_mode_calc_tool_schema().
+If t_tools is "full", change t_schemas to session_tool_schemas_owned(database, run).
+Change tbody to tbody joined with ",\"tool_choice\":\"auto\"".
+Give back tbody joined with (",\"tools\":" joined with (t_schemas joined with "}")).
+Done.
 Change messages to echo_temporal_messages_at(database, run, messages, ep_time_now_ms()).
 If reasoning_effort is "low" or reasoning_effort is "high" or reasoning_effort is "xhigh".
 Change messages to session_request_append_reasoning_effort(database, run, messages, reasoning_effort).
@@ -1006,7 +1032,68 @@ To session_messages_access_snapshot with database (Number), session (Text), curr
 Give back session_messages_access_snapshot_history(database, session, current_run, access_snapshot, 0).
 Done.
 
+# Lean message builder for Channel Training Mode: omits conversational memory
+# snapshots, QoL briefs, social/embodiment context, and unrelated history.
+# Keeps only the compact Training Mode system prompt, optional last N completed
+# training turns (history_turns), and the current run's messages.
+To session_training_messages with database (Number), session (Text), current_run (Text), and cfg (List) returning Text.
+If group_history_allows(database, session) is 0, give back "".
+Let current be agent_run_read(database, current_run).
+If current is 0, give back "".
+If not (archive_list_text(current, 0) is session), give back "".
+Let sys_prompt be training_mode_system_prompt(cfg).
+Let builder be create_builder().
+Let added be builder_append(builder, "[{\"role\":\"system\",\"content\":" joined with (provider_quote(sys_prompt) joined with "}")).
+Let hist_turns be string_to_int(archive_list_text(cfg, 5)).
+If hist_turns is greater than 0.
+Let cur_obj be archive_read_event(database, archive_list_text(current, 1)).
+If cur_obj is not 0.
+Let h_stmt be checkpoint_prepare(database, "SELECT run FROM (SELECT r.run,e.sequence FROM echo_runs r JOIN echo_events e ON e.event=r.objective_event WHERE r.session=?1 AND r.run<>?2 AND r.state='completed' AND e.sequence<CAST(?3 AS INTEGER) ORDER BY e.sequence DESC LIMIT CAST(?4 AS INTEGER)) ORDER BY sequence ASC;", [session, current_run, archive_list_text(cur_obj, 7), int_to_string(hist_turns)]).
+If h_stmt is not 0.
+Let h_runs be an empty list.
+Let h_step be ep_sqlite3_step(h_stmt).
+Repeat while h_step is 100.
+Change added to append_list(h_runs, ptr_to_str(ep_sqlite3_column_text(h_stmt, 0)) joined with "").
+Change h_step to ep_sqlite3_step(h_stmt).
+Done.
+Let h_fin be ep_sqlite3_finalize(h_stmt).
+Let hi be 0.
+Repeat while hi is less than the length of h_runs.
+Let h_msgs be agent_run_messages_scoped_history(database, archive_list_text(h_runs, hi), 0, 0, sys_prompt, 1).
+If string_length(h_msgs) is greater than 2.
+Change added to builder_append(builder, ",").
+Change added to builder_append(builder, substring(h_msgs, 1, string_length(h_msgs) - 2)).
+Done.
+Increase hi by 1.
+Done.
+Done.
+Done.
+Done.
+Let cur_msgs be agent_run_messages_scoped_history(database, current_run, 0, 1, sys_prompt, 0).
+If string_length(cur_msgs) is less than 2, give back "".
+If string_length(cur_msgs) is greater than 2.
+Change added to builder_append(builder, ",").
+Change added to builder_append(builder, substring(cur_msgs, 1, string_length(cur_msgs) - 2)).
+Done.
+Change added to builder_append(builder, "]").
+Give back ptr_to_str(builder_to_string(builder)).
+Done.
+
 To session_messages_access_snapshot_history with database (Number), session (Text), current_run (Text), access_snapshot (List), and short_history (Number) returning Text.
+Let train_cfg be training_mode_for_run(database, current_run).
+If archive_list_text(train_cfg, 0) is "1".
+If sql_execute(database, "BEGIN;") is not 0, give back "".
+Let t_messages be session_training_messages(database, session, current_run, train_cfg).
+If string_length(t_messages) is 0.
+Let rolled_t be sql_execute(database, "ROLLBACK;").
+Give back "".
+Done.
+If sql_execute(database, "COMMIT;") is not 0.
+Let rolled_t2 be sql_execute(database, "ROLLBACK;").
+Give back "".
+Done.
+Give back t_messages.
+Done.
 Let pass_res be discord_pass_resources_open(access_snapshot).
 Let cap_rc be memory_context_capture_snapshot(database, current_run, access_snapshot).
 If cap_rc is not 0.
