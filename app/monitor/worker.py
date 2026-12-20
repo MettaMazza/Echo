@@ -116,9 +116,22 @@ def _foreground_active(config, inflight=False):
     for archive in config['archives']:
         try:
             with readonly(archive) as db:
-                if db.execute("SELECT 1 FROM echo_runs WHERE state IN ('ready','generating','tools') LIMIT 1").fetchone():
+                if db.execute(
+                    "SELECT 1 FROM echo_runs r LEFT JOIN echo_events e ON e.event=r.last_event "
+                    "WHERE r.state IN ('generating','tools') "
+                    "OR (r.state='ready' AND e.occurred LIKE 'unix-ms:%' AND (? - CAST(substr(e.occurred,9) AS INTEGER)) < 600000) "
+                    "LIMIT 1",
+                    (now_ms,),
+                ).fetchone():
                     return True
-                if db.execute("SELECT 1 FROM echo_tool_calls WHERE run IN (SELECT run FROM echo_runs WHERE state NOT IN ('completed','failed','cancelled')) AND state IN ('queued','running','uncertain') LIMIT 1").fetchone():
+                if db.execute(
+                    "SELECT 1 FROM echo_tool_calls t JOIN echo_runs r ON r.run=t.run "
+                    "LEFT JOIN echo_events e ON e.event=r.last_event "
+                    "WHERE t.state IN ('queued','running','uncertain') "
+                    "AND (r.state IN ('generating','tools') OR (r.state='ready' AND e.occurred LIKE 'unix-ms:%' AND (? - CAST(substr(e.occurred,9) AS INTEGER)) < 600000)) "
+                    "LIMIT 1",
+                    (now_ms,),
+                ).fetchone():
                     return True
                 if not inflight and cooldown_s > 0:
                     newest_ms = _archive_recent_activity_ms(db)
@@ -135,6 +148,33 @@ def idle(config):
     return not _foreground_active(config, inflight=False)
 
 
+WEIGHT_RSI_SLEEP_WORKER = Path('/Users/Shared/EchoData/weight-rsi/bin/weight-rsi-sleep-worker')
+
+
+def _run_weight_rsi_sleep_phase2(config):
+    """Run Sleep Phase 2 (Weight-Based RSI) during deep idle sleep with <1s live-chat preemption."""
+    if not WEIGHT_RSI_SLEEP_WORKER.is_file():
+        return 'idle'
+    cooldown = int(config.get('idle_cooldown_seconds', DEFAULT_IDLE_COOLDOWN_SECONDS))
+    try:
+        res = subprocess.run(
+            [str(WEIGHT_RSI_SLEEP_WORKER), '--cooldown-sec', str(cooldown)],
+            capture_output=True,
+            text=True,
+            timeout=3900,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            last = res.stdout.strip().splitlines()[-1]
+            obj = json.loads(last)
+            st = str(obj.get('status') or 'idle')
+            if st in ('sleep-flag-off', 'sleep-idle-no-new-verified-data', 'sleep-cooldown-active', 'deferred-foreground-active'):
+                return 'idle'
+            return 'weight-rsi:' + st
+    except Exception:
+        logging.getLogger("echo.self_monitor").exception("Sleep Phase 2 Weight-RSI deferred")
+    return 'idle'
+
+
 def tick(state, config, directory):
     if not config.get('enabled', False) or not idle(config):
         return 'deferred'
@@ -148,7 +188,7 @@ def tick(state, config, directory):
     row = state.execute('''SELECT archive,run,terminal,after_sequence FROM pending
         WHERE retry_after<=? ORDER BY terminal LIMIT 1''', (time.time(),)).fetchone()
     if row is None:
-        return 'idle'
+        return _run_weight_rsi_sleep_phase2(config)
     archive, run, terminal, after = row
     try:
         result = review(
