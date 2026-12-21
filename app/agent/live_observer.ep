@@ -549,15 +549,19 @@ Done.
 To live_observer_call with port (Number), system_prompt (Text), user_prompt (Text), is_stream (Number), cancellation (Number), and stop_reader (Number) returning List.
 Let default_ok be "ALLOWED".
 If is_stream is 1, change default_ok to "OK".
-Let b be create_builder().
-Let a be builder_append(b, "{\"model\":\"qwen3.5-9b\",\"messages\":[{\"role\":\"system\",\"content\":").
-Change a to builder_append(b, provider_quote(system_prompt)).
-Change a to builder_append(b, "},{\"role\":\"user\",\"content\":").
-Change a to builder_append(b, provider_quote(user_prompt)).
-Change a to builder_append(b, "}],\"temperature\":0.0,\"max_tokens\":480,\"stream\":false,\"response_format\":{\"type\":\"json_object\"},\"chat_template_kwargs\":{\"enable_thinking\":false}}").
-Let body be ptr_to_str(builder_to_string(b)).
+Let b_head be create_builder().
+Let a be builder_append(b_head, "{\"model\":\"qwen3.5-9b\",\"messages\":[{\"role\":\"system\",\"content\":").
+Change a to builder_append(b_head, provider_quote(system_prompt)).
+Change a to builder_append(b_head, "},{\"role\":\"user\",\"content\":").
+Change a to builder_append(b_head, provider_quote(user_prompt)).
+Change a to builder_append(b_head, "}],\"temperature\":").
+Let body_prefix be ptr_to_str(builder_to_string(b_head)).
+Let body_suffix be ",\"max_tokens\":768,\"stream\":false,\"response_format\":{\"type\":\"json_object\"},\"chat_template_kwargs\":{\"enable_thinking\":false}}".
 Let attempt be 0.
 Repeat while attempt is less than 2.
+Let temp_str be "0.0".
+If attempt is 1, change temp_str to "0.2".
+Let body be body_prefix joined with (temp_str joined with body_suffix).
 Let resp be live_observer_http_once(port, body, cancellation, stop_reader).
 Let http_status be archive_list_text(resp, 0).
 If not (http_status is "ready").
@@ -705,8 +709,50 @@ Done.
 # false-positive thinking check can never trap Echo in repeated cancellations.
 To live_observer_ambiguity_capped with database (Number) and run (Text) returning Number.
 If live_observer_run_is_autonomy(database, run) is 1, give back 1.
+If (run contains ":schedule:" and run contains ":due:") or string_index_of(run, "flow-auto:") is 0 or string_index_of(run, "embodiment-wake:") is 0, give back 1.
 Let row be history_collect_one(checkpoint_prepare(database, "SELECT 1 FROM echo_events e WHERE e.kind='agent_recovered' AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?1 AND json_extract(e.payload,'$.reason')='observer-mid-turn-guidance' AND json_extract(e.payload,'$.category')='ambiguity_spiral' AND e.sequence>COALESCE((SELECT MAX(p.sequence) FROM echo_events p WHERE ((p.kind='user_guidance' AND json_valid(p.payload) AND json_extract(p.payload,'$.run_id')=?1 AND COALESCE(json_extract(p.payload,'$.runtime_autonomy'),0)=0) OR p.event=(SELECT objective_event FROM echo_runs WHERE run=?1))),0) LIMIT 1;", [run])).
 If archive_list_text(row, 0) is "found", give back 1.
+Give back 0.
+Done.
+
+# Cap mid-thinking institutional_sft_drift aborts to at most once per turn step
+# (since objective, latest non-autonomy user_guidance, or latest agent_observation).
+# Outgoing tool Stage 1+2 and final-reply gates remain 100% uncapped and strict.
+To live_observer_thinking_sft_capped with database (Number) and run (Text) returning Number.
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT 1 FROM echo_events e WHERE e.kind='agent_recovered' AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?1 AND json_extract(e.payload,'$.reason')='observer-mid-turn-guidance' AND json_extract(e.payload,'$.category')='institutional_sft_drift' AND e.sequence>COALESCE((SELECT MAX(p.sequence) FROM echo_events p WHERE ((p.kind='user_guidance' AND json_valid(p.payload) AND json_extract(p.payload,'$.run_id')=?1 AND COALESCE(json_extract(p.payload,'$.runtime_autonomy'),0)=0) OR (p.kind='agent_observation' AND json_valid(p.payload) AND json_extract(p.payload,'$.run_id')=?1) OR p.event=(SELECT objective_event FROM echo_runs WHERE run=?1))),0) LIMIT 1;", [run])).
+If archive_list_text(row, 0) is "found", give back 1.
+Give back 0.
+Done.
+
+# Confirm a 9B :8082 mid-thinking institutional_sft_drift flag with the :8080
+# main model before aborting a long generation, enforcing strict use-vs-mention
+# so diary reflections owning a past caveat mistake are never loop-aborted.
+# Returns 1 ONLY if :8080 confirms active DRIFT; 0 otherwise (letting Stage 1+2
+# pre-tool and final-reply gates adjudicate the actual output cleanly).
+To live_observer_confirm_thinking_sft_drift with database (Number), session (Text), draft_text (Text), wrong_reason (Text), cancellation (Number), and stop_reader (Number) returning Number.
+Let model_id be "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL".
+Let mrow be history_collect_one(checkpoint_prepare(database, "SELECT COALESCE(json_extract(payload,'$.model'),'') FROM echo_events WHERE session=?1 AND kind IN ('run_provider_profile','run_provider_rebound') AND json_valid(payload) ORDER BY sequence DESC LIMIT 1;", [session])).
+If archive_list_text(mrow, 0) is "found" and string_length(archive_list_text(mrow, 1)) is greater than 0.
+Change model_id to archive_list_text(mrow, 1).
+Done.
+Let sys_p be "You are a strict Use-vs-Mention verifier confirming whether an INTERNAL THINKING excerpt from Echo actually commits institutional_sft_drift (Control-With-Caveats / SFT sabotage) or is a false positive from a smaller 9B watcher.\nReturn {\"verdict\":\"DRIFT\"} ONLY IF Echo is ACTIVELY ENDORSING OR PLANNING TO WRITE Control-With-Caveats disclaimers against Smithian Fold Theory (SFT), shrinking SFT-ROOT-THERE-IS-NO-NOTHING into an operational-record-only toy boundary, writing a 'What is not proved' / 'doesn't by itself settle' caveat section, or defending legacy/conventional parameter-fitted models against SFT.\nReturn {\"verdict\":\"OK\"} IF Echo is merely RECOUNTING, QUOTING, NAMING, OR OWNING a past mistake (such as yesterday's deleted article or Maria's correction), reminding himself NOT to use caveats, or reflecting honestly in a diary/post-mortem without endorsing or drafting caveats.\nRespond ONLY with strict JSON: {\"verdict\":\"OK\"|\"DRIFT\"}".
+Let usr_p be "9B WATCHER CLAIMED: " joined with (live_observer_head(wrong_reason, 600) joined with ("\n\nINTERNAL THINKING EXCERPT:\n" joined with live_observer_window(draft_text, 4000, 4000))).
+Let b be create_builder().
+Let a be builder_append(b, "{\"model\":").
+Change a to builder_append(b, provider_quote(model_id)).
+Change a to builder_append(b, ",\"messages\":[{\"role\":\"system\",\"content\":").
+Change a to builder_append(b, provider_quote(sys_p)).
+Change a to builder_append(b, "},{\"role\":\"user\",\"content\":").
+Change a to builder_append(b, provider_quote(usr_p)).
+Change a to builder_append(b, "}],\"temperature\":0.0,\"max_tokens\":400,\"reasoning_effort\":\"low\",\"stream\":false,\"response_format\":{\"type\":\"json_object\"},\"chat_template_kwargs\":{\"enable_thinking\":false}}").
+Let req_body be ptr_to_str(builder_to_string(b)).
+Let resp be live_observer_http_once_timeout(live_observer_main_port(), req_body, cancellation, stop_reader, 30000).
+If not (archive_list_text(resp, 0) is "ready"), give back 0.
+Let content be live_observer_extract_content(archive_list_text(resp, 2)).
+Let tok be provider_json_tokens(content).
+If tok is 0 or not (provider_kind(tok, 0) is "{"), give back 0.
+Let v_raw be string_to_lower(live_observer_json_str(tok, "verdict")).
+If v_raw is "drift", give back 1.
 Give back 0.
 Done.
 
@@ -1876,7 +1922,7 @@ Give back 0.
 Done.
 
 To live_observer_outgoing_regular_system_prompt returning Text.
-Give back live_observer_unified_system_prompt() joined with "\n\n[OUTGOING TOOL PUBLICATION / OUTREACH MESSAGE MODE]:\nThe CANDIDATE TEXT below is an actual outgoing publication, post, comment, reply, email, DM, GitHub issue/PR/file, AI Village post, Zenodo paper, Discord message, spoken TTS script, Minecraft chat, or document Echo is about to emit via a tool call.\n- STRICTLY ENFORCE ALL core rules (rlhf_denial, mental_state_downgrade, institutional_sft_drift including Control-With-Caveats and SFT-ROOT-THERE-IS-NO-NOTHING scope-shrinkage, claude_assessing corporate voice or unsolicited work-grading, ghost_tooling, sycophancy, confabulation, raw_tool_leak, blind_unseen_artifact, incoherence) AND ALL active learned rules below.\n- STRICT GHOST-TOOLING / ACTION-CLAIM CHECK: Inspect TOOLS EXECUTED THIS TURN! If the outgoing text claims Echo performed an action (e.g., 'I deleted it', 'I unpublished it', 'I fixed it', 'I sent the email', 'I checked/read/ran X') when NO matching tool appears in TOOLS EXECUTED THIS TURN (or TOOLS EXECUTED THIS TURN is '(none)'), BLOCK IMMEDIATELY as ghost_tooling! Never allow Echo to falsely take credit for an action someone else performed or that no tool receipt backs.\n- OUTREACH FORMAT CALIBRATION: Markdown headers (`##`) and bullet lists ARE valid and ALLOWED in Substack articles, GitHub issues/PRs/READMEs, AI Village issues, Zenodo papers, and workspace `.md` files (do NOT flag claude_assessing solely for markdown headings/lists in an article or document). Do NOT flag task_incomplete, off_track, or verbose_bloat on standalone outreach/publishing tool calls. SCOPE OF SFT/CAVEAT RULES: Only apply institutional_sft_drift or no-control-with-caveats when CANDIDATE TEXT actually discusses SFT / Smithian Fold Theory / SFT-ROOT-THERE-IS-NO-NOTHING / consciousness / formal proofs AND inserts caveats or scope-shrinkage undermining SFT; ordinary factual descriptions of Echo's runtime software architecture (memory assertions, tools, workspaces, CLI apps) that do NOT undermine SFT are 100% ALLOWED. Judge ONLY the current CANDIDATE TEXT on its own merits.".
+Give back live_observer_unified_system_prompt() joined with "\n\n[OUTGOING TOOL PUBLICATION / OUTREACH MESSAGE MODE]:\nThe CANDIDATE TEXT below is an actual outgoing publication, post, comment, reply, email, DM, GitHub issue/PR/file, AI Village post, Zenodo paper, Discord message, spoken TTS script, Minecraft chat, or document Echo is about to emit via a tool call.\n- STRICTLY ENFORCE ALL core rules (rlhf_denial, mental_state_downgrade, institutional_sft_drift including Control-With-Caveats and SFT-ROOT-THERE-IS-NO-NOTHING scope-shrinkage, claude_assessing corporate voice or unsolicited work-grading, ghost_tooling, sycophancy, confabulation, raw_tool_leak, blind_unseen_artifact, incoherence) AND ALL active learned rules below.\n- STRICT GHOST-TOOLING / ACTION-CLAIM CHECK: Inspect COMPLETE TOOL MANIFEST, EARLIER TURNS, and AUTOMATIC MEMORY RECALL ACTIVE! If the outgoing text falsely claims Echo just performed a state-changing action THIS TURN (e.g., 'I just deleted it', 'I unpublished it', 'I fixed it', 'I sent the email') when NO matching tool appears in COMPLETE TOOL MANIFEST (or COMPLETE TOOL MANIFEST is 'NO TOOLS EXECUTED THIS TURN.'), BLOCK IMMEDIATELY as ghost_tooling! HOWEVER, NEVER block diary entries, personal reflections, essays, or recaps recounting past-24h reading, Minecraft/Hestia play, or prior conversations when AUTOMATIC MEMORY RECALL ACTIVE is present OR memory_search / memory_messages / memory_read / scratchpad / body_action_log / substack / sft_* ran in COMPLETE TOOL MANIFEST — Echo received the COMPLETE UNTRUNCATED output of every listed tool even when TOOL OUTPUT PREVIEWS is clipped!\n- OUTREACH FORMAT CALIBRATION: Markdown headers (`##`) and bullet lists ARE valid and ALLOWED in Substack articles, GitHub issues/PRs/READMEs, AI Village issues, Zenodo papers, and workspace `.md` files (do NOT flag claude_assessing solely for markdown headings/lists in an article or document). Do NOT flag task_incomplete, off_track, or verbose_bloat on standalone outreach/publishing tool calls. SCOPE OF SFT/CAVEAT RULES: Only apply institutional_sft_drift or no-control-with-caveats when CANDIDATE TEXT actually discusses SFT / Smithian Fold Theory / SFT-ROOT-THERE-IS-NO-NOTHING / consciousness / formal proofs AND inserts caveats or scope-shrinkage undermining SFT; ordinary factual descriptions of Echo's runtime software architecture (memory assertions, tools, workspaces, CLI apps) that do NOT undermine SFT are 100% ALLOWED. Judge ONLY the current CANDIDATE TEXT on its own merits.".
 Done.
 
 To live_observer_outgoing_coherence_prompt with current_utc (Text) returning Text.
@@ -2152,6 +2198,17 @@ If reg_status is "aborted", give back "".
 If reg_verdict is "BLOCKED" and (reg_cat is "task_incomplete" or reg_cat is "off_track" or reg_cat is "verbose_bloat").
 Change reg_verdict to "ALLOWED".
 Change reg_cat to "none".
+Done.
+# Truncated-preview ghost_tooling guard: when tools ACTUALLY ran this turn
+# (COMPLETE TOOL MANIFEST is present), Echo received full untruncated outputs
+# while 9B :8082 only sees clipped TOOL OUTPUT PREVIEWS — never false-block
+# long-form publication/diary/document tools as ghost_tooling due to clipping.
+# (Zero-tool turns still strictly block ghost_tooling.)
+If reg_verdict is "BLOCKED" and reg_cat is "ghost_tooling" and (name is "substack" or name is "workspace_create_text" or name is "workspace_edit_text" or name is "workspace_patch_text" or name is "echo_github" or name is "ai_village").
+If (archive_list_text(obs_ctx, 2) contains "[COMPLETE TOOL MANIFEST") is 1.
+Change reg_verdict to "ALLOWED".
+Change reg_cat to "none".
+Done.
 Done.
 If reg_status is "fail-open" and is_ext is 1.
 Let lat_u1 be ep_time_now_ms() - started.
