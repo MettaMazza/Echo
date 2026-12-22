@@ -1,4 +1,16 @@
-# Echo Core — Current Verified Release (`echo-rsi-autoheal-v4c100-20261222`)
+# Echo Core — Current Verified Release (`echo-rsi-autoheal-v4c101-20261222`)
+
+- **Release:** `echo-rsi-autoheal-v4c101-20261222` (pure 100% native Ernos `610bc18`)
+- **Changes over `v4c100`:**
+  1. **Admin-only `schedule` (`app/security/tool_policy.ep`, `app/context/session_messages.ep`, `app/jobs/schedule_store.ep`):** Moves `jobs.schedule` from `"user"` to `"admin"` across capability policy, tool schema exposure, and schedule origin verification, while keeping `schedule` permitted for authenticated admins in both public guild channels and private DMs so non-admin Discord users cannot create recurring background wakeups.
+  2. **Admin-only `self_check_rules` mutations in shared group channels (`app/agent/live_observer.ep`):** Blocks non-admin `add`/`update`/`load`/`unload`/`remove` mutations to `self_check_rules` in shared group conversations (`echo_group_sessions`), returning `admin-required`, while preserving `list` for all users and full admin control everywhere.
+  3. **Historical Deferred Tool-Call Replay Wrapping (`app/tools/compact_tool_catalog.ep`, `app/agent/run_messages.ep`):** Automatically replays pre-`v4c98` historical non-core tool calls (e.g. `substack`, `body_action_log`, `sft_lean_prove`) wrapped as `tool_invoke({"name": ..., "arguments": ...})` in compact-catalog sessions (preserving direct calls in specialized `embodiment-wake:` and `watch-segment:` runs), preventing `llama.cpp` GBNF direct-call substitution loops in long-lived channels.
+  4. **Explicit `matched_tool` in `tool_search` (`app/tools/tool_discovery.ep`):** Emits `"matched_tool": "<name>"` immediately after `"status": "found"` so both Echo and `:8082` Observer see the exact matched tool name immediately and never mistake description fallback matches for the queried tool.
+- **Native Epilog Tests:** 9/9 passing (`tests/test_v4c93_*` through `tests/test_v4c101_non_admin_tool_hardening.ep`).
+
+---
+
+## Previous Release (`echo-rsi-autoheal-v4c100-20261222`)
 
 - **Release:** `echo-rsi-autoheal-v4c100-20261222` (pure 100% native Ernos `610bc18`)
 - **Changes over `v4c99`:**
