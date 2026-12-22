@@ -1,3 +1,14 @@
+# Echo Core — Current Verified Release (`echo-rsi-autoheal-v4c100-20261222`)
+
+- **Release:** `echo-rsi-autoheal-v4c100-20261222` (pure 100% native Ernos `610bc18`)
+- **Changes over `v4c99`:**
+  1. **Host-authenticated `#EchoPlays` Discord admin verification (`app/discord_actions.ep`, `app/discord/echoplays_bridge.ep`):** Passes the configured Discord admin snowflakes into `discord_echoplays_worker` and verifies `author.id` against `admins`, forwarding `"author_id"` and `"is_admin": true|false` over the `_hub_token`-authenticated Embodiment Hub bridge so Maria's verified admin chat (`mazzamaria` / `echoskeys` "Echo's Server") is recognized rather than treated as untrusted external chat.
+  2. **Clean non-blocking embodiment & power feedback statuses (`app/feedback.ep`):** Adds `started-background`, `appended-chain`, `appended`, `mc-start-queued`, `mc-start-queued-autonomy-paused`, `mc-stop-queued-resuming-autonomy`, and `already-off-or-stopping` to `feedback_success` so non-blocking queued Minecraft actions and clean `/mcon`/`/mcoff` handoffs no longer emit false "needs attention" / "completion not confirmed" warnings.
+  3. **`automatic-memory` backlog headroom (`app/memory/automatic.ep`):** Raises `max_tokens` from `2048` to `4096` while keeping `reasoning_effort="none"`, `reasoning_budget_tokens=0`, and `chat_template_kwargs.enable_thinking=false`.
+- **Native Epilog Tests:** 8/8 passing (`tests/test_v4c93_*` through `tests/test_v4c100_feedback_and_echoplays_admin.ep`).
+
+---
+
 # Current deployed build — 22 December 2026
 
 The installed release is **`echo-rsi-autoheal-v4c99-20261222`** (compiled with and pinned to Ernos **v1.0.0**, upstream `610bc18`, with both `epc` and `ernos` installed across both the host RSI runtime and sandboxed workspace execution runtime, and the entire Echo Ernos codebase in plain-English Fluid Prose, paired with the live self-monitor worker synced in `app/monitor/` & `tools/monitor/`). This publication reconciles the public repository's `app/`, `engine/`, and `tests/` source trees, `tools/monitor/`, and `tools/operations/` helpers with the locally running Echo deployment; it does not include models, private archives, credentials, or personal identity prompts.
