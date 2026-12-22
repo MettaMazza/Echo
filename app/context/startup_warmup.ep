@@ -1,10 +1,12 @@
 Use "session_messages".
 Use "../providers/local_json".
 
-# Startup-only cache preparation, never an agent turn. Reconstruct the latest
-# authorized Discord session(s) with current visibility checks, including their
-# retained memory prefix, using the exact template parameters of live turns.
-# No output is executed and no conversation event is written.
+# Startup/post-deploy cache preparation, never an agent turn. Reconstructs the
+# latest authorized Admin + Public Discord sessions with live visibility checks,
+# retained memory prefix, and exact live template parameters (inside
+# local.echo.agent's own launcher environment for 100% tool/prompt parity).
+# Warmup receipts live exclusively in the dedicated system session
+# "system:startup-prefix-warmup" and never write into user conversation sessions.
 To startup_warm_exchange with port (Number), method (Text), path (Text), and body (Text) returning List.
 Let library be ep_dlopen("/usr/lib/libSystem.B.dylib").
 If library is 0, give back ["platform-error"].
@@ -20,6 +22,48 @@ Let released be http_stream_release(reader).
 Let closed be net_close(descriptor).
 Change closed to ep_dlclose(library).
 Give back result.
+Done.
+
+To startup_warm_fingerprint with database (Number) and run (Text) returning Text.
+Let sys_p be echo_system_prompt(database, run).
+Let tools_p be session_tool_schemas_owned(database, run).
+Give back ep_sha256(sys_p joined with ("\n" joined with tools_p)).
+Done.
+
+To startup_warm_latest_row with database (Number) and role (Text) returning List.
+Let q be "SELECT r.run,r.session FROM echo_events e JOIN echo_runs r ON r.run=json_extract(e.payload,'$.run_id') JOIN echo_run_authority a ON a.run=r.run WHERE e.kind='model_request' AND json_valid(e.payload) AND COALESCE(json_extract(e.payload,'$.purpose'),'foreground')='foreground' AND r.run LIKE 'discord-%' AND a.role=?1 ORDER BY e.sequence DESC LIMIT 1;".
+Give back history_collect_one(checkpoint_prepare(database, q, [role])).
+Done.
+
+To startup_warm_role_done with database (Number), role (Text), and fingerprint (Text) returning Number.
+If string_length(fingerprint) is 0, give back 1.
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT 1 FROM echo_events WHERE session='system:startup-prefix-warmup' AND kind='startup_prefix_warmed' AND json_valid(payload) AND json_extract(payload,'$.role')=?1 AND json_extract(payload,'$.fingerprint')=?2 LIMIT 1;", [role, fingerprint])).
+If archive_list_text(row, 0) is "found", give back 1.
+Give back 0.
+Done.
+
+To startup_warm_record with database (Number), role (Text), run (Text), and fingerprint (Text) returning Number.
+Let ensure_rc be sql_execute(database, "INSERT OR IGNORE INTO echo_sessions(session,title,created) VALUES('system:startup-prefix-warmup','Startup prefix warmup','unix-ms:0');").
+Let bsha be ptr_to_str(get_env("ECHO_RUNTIME_BUILD_SHA256")).
+Let payload be "{\"role\":" joined with (provider_quote(role) joined with (",\"run\":" joined with (provider_quote(run) joined with (",\"fingerprint\":" joined with (provider_quote(fingerprint) joined with (",\"build_sha\":" joined with (provider_quote(bsha) joined with "}"))))))).
+Let ev_id be "startup-warm:" joined with (role joined with (":" joined with substring(fingerprint, 0, 16))).
+Let exists_row be history_collect_one(checkpoint_prepare(database, "SELECT 1 FROM echo_events WHERE event=?1 LIMIT 1;", [ev_id])).
+If archive_list_text(exists_row, 0) is "found", give back 0.
+Give back archive_append(database, "system:startup-prefix-warmup", ev_id, "startup_prefix_warmed", payload, "unix-ms:" joined with int_to_string(ep_time_now_ms())).
+Done.
+
+To startup_warm_needed with database (Number) returning Number.
+Let admin_row be startup_warm_latest_row(database, "admin").
+If archive_list_text(admin_row, 0) is "found".
+Let afp be startup_warm_fingerprint(database, archive_list_text(admin_row, 1)).
+If startup_warm_role_done(database, "admin", afp) is 0, give back 1.
+Done.
+Let pub_row be startup_warm_latest_row(database, "user").
+If archive_list_text(pub_row, 0) is "found".
+Let pfp be startup_warm_fingerprint(database, archive_list_text(pub_row, 1)).
+If startup_warm_role_done(database, "user", pfp) is 0, give back 1.
+Done.
+Give back 0.
 Done.
 
 To startup_warm_one_run with database (Number), run (Text), and session (Text) returning Number.
@@ -53,18 +97,39 @@ Say "Authorized session prefix warmed before accepting requests: " joined with r
 Give back 0.
 Done.
 
-To startup_warm_prefix with database (Number) returning Number.
-If not (ptr_to_str(get_env("ECHO_STARTUP_WARM_PREFIX")) is "1"), give back 0.
-# Warm latest Admin Discord session AND latest non-admin (public) Discord session
-Let admin_row be history_collect_one(archive_prepare(database, "SELECT r.run,r.session FROM echo_events e JOIN echo_runs r ON r.run=json_extract(e.payload,'$.run_id') JOIN echo_run_authority a ON a.run=r.run WHERE e.kind='model_request' AND json_valid(e.payload) AND COALESCE(json_extract(e.payload,'$.purpose'),'foreground')='foreground' AND r.run LIKE 'discord-%' AND a.role='admin' ORDER BY e.sequence DESC LIMIT 1;")).
+To startup_warm_prefix_auto with database (Number) returning Number.
+Let admin_row be startup_warm_latest_row(database, "admin").
 If archive_list_text(admin_row, 0) is "found".
-Let rc1 be startup_warm_one_run(database, archive_list_text(admin_row, 1), archive_list_text(admin_row, 2)).
-If rc1 is not 0, give back rc1.
+Let arun be archive_list_text(admin_row, 1).
+Let asess be archive_list_text(admin_row, 2).
+Let afp be startup_warm_fingerprint(database, arun).
+If startup_warm_role_done(database, "admin", afp) is 0.
+Let rc1 be startup_warm_one_run(database, arun, asess).
+If rc1 is 0.
+Let rec1 be startup_warm_record(database, "admin", arun, afp).
+Otherwise.
+Give back rc1.
 Done.
-Let pub_row be history_collect_one(archive_prepare(database, "SELECT r.run,r.session FROM echo_events e JOIN echo_runs r ON r.run=json_extract(e.payload,'$.run_id') JOIN echo_run_authority a ON a.run=r.run WHERE e.kind='model_request' AND json_valid(e.payload) AND COALESCE(json_extract(e.payload,'$.purpose'),'foreground')='foreground' AND r.run LIKE 'discord-%' AND a.role='user' ORDER BY e.sequence DESC LIMIT 1;")).
+Done.
+Done.
+Let pub_row be startup_warm_latest_row(database, "user").
 If archive_list_text(pub_row, 0) is "found".
-Let rc2 be startup_warm_one_run(database, archive_list_text(pub_row, 1), archive_list_text(pub_row, 2)).
-If rc2 is not 0, give back rc2.
+Let prun be archive_list_text(pub_row, 1).
+Let psess be archive_list_text(pub_row, 2).
+Let pfp be startup_warm_fingerprint(database, prun).
+If startup_warm_role_done(database, "user", pfp) is 0.
+Let rc2 be startup_warm_one_run(database, prun, psess).
+If rc2 is 0.
+Let rec2 be startup_warm_record(database, "user", prun, pfp).
+Otherwise.
+Give back rc2.
+Done.
+Done.
 Done.
 Give back 0.
+Done.
+
+To startup_warm_prefix with database (Number) returning Number.
+If not (ptr_to_str(get_env("ECHO_STARTUP_WARM_PREFIX")) is "1"), give back 0.
+Give back startup_warm_prefix_auto(database).
 Done.
