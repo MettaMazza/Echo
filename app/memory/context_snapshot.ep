@@ -147,6 +147,13 @@ Let base be content.
 Let base_records be records.
 Let delta be "".
 Let inherited_records be "[]".
+Let same_sess_row be history_collect_one(checkpoint_prepare(database, "SELECT COALESCE(json_extract(payload,'$.base'),'') FROM echo_events WHERE session=?1 AND kind='memory_context_snapshot' AND json_valid(payload) AND json_extract(payload,'$.run_id')<>?2 AND json_type(payload,'$.base')='text' ORDER BY sequence DESC LIMIT 1;", [archive_list_text(owner, 0), run])).
+Let is_fresh_session be 1.
+Let same_sess_base be "".
+If archive_list_text(same_sess_row, 0) is "found" and string_length(archive_list_text(same_sess_row, 1)) is greater than 0.
+Change is_fresh_session to 0.
+Change same_sess_base to archive_list_text(same_sess_row, 1).
+Done.
 Let context_snapshot_arguments_5 be an empty list.
 Change rooted_argument_value to archive_list_text(owner, 0).
 Change rooted_argument_added to append_list(context_snapshot_arguments_5, rooted_argument_value).
@@ -158,7 +165,9 @@ Let prior_query be "SELECT json_extract(CASE WHEN json_valid(payload) THEN paylo
 If string_length(group_memory_scope(database, run)) is greater than 0.
 Change rooted_argument_value to eligible.
 Change rooted_argument_added to append_list(context_snapshot_arguments_5, rooted_argument_value).
-Change prior_query to "WITH candidates AS NOT MATERIALIZED (SELECT e.sequence,json_extract(e.payload,'$.base') AS base,CASE WHEN json_extract(e.payload,'$.base')=json_extract(e.payload,'$.content') THEN json_extract(e.payload,'$.records') ELSE NULL END AS records FROM (SELECT DISTINCT ms.session FROM echo_group_sessions mc JOIN echo_group_sessions ms ON ms.group_id=mc.group_id AND ms.revision=mc.revision WHERE mc.session=?1) allowed CROSS JOIN echo_events e ON e.session=allowed.session WHERE e.kind='memory_context_snapshot' AND json_valid(e.payload) AND json_type(e.payload,'$.base')='text' AND json_extract(e.payload,'$.run_id')<>?3 AND e.sequence>COALESCE((SELECT boundary.sequence FROM echo_active_context active JOIN echo_checkpoints checkpoint ON checkpoint.identity=active.checkpoint JOIN echo_events boundary ON boundary.event=checkpoint.source_end WHERE active.session=?1),0) AND " joined with (group_memory_session_sql(database, "?1", "e.session") joined with "), fresh_records AS MATERIALIZED (SELECT json_extract(value,'$.identity') AS identity,json_remove(value,'$.quotation') AS metadata,json_extract(value,'$.quotation') AS quotation FROM json_each(?4)) SELECT c.base,c.records FROM candidates c WHERE json_type(c.records)='array' AND NOT EXISTS(SELECT 1 FROM json_each(c.records) old WHERE NOT EXISTS(SELECT 1 FROM fresh_records fresh WHERE fresh.identity=json_extract(old.value,'$.identity') AND fresh.metadata=json_remove(old.value,'$.quotation') AND length(json_extract(old.value,'$.quotation'))>0 AND instr(fresh.quotation,json_extract(old.value,'$.quotation'))>0)) ORDER BY c.sequence DESC LIMIT 1;").
+Change rooted_argument_value to same_sess_base.
+Change rooted_argument_added to append_list(context_snapshot_arguments_5, rooted_argument_value).
+Change prior_query to "WITH candidates AS NOT MATERIALIZED (SELECT e.sequence,json_extract(e.payload,'$.base') AS base,CASE WHEN json_extract(e.payload,'$.base')=json_extract(e.payload,'$.content') THEN json_extract(e.payload,'$.records') ELSE NULL END AS records FROM (SELECT DISTINCT ms.session FROM echo_group_sessions mc JOIN echo_group_sessions ms ON ms.group_id=mc.group_id AND ms.revision=mc.revision WHERE mc.session=?1) allowed CROSS JOIN echo_events e ON e.session=allowed.session WHERE e.kind='memory_context_snapshot' AND json_valid(e.payload) AND json_type(e.payload,'$.base')='text' AND json_extract(e.payload,'$.run_id')<>?3 AND e.sequence>COALESCE((SELECT boundary.sequence FROM echo_active_context active JOIN echo_checkpoints checkpoint ON checkpoint.identity=active.checkpoint JOIN echo_events boundary ON boundary.event=checkpoint.source_end WHERE active.session=?1),0) AND " joined with (group_memory_session_sql(database, "?1", "e.session") joined with "), fresh_records AS MATERIALIZED (SELECT json_extract(value,'$.identity') AS identity,json_remove(value,'$.quotation') AS metadata,json_extract(value,'$.quotation') AS quotation FROM json_each(?4)) SELECT c.base,c.records FROM candidates c WHERE json_type(c.records)='array' AND NOT EXISTS(SELECT 1 FROM json_each(c.records) old WHERE NOT EXISTS(SELECT 1 FROM fresh_records fresh WHERE fresh.identity=json_extract(old.value,'$.identity') AND fresh.metadata=json_remove(old.value,'$.quotation') AND length(json_extract(old.value,'$.quotation'))>0 AND instr(fresh.quotation,json_extract(old.value,'$.quotation'))>0)) ORDER BY CASE WHEN ?5<>'' AND c.base=?5 THEN 0 ELSE 1 END, c.sequence DESC LIMIT 1;").
 Done.
 Let prior be history_collect_one(checkpoint_prepare(database, prior_query, context_snapshot_arguments_5)).
 If archive_list_text(prior, 0) is "found" and string_length(memory_archive_principal(database, run)) is greater than 0.
@@ -181,11 +190,12 @@ Done.
 If archive_list_text(prior, 0) is "found" and string_length(group_memory_scope(database, run)) is greater than 0.
 Change base to archive_list_text(prior, 1).
 Change base_records to archive_list_text(prior, 2).
-Let inherited be memory_context_reusable_delta(database, run, base, eligible).
-If archive_list_text(inherited, 0) is "found".
-Change delta to archive_list_text(inherited, 1).
-Change inherited_records to archive_list_text(inherited, 2).
-Done.
+# Never snowball multi-session inherited deltas across unrelated new sessions
+# (previously stacked 14+ historical delta blocks -> 79K+ chars on Turn 1).
+# Keep base frozen mid-session; on a fresh session Turn 1, cleanly rebase to
+# base = content (delta = "") whenever reusing an older base would require a
+# large (>16K) or net-larger delta, preserving 100% of recalled memories while
+# giving subsequent sessions a fresh, warm, compact base checkpoint.
 Let context_snapshot_arguments_7 be an empty list.
 Change rooted_argument_value to records.
 Change rooted_argument_added to append_list(context_snapshot_arguments_7, rooted_argument_value).
@@ -207,9 +217,16 @@ Give back ["error", "", "", ""].
 Done.
 If not (archive_list_text(additions, 1) is "[]").
 Let additional_context be group_memory_delta_from_records(archive_list_text(additions, 1)).
+If is_fresh_session is 1 and (string_length(additional_context) is greater than 16384 or (string_length(base) + string_length(additional_context)) is greater than (string_length(content) + 4096)).
+Change base to content.
+Change base_records to records.
+Change delta to "".
+Change inherited_records to "[]".
+Otherwise.
 If string_length(delta) is greater than 0.
 Change delta to delta joined with ("\n" joined with additional_context).
 Otherwise, change delta to additional_context.
+Done.
 Done.
 Done.
 Let context_ms be ep_time_now_ms() - context_started.

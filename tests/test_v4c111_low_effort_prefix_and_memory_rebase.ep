@@ -1,0 +1,83 @@
+Use "../app/context/session_messages".
+Use "../app/context/system_awareness".
+Use "../app/memory/context_snapshot".
+
+To fail_v4c111 with msg (Text) returning Number.
+Say "FAIL v4c111: " joined with msg.
+Give back 1.
+Done.
+
+To main returning Number.
+Let db_path be "/tmp/test_v4c111_fixture.sqlite".
+If file_exists(db_path), let rm0 be fs_delete_file(db_path).
+Let db be archive_open(db_path).
+If db is 0, give back fail_v4c111("archive_open failed").
+
+# Ensure core + authority schemas exist
+Let s0 be agent_run_schema(db).
+Let r0 be sql_execute(db, "CREATE TABLE IF NOT EXISTS echo_sessions(session TEXT PRIMARY KEY,title TEXT NOT NULL,created TEXT NOT NULL);").
+Let r1a be sql_execute(db, "CREATE TABLE IF NOT EXISTS echo_principals(identity TEXT PRIMARY KEY,role TEXT NOT NULL,revoked INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS echo_devices(device TEXT PRIMARY KEY,name TEXT NOT NULL,credential_hash TEXT NOT NULL,revoked INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS echo_principal_devices(principal TEXT NOT NULL,device TEXT NOT NULL,PRIMARY KEY(principal,device)); CREATE TABLE IF NOT EXISTS echo_authority_events(identity TEXT PRIMARY KEY,principal TEXT NOT NULL); CREATE TABLE IF NOT EXISTS echo_principal_revocations(identity TEXT PRIMARY KEY,principal TEXT NOT NULL); CREATE TABLE IF NOT EXISTS echo_device_link_events(identity TEXT PRIMARY KEY,device TEXT NOT NULL); CREATE TABLE IF NOT EXISTS echo_session_owners(session TEXT PRIMARY KEY,device TEXT NOT NULL);").
+Let r1 be sql_execute(db, "CREATE TABLE IF NOT EXISTS echo_run_authority(run TEXT PRIMARY KEY,device TEXT NOT NULL,principal TEXT NOT NULL,role TEXT NOT NULL,role_revision INTEGER NOT NULL DEFAULT 0,revocation_revision INTEGER NOT NULL DEFAULT 0,link_revision INTEGER NOT NULL DEFAULT 0);").
+Let r2 be sql_execute(db, "CREATE TABLE IF NOT EXISTS echo_discord_binding(singleton INTEGER PRIMARY KEY, bot TEXT NOT NULL); INSERT OR IGNORE INTO echo_discord_binding(singleton,bot) VALUES(1,'1559932799559934065');").
+Let r3 be sql_execute(db, "INSERT INTO echo_sessions(session,title,created) VALUES('sess-admin','Admin','unix-ms:1'),('sess-pub-low','PubLow','unix-ms:1'),('sess-pub-high','PubHigh','unix-ms:1'); INSERT INTO echo_principals VALUES('p-admin','admin',0),('p-user','user',0); INSERT INTO echo_devices VALUES('d-admin','d-admin','h1',0),('d-user','d-user','h2',0); INSERT INTO echo_principal_devices VALUES('p-admin','d-admin'),('p-user','d-user'); INSERT INTO echo_session_owners VALUES('sess-admin','d-admin'),('sess-pub-low','d-user'),('sess-pub-high','d-user');").
+Let u1 be archive_append(db, "sess-admin", "ev-u1", "user", "hi", "unix-ms:5").
+Let u2 be archive_append(db, "sess-pub-low", "ev-u2", "user", "hi there", "unix-ms:6").
+Let u3 be archive_append(db, "sess-pub-high", "ev-u3", "user", "solve this", "unix-ms:7").
+Let r4 be sql_execute(db, "INSERT INTO echo_runs(run,session,objective_event,last_event,state) VALUES('discord-message:2001','sess-admin','ev-u1','ev-u1','generating'),('discord-message:2002','sess-pub-low','ev-u2','ev-u2','generating'),('discord-message:2003','sess-pub-high','ev-u3','ev-u3','generating');").
+Let r5 be sql_execute(db, "INSERT INTO echo_run_authority VALUES('discord-message:2001','d-admin','p-admin','admin',0,0,0),('discord-message:2002','d-user','p-user','user',0,0,0),('discord-message:2003','d-user','p-user','user',0,0,0);").
+
+# 1A. Turn-1 low effort actually emits native reasoning_effort="low" (NOT "medium"), with zero budget cap
+Let low_t1 be session_request_body_owned_effort(db, "discord-message:2002", "m", "[]", "low").
+If (low_t1 contains "\"reasoning_effort\":\"low\"") is 0, give back fail_v4c111("Turn-1 low effort must emit reasoning_effort=low").
+If (low_t1 contains "\"reasoning_budget_tokens\"") is not 0, give back fail_v4c111("Turn-1 low effort must not hard-cap reasoning_budget_tokens").
+If (low_t1 contains "instead of spending an extra tool round-trip like `discord_reaction`") is 0, give back fail_v4c111("low effort notice missing direct-reply no-extra-reaction guidance").
+
+# 1B. Turn-1 high effort emits "medium" (maps to high in NemoChonk template)
+Let high_t1 be session_request_body_owned_effort(db, "discord-message:2003", "m", "[]", "high").
+If (high_t1 contains "\"reasoning_effort\":\"medium\"") is 0, give back fail_v4c111("Turn-1 high effort must emit reasoning_effort=medium").
+
+# 1C. Turn-2 KV-cache pinning: once a session starts with "medium", a subsequent "low" turn stays pinned to "medium"
+Let req_m be archive_append(db, "sess-pub-high", "ev-req-m", "model_request", "{\"run_id\":\"discord-message:2003\",\"request_body\":\"{\\\"reasoning_effort\\\":\\\"medium\\\"}\"}", "unix-ms:10").
+Let pinned_m be session_request_body_owned_effort(db, "discord-message:2003", "m", "[]", "low").
+If (pinned_m contains "\"reasoning_effort\":\"medium\"") is 0, give back fail_v4c111("Turn-2 in medium session must stay pinned to medium for KV cache").
+
+# 1D. Turn-2 KV-cache pinning: once a session starts with "low", Turn-2 stays pinned to "low" unless explicitly overridden
+Let req_l be archive_append(db, "sess-pub-low", "ev-req-l", "model_request", "{\"run_id\":\"discord-message:2002\",\"request_body\":\"{\\\"reasoning_effort\\\":\\\"low\\\"}\"}", "unix-ms:11").
+Let pinned_l be session_request_body_owned_effort(db, "discord-message:2002", "m", "[]", "high").
+If (pinned_l contains "\"reasoning_effort\":\"low\"") is 0, give back fail_v4c111("Turn-2 in low session must stay pinned to low for KV cache").
+
+# Explicit set_reasoning_effort override unlocks switching to high ("medium")
+Let ov_ev be archive_append(db, "sess-pub-low", "ev-ov-h", "echo_reasoning_override", "{\"run_id\":\"discord-message:2002\",\"scope\":\"session\",\"effort\":\"high\"}", "unix-ms:12").
+Let unpinned_h be session_request_body_owned_effort(db, "discord-message:2002", "m", "[]", "high").
+If (unpinned_h contains "\"reasoning_effort\":\"medium\"") is 0, give back fail_v4c111("Explicit override to high must switch template effort to medium").
+
+# 2A. Non-admin system prompt MUST be an exact byte-for-byte prefix of admin system prompt (100% prefix cache alignment)
+Let prof_path be "/tmp/test_v4c111_arch.txt".
+Let wp be write_file(prof_path, "Echo Architecture Test").
+Let sp_env be set_env("ECHO_SYSTEM_PROFILE", prof_path).
+Let admin_sys be echo_system_prompt(db, "discord-message:2001").
+Let pub_sys be echo_system_prompt(db, "discord-message:2002").
+If string_length(pub_sys) is less than 1000, give back fail_v4c111("pub_sys unexpectedly short").
+If string_index_of(admin_sys, pub_sys) is not 0, give back fail_v4c111("non-admin system prompt is NOT an exact leading prefix of admin system prompt").
+If (pub_sys contains "instead of spending an extra `discord_reaction` tool round-trip") is 0, give back fail_v4c111("system prompt missing casual greeting reaction guidance").
+If (pub_sys contains "a warm greeting, or a moment") is not 0, give back fail_v4c111("system prompt still urges discord_reaction on a warm greeting").
+
+# 2B. Shared user tools (tool_search, sft_search) appear BEFORE admin-only host_read_text in admin tool catalog
+Let admin_tools be session_tool_schemas_owned_full(db, "discord-message:2001").
+Let pos_tsearch be string_index_of(admin_tools, "\"name\":\"tool_search\"").
+Let pos_hread be string_index_of(admin_tools, "\"name\":\"host_read_text\"").
+If pos_tsearch is less than 0 or pos_hread is less than 0, give back fail_v4c111("missing tool_search or host_read_text in admin catalog").
+If pos_tsearch is greater than pos_hread, give back fail_v4c111("admin-only host_read_text still precedes shared tool_search").
+
+# 3. Verify context_snapshot.ep source stops cross-session snowballing and includes fresh-session rebase guard
+Let cs_src be ptr_to_str(read_file("app/memory/context_snapshot.ep")).
+If (cs_src contains "Let inherited be memory_context_reusable_delta(") is not 0, give back fail_v4c111("context_snapshot.ep still calls cross-session snowball memory_context_reusable_delta").
+If (cs_src contains "If is_fresh_session is 1 and (string_length(additional_context) is greater than 16384") is 0, give back fail_v4c111("context_snapshot.ep missing fresh-session rebase guard").
+If (cs_src contains "ORDER BY CASE WHEN ?5<>'' AND c.base=?5 THEN 0 ELSE 1 END, c.sequence DESC LIMIT 1;") is 0, give back fail_v4c111("context_snapshot.ep missing same-session base pinning in prior_query").
+
+Let cl be sql_close(db).
+If file_exists(db_path), let rm1 be fs_delete_file(db_path).
+If file_exists(prof_path), let rm2 be fs_delete_file(prof_path).
+Say "PASS test_v4c111_low_effort_prefix_and_memory_rebase".
+Give back 0.
+Done.
