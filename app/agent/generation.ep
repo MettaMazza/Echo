@@ -22,13 +22,24 @@ Done.
 If autonomy_free_mode(database, run) is 1.
 Give back 0.
 Done.
-If autonomy_enabled(database, run) is 0.
+Let is_auto be autonomy_enabled(database, run).
+If is_auto is 0.
 Let close_sum_chk be history_collect_one(checkpoint_prepare(database, "SELECT 1 FROM echo_events q WHERE q.kind='autonomy_summary_requested' AND json_extract(q.payload,'$.run_id')=?1 AND NOT EXISTS(SELECT 1 FROM echo_events f WHERE json_extract(f.payload,'$.run_id')=?1 AND f.sequence>q.sequence AND f.kind IN ('assistant_final','user_guidance','guidance_received','autonomy_enabled')) LIMIT 1;", [run])).
 If archive_list_text(close_sum_chk, 0) is "found", give back 0.
 Done.
+Let is_assigned_auto be 0.
+If is_auto is 1 and autonomy_paused(database, run) is 0.
+Change is_assigned_auto to 1.
+Done.
 Let cl_state be task_checklist_state(database, run).
 Let enforce be 0.
-If cl_state is "pending", change enforce to 1.
+If is_assigned_auto is 1.
+# In active user-assigned /auto mode (non-free, unpaused, autoOff not called),
+# NEVER permit a zero-tool-call plain-text assistant_final wrap-up or interim
+# gap report (not even while delegated children are running).
+Change enforce to 1.
+Otherwise if cl_state is "pending".
+Change enforce to 1.
 Otherwise if cl_state is "revise".
 Let rsi_pending be history_collect_one(checkpoint_prepare(database, "SELECT COUNT(*) FROM echo_events g WHERE g.kind IN ('rsi_failure_feedback','rsi_cycle_continue') AND json_extract(g.payload,'$.run_id')=?1 AND NOT EXISTS(SELECT 1 FROM echo_events c WHERE c.kind='rsi_candidate_request' AND json_extract(c.payload,'$.run_id')=?1 AND c.sequence>g.sequence) AND NOT EXISTS(SELECT 1 FROM echo_events cl WHERE cl.kind='rsi_cycle_closed' AND json_extract(cl.payload,'$.run_id')=?1 AND cl.sequence>g.sequence) AND NOT EXISTS(SELECT 1 FROM echo_events u WHERE u.kind='user_guidance' AND json_extract(u.payload,'$.run_id')=?1 AND u.sequence>g.sequence);", [run])).
 If archive_list_text(rsi_pending, 0) is "found" and not (archive_list_text(rsi_pending, 1) is "0").
@@ -36,11 +47,14 @@ Change enforce to 1.
 Done.
 Done.
 If enforce is 0, give back 0.
+# Only non-/auto foreground runs may return an interim text reply while delegated children run.
+If is_assigned_auto is 0.
 Let del_schema be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_master WHERE name='echo_delegations';")).
 If archive_list_text(del_schema, 0) is "found".
 Let active_children be history_collect_one(checkpoint_prepare(database, "SELECT COUNT(*) FROM echo_delegations d JOIN echo_runs r ON r.run=d.child WHERE d.parent=?1 AND r.state NOT IN ('completed','failed','cancelled','waiting');", [run])).
 If not (archive_list_text(active_children, 0) is "found") or not (archive_list_text(active_children, 1) is "0").
 Give back 0.
+Done.
 Done.
 Done.
 Let inflight_rsi be history_collect_one(checkpoint_prepare(database, "SELECT COUNT(*) FROM echo_events c WHERE c.kind='rsi_candidate_request' AND ((json_extract(c.payload,'$.run_id')=?1 AND NOT EXISTS(SELECT 1 FROM echo_events f WHERE f.kind IN ('rsi_failure_feedback','rsi_followup_outcome','rsi_cycle_continue') AND json_extract(f.payload,'$.run_id')=?1 AND f.sequence>c.sequence)) OR (c.session=(SELECT r.session FROM echo_runs r WHERE r.run=?1) AND NOT EXISTS(SELECT 1 FROM echo_events o WHERE o.kind='rsi_followup_outcome' AND json_valid(o.payload) AND json_extract(o.payload,'$.request')=c.event)));", [run])).
@@ -49,7 +63,9 @@ Give back 0.
 Done.
 Let consecutive be history_collect_one(checkpoint_prepare(database, "SELECT COUNT(*) FROM echo_events e WHERE e.kind='agent_recovered' AND json_extract(e.payload,'$.run_id')=?1 AND json_extract(e.payload,'$.reason')='pending-checklist-continuation' AND e.sequence>COALESCE((SELECT MAX(p.sequence) FROM echo_events p WHERE p.kind IN ('tool_call','task_checklist','user_guidance','delegation_results','rsi_failure_feedback','rsi_cycle_continue') AND json_extract(p.payload,'$.run_id')=?1),0);", [run])).
 If not (archive_list_text(consecutive, 0) is "found"), give back 0.
-If string_to_int(archive_list_text(consecutive, 1)) is at least 2, give back 0.
+Let max_consec be 2.
+If is_assigned_auto is 1, change max_consec to 3.
+If string_to_int(archive_list_text(consecutive, 1)) is at least max_consec, give back 0.
 Give back 1.
 Done.
 
@@ -238,7 +254,11 @@ If protocol_reply is 1.
 Change payload to payload joined with ",\"reason\":\"unparsed-tool-response\",\"recovery\":\"The provider returned tool protocol as reply text. No calls from that text were executed. Original traces and completed work are retained. Retry with the structured tool channel or return the completed report.\"".
 Done.
 If pending_checklist_reply is 1.
+If autonomy_enabled(database, run) is 1 and autonomy_free_mode(database, run) is 0.
+Change payload to payload joined with ",\"reason\":\"pending-checklist-continuation\",\"recovery\":\"Assigned-goal /auto is active and unfinished. ZERO ACCEPTANCE FOR DEFEATIST INTENTION OR PREMATURE GAP WRAP-UPS: never emit a zero-tool-call wrap-up, interim status, or gap report while the assigned goal is unfinished (even if delegated children are running). Stay in tools, reject defeatism ('cannot solve', 'exhausted avenues', 'no clear next step'), and push forward constructively toward the actual proof/goal until genuinely complete.\"".
+Otherwise.
 Change payload to payload joined with ",\"reason\":\"pending-checklist-continuation\",\"recovery\":\"Checklist items remain pending with no active delegated child or in-flight RSI request. Continue executing pending items with tool calls rather than returning plain-text progress.\"".
+Done.
 Done.
 If training_invalid_reply is 1.
 Let t_rec_msg be "Training Mode deterministic validator rejected the output (" joined with (training_invalid_reason joined with "). Emit ONLY valid JSON Lines (one JSON object per line with required keys speaker, message, reason; reason is string or null; no angle brackets < or >, no <think> or <|eos|> tags, no markdown or commentary).").
