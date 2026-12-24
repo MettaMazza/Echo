@@ -235,6 +235,39 @@ def stage_to_internal_ssd(files: list[pathlib.Path], study_id: str) -> tuple[pat
     return staged[0], staged
 
 
+def detect_degenerate_loop(
+    text: str,
+    min_unit: int = 4,
+    max_unit: int = 250,
+    min_repeats: int = 50,
+    min_span_chars: int = 1500,
+) -> dict[str, Any] | None:
+    """Detect exact consecutive verbatim repetition collapse at the tail of a stream.
+
+    Zero token cap: non-repeating reasoning of arbitrary length NEVER triggers.
+    """
+    n = len(text)
+    if n < min_span_chars:
+        return None
+    win_len = min(n, max(min_span_chars + max_unit * 2, max_unit * min_repeats + max_unit))
+    tail = text[n - win_len:]
+    m = len(tail)
+    for L in range(min_unit, max_unit + 1):
+        need_reps = max(min_repeats, (min_span_chars + L - 1) // L)
+        need_chars = L * need_reps
+        if need_chars > m:
+            continue
+        unit = tail[m - L:]
+        if tail[m - need_chars:] == unit * need_reps:
+            reps = need_reps
+            pos = m - need_chars
+            while pos >= L and tail[pos - L:pos] == unit:
+                reps += 1
+                pos -= L
+            return {"unit": unit, "unit_len": L, "repeats": reps, "span_chars": reps * L}
+    return None
+
+
 def write_live_stream(
     stream_path: pathlib.Path,
     meta: dict[str, Any],
@@ -360,6 +393,7 @@ def query_uncapped(
     reasoning_parts: list[str] = []
     content_parts: list[str] = []
     finish_reason = None
+    loop_info = None
     usage: dict[str, Any] = {}
     timings: dict[str, Any] = {}
     chunks = 0
@@ -406,15 +440,16 @@ def query_uncapped(
                     chunks += 1
                     now = time.monotonic()
                     if now - last_flush >= 2.0:
-                        write_live_stream(
-                            stream_path,
-                            stream_meta,
-                            "".join(reasoning_parts),
-                            "".join(content_parts),
-                            "streaming",
-                            chunks,
-                            now - t0,
-                        )
+                        cur_r = "".join(reasoning_parts)
+                        cur_c = "".join(content_parts)
+                        write_live_stream(stream_path, stream_meta, cur_r, cur_c, "streaming", chunks, now - t0)
+                        hit_r = detect_degenerate_loop(cur_r)
+                        hit_c = None if hit_r else detect_degenerate_loop(cur_c)
+                        if hit_r or hit_c:
+                            hit = hit_r or hit_c
+                            loop_info = {**hit, "channel": "reasoning" if hit_r else "content", "detected_at_chunks": chunks}
+                            finish_reason = "degenerate_loop"
+                            break
                         last_flush = now
 
     elapsed = round(time.monotonic() - t0, 3)
@@ -426,9 +461,9 @@ def query_uncapped(
             reasoning = m.group(1).strip()
             content = m.group(2).strip()
     write_live_stream(stream_path, stream_meta, reasoning, content, "done", chunks, elapsed)
-    comp_tok = int(usage.get("completion_tokens") or timings.get("predicted_n") or 0)
+    comp_tok = int(usage.get("completion_tokens") or timings.get("predicted_n") or chunks)
     prompt_tok = int(usage.get("prompt_tokens") or timings.get("prompt_n") or 0)
-    return {
+    out = {
         "elapsed_s": elapsed,
         "finish_reason": finish_reason,
         "reasoning_content": reasoning,
@@ -438,6 +473,9 @@ def query_uncapped(
         "tok_per_s": round(comp_tok / elapsed, 2) if (comp_tok and elapsed > 0) else None,
         "timings": timings,
     }
+    if loop_info:
+        out["degenerate_loop"] = loop_info
+    return out
 
 
 def load_completed_keys(jsonl_path: pathlib.Path) -> set[tuple[str, str, str]]:
@@ -599,6 +637,8 @@ def run_study_worker(study_dir: pathlib.Path, port: int, mode: str, stage_ssd: b
                             best_res = res
                             fin = res.get("finish_reason")
                             is_empty = not (res.get("content") or "").strip() and not (res.get("reasoning_content") or "").strip()
+                            if fin == "degenerate_loop":
+                                break
                             if fin == "stop" and not is_empty:
                                 break
                             if fin == "length" and float(cfg.get("temperature", 0.0)) == 0.0 and live_n_ctx:
