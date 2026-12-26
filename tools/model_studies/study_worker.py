@@ -241,6 +241,9 @@ def detect_degenerate_loop(
     max_unit: int = 250,
     min_repeats: int = 50,
     min_span_chars: int = 1500,
+    max_long_unit: int = 2000,
+    min_long_repeats: int = 16,
+    min_long_span_chars: int = 6000,
 ) -> dict[str, Any] | None:
     """Detect exact consecutive verbatim repetition collapse at the tail of a stream.
 
@@ -265,6 +268,33 @@ def detect_degenerate_loop(
                 reps += 1
                 pos -= L
             return {"unit": unit, "unit_len": L, "repeats": reps, "span_chars": reps * L}
+    if n >= min_long_span_chars and max_long_unit > max_unit:
+        lwin = min(n, max(min_long_span_chars + max_long_unit * 2, max_long_unit * min_long_repeats + max_long_unit))
+        ltail = text[n - lwin:]
+        lm = len(ltail)
+        probe_len = 32
+        probe = ltail[lm - probe_len:]
+        search_end = lm - probe_len
+        while search_end > 0:
+            idx = ltail.rfind(probe, 0, search_end)
+            if idx < 0:
+                break
+            L = (lm - probe_len) - idx
+            if L > max_long_unit:
+                break
+            if L > max_unit:
+                need_reps = max(min_long_repeats, (min_long_span_chars + L - 1) // L)
+                need_chars = L * need_reps
+                if need_chars <= lm:
+                    unit = ltail[lm - L:]
+                    if ltail[lm - need_chars:] == unit * need_reps:
+                        reps = need_reps
+                        pos = lm - need_chars
+                        while pos >= L and ltail[pos - L:pos] == unit:
+                            reps += 1
+                            pos -= L
+                        return {"unit": unit, "unit_len": L, "repeats": reps, "span_chars": reps * L}
+            search_end = idx
     return None
 
 
