@@ -242,8 +242,18 @@ If archive_list_text(has_udf, 0) is "found".
 Change select_query to "WITH candidates AS MATERIALIZED (SELECT value AS item FROM json_each(?1)), distinct_digests AS MATERIALIZED (SELECT DISTINCT p.digest FROM candidates c JOIN echo_recall_passages p ON p.quotation=json_extract(c.item,'$.quotation')), vec_scores AS MATERIALIZED (SELECT v.digest,ep_json_dot(v.vector,?3) AS score FROM distinct_digests dd JOIN echo_recall_vectors v ON v.model=?2 AND v.digest=dd.digest), scored AS MATERIALIZED (SELECT c.item,p.passage,vs.score FROM candidates c JOIN echo_recall_passages p ON p.quotation=json_extract(c.item,'$.quotation') JOIN vec_scores vs ON vs.digest=p.digest), ordered AS (SELECT *,row_number() OVER (PARTITION BY json_extract(item,'$.id') ORDER BY score DESC,passage) AS rank FROM scored), best AS MATERIALIZED (SELECT * FROM ordered WHERE rank=1), stats AS (SELECT COUNT(*) AS count,AVG(score) AS mean,AVG(score*score)-AVG(score)*AVG(score) AS variance FROM best), sem_hits AS (SELECT json_set(item,'$.quotation',passage) AS item,passage,score FROM best,stats WHERE ((count=1 OR (score>mean AND (score-mean)*(score-mean)>=MAX(variance,0)*MIN(CAST(?4 AS REAL)*CAST(?4 AS REAL),count-1))) AND score>=CAST(?5 AS REAL)) AND NOT (json_extract(item,'$.source_kind')='user' AND (json_extract(item,'$.category')='correction' OR (json_extract(item,'$.category') IN ('preference','relationship') AND (?6='' OR COALESCE(json_extract(item,'$.source_speaker'),'')='' OR json_extract(item,'$.source_speaker')=?6))))), sem_dedup AS (SELECT item,row_number() OVER (PARTITION BY passage ORDER BY score DESC,json_extract(item,'$.id')) AS drank,score,passage FROM sem_hits), sem_budget AS (SELECT item,arn,cw FROM (SELECT item,score,ROW_NUMBER() OVER (ORDER BY score DESC,json_extract(item,'$.id')) AS arn,SUM(length(passage)) OVER (ORDER BY score DESC,json_extract(item,'$.id') ROWS UNBOUNDED PRECEDING) AS cw FROM sem_dedup WHERE drank=1) WHERE (CAST(?7 AS INTEGER)=0 OR arn<=CAST(?7 AS INTEGER)) AND (CAST(?8 AS INTEGER)=0 OR cw<=CAST(?8 AS INTEGER))), selected AS (SELECT item FROM candidates WHERE NOT EXISTS (SELECT 1 FROM echo_recall_indexed i WHERE i.model=?2 AND i.quotation=json_extract(item,'$.quotation')) UNION SELECT item FROM candidates WHERE json_extract(item,'$.source_kind')='user' AND (json_extract(item,'$.category')='correction' OR (json_extract(item,'$.category') IN ('preference','relationship') AND (?6='' OR COALESCE(json_extract(item,'$.source_speaker'),'')='' OR json_extract(item,'$.source_speaker')=?6))) UNION SELECT item FROM sem_budget) SELECT COALESCE(json_group_array(json(item)),'[]') FROM (SELECT item FROM selected ORDER BY json_extract(item,'$.source_sequence'),json_extract(item,'$.id'));".
 Done.
 Let row be history_collect_one(checkpoint_prepare(database, select_query, parameters)).
-If archive_list_text(row, 0) is "found", give back archive_list_text(row, 1).
+If archive_list_text(row, 0) is "found", give back memory_dedup_selected(database, archive_list_text(row, 1)).
 Give back memory_semantic_standing(database, claims).
+Done.
+
+# Lossless deduplication over already-selected recall claims: drops exact
+# normalized quotation duplicates across standing/unindexed/semantic hits and
+# drops shorter quotes fully contained verbatim inside a longer already-selected
+# claim from the same source_event. Zero arbitrary limits; zero unique content lost.
+To memory_dedup_selected with database (Number) and selected_json (Text) returning Text.
+Let row be history_collect_one(checkpoint_prepare(database, "WITH raw AS MATERIALIZED (SELECT CAST(key AS INTEGER) AS pos,value AS item,json_extract(value,'$.id') AS id,json_extract(value,'$.source_event') AS src,json_extract(value,'$.source_sequence') AS seq,CASE WHEN json_extract(value,'$.source_kind')='user' AND json_extract(value,'$.category') IN ('preference','correction','relationship') THEN 1 ELSE 2 END AS prio,lower(trim(replace(replace(replace(replace(COALESCE(json_extract(value,'$.quotation'),''),char(13),' '),char(10),' '),char(9),' '),'  ',' '))) AS nq FROM json_each(?1)), sub_clean AS MATERIALIZED (SELECT a.item,a.pos,a.id,a.src,a.seq,a.prio,a.nq FROM raw a WHERE NOT EXISTS (SELECT 1 FROM raw b WHERE b.pos<>a.pos AND b.src=a.src AND length(a.nq)>=15 AND length(b.nq)>length(a.nq) AND instr(b.nq,a.nq)>0)), exact_ranked AS MATERIALIZED (SELECT item,pos,id,seq,row_number() OVER (PARTITION BY nq ORDER BY prio ASC,seq ASC,id ASC,pos ASC) AS eq_rank FROM sub_clean) SELECT COALESCE(json_group_array(json(item)),'[]') FROM (SELECT item FROM exact_ranked WHERE eq_rank=1 ORDER BY seq,id,pos);", [selected_json])).
+If archive_list_text(row, 0) is "found", give back archive_list_text(row, 1).
+Give back selected_json.
 Done.
 
 To memory_semantic_standing with database (Number) and claims (Text) returning Text.
@@ -251,7 +261,7 @@ Let parameters be an empty list.
 Let added be append_list(parameters, claims).
 Let fallback be history_collect_one(checkpoint_prepare(database, "SELECT COALESCE(json_group_array(json(value)),'[]') FROM json_each(?1) WHERE json_extract(value,'$.source_kind')='user' AND json_extract(value,'$.category') IN ('preference','correction','relationship');", parameters)).
 If archive_list_text(fallback, 0) is "found".
-Give back archive_list_text(fallback, 1).
+Give back memory_dedup_selected(database, archive_list_text(fallback, 1)).
 Done.
 Give back "[]".
 Done.
