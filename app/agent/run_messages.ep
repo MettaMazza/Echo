@@ -14,39 +14,120 @@ Let finish be the item 2 of (the item (after - 1) of tokens).
 Give back ptr_to_str(substring(text, start, finish - start)).
 Done.
 
+# Per-connection RAM memo tables for immutable echo_events lineage links and
+# host-tagged runtime observations. Safe under read transactions on main DB;
+# gracefully bypassed if the connection is opened query_only=ON.
+To agent_lineage_temp_cache_ready with database (Number) returning Number.
+If sql_execute(database, "CREATE TEMP TABLE IF NOT EXISTS echo_lineage_link_cache(event TEXT PRIMARY KEY,session TEXT NOT NULL,kind TEXT NOT NULL,occurred TEXT NOT NULL,previous TEXT NOT NULL,digest TEXT NOT NULL,sequence INTEGER NOT NULL,run_id TEXT NOT NULL,parent_event TEXT NOT NULL,valid_link INTEGER NOT NULL); CREATE TEMP TABLE IF NOT EXISTS echo_runtime_obs_memo(event TEXT PRIMARY KEY,obs TEXT NOT NULL);") is 0.
+Give back 1.
+Done.
+Give back 0.
+Done.
+
 # Follow accepted parent links, excluding uncommitted/stale response branches.
 # Sequences must strictly decrease, so corrupt cycles cannot spin indefinitely.
-To agent_run_lineage with database (Number) and run (Text) returning List.
+# payload_mode: 0 = load non-model_request payloads; >0 = skip payloads at or
+# below payload_mode unless kind needs inspection; -1 = wake-kinds only.
+To agent_run_lineage_mode with database (Number), run (Text), and payload_mode (Number) returning List.
 Let current be agent_run_read(database, run).
 If current is 0, give back 0.
 Let session be archive_list_text(current, 0).
 Let objective be archive_list_text(current, 1).
 Let event be archive_list_text(current, 3).
+Let cache_ok be agent_lineage_temp_cache_ready(database).
 Let lineage be an empty list.
 Let previous_sequence be -1.
 Repeat while 1 is 1.
-Let row be archive_read_event(database, event).
-If row is 0, give back 0.
-If not (archive_list_text(row, 0) is session), give back 0.
-Let sequence be http_decimal(archive_list_text(row, 7)).
+Let ev_session be "".
+Let ev_kind be "".
+Let ev_occurred be "".
+Let ev_previous be "".
+Let ev_digest be "".
+Let ev_seq_s be "".
+Let ev_run_id be "".
+Let ev_parent be "".
+Let ev_valid_link be "0".
+Let ev_payload be "".
+Let got_meta be 0.
+Let got_payload be 0.
+If cache_ok is 1.
+Let cached be history_collect_one(checkpoint_prepare(database, "SELECT session,kind,occurred,previous,digest,CAST(sequence AS TEXT),run_id,parent_event,CAST(valid_link AS TEXT) FROM temp.echo_lineage_link_cache WHERE event=?1;", [event])).
+If archive_list_text(cached, 0) is "found".
+Change ev_session to archive_list_text(cached, 1).
+Change ev_kind to archive_list_text(cached, 2).
+Change ev_occurred to archive_list_text(cached, 3).
+Change ev_previous to archive_list_text(cached, 4).
+Change ev_digest to archive_list_text(cached, 5).
+Change ev_seq_s to archive_list_text(cached, 6).
+Change ev_run_id to archive_list_text(cached, 7).
+Change ev_parent to archive_list_text(cached, 8).
+Change ev_valid_link to archive_list_text(cached, 9).
+Change got_meta to 1.
+Done.
+Done.
+If got_meta is 0.
+Let meta be history_collect_one(checkpoint_prepare(database, "WITH e AS MATERIALIZED (SELECT session,kind,occurred,previous,digest,sequence,payload,json_valid(payload) AS jv FROM echo_events WHERE event=?1) SELECT session,kind,occurred,previous,digest,CAST(sequence AS TEXT),CASE WHEN jv=1 THEN COALESCE(json_extract(CASE WHEN jv=1 THEN payload ELSE '{}' END,'$.run_id'),'') ELSE '' END,CASE WHEN jv=1 THEN CASE WHEN json_type(CASE WHEN jv=1 THEN payload ELSE '{}' END,'$.parent_event')='text' THEN COALESCE(json_extract(CASE WHEN jv=1 THEN payload ELSE '{}' END,'$.parent_event'),'') ELSE '' END ELSE '' END,CASE WHEN jv=1 THEN CASE WHEN json_type(CASE WHEN jv=1 THEN payload ELSE '{}' END,'$.parent_event')='text' THEN '1' ELSE '0' END ELSE '0' END,CASE WHEN kind='model_request' THEN '' ELSE payload END FROM e;", [event])).
+If not (archive_list_text(meta, 0) is "found"), give back 0.
+Change ev_session to archive_list_text(meta, 1).
+Change ev_kind to archive_list_text(meta, 2).
+Change ev_occurred to archive_list_text(meta, 3).
+Change ev_previous to archive_list_text(meta, 4).
+Change ev_digest to archive_list_text(meta, 5).
+Change ev_seq_s to archive_list_text(meta, 6).
+Change ev_run_id to archive_list_text(meta, 7).
+Change ev_parent to archive_list_text(meta, 8).
+Change ev_valid_link to archive_list_text(meta, 9).
+Change ev_payload to archive_list_text(meta, 10).
+Change got_payload to 1.
+If cache_ok is 1.
+Let ins_vals be [event, ev_session, ev_kind, ev_occurred, ev_previous, ev_digest, ev_seq_s, ev_run_id, ev_parent, ev_valid_link].
+Let ins_stmt be checkpoint_prepare(database, "INSERT OR IGNORE INTO temp.echo_lineage_link_cache(event,session,kind,occurred,previous,digest,sequence,run_id,parent_event,valid_link) VALUES(?1,?2,?3,?4,?5,?6,CAST(?7 AS INTEGER),?8,?9,CAST(?10 AS INTEGER));", ins_vals).
+If ins_stmt is not 0.
+Let ins_fin be archive_finish(ins_stmt, 101).
+Done.
+Done.
+Done.
+If not (ev_session is session), give back 0.
+Let sequence be http_decimal(ev_seq_s).
 If sequence is less than 1 or previous_sequence is not -1 and sequence is at least previous_sequence.
 Give back 0.
 Done.
 Change previous_sequence to sequence.
+If got_payload is 0.
+Let need_p be 1.
+If ev_kind is "model_request", change need_p to 0.
+If need_p is 1 and payload_mode is -1 and not (ev_kind is "delegation_results" or ev_kind is "rsi_failure_feedback" or ev_kind is "rsi_cycle_continue"), change need_p to 0.
+If need_p is 1 and payload_mode is greater than 0 and sequence is at most payload_mode and not (ev_kind is "user_guidance" or ev_kind is "assistant_tool_calls"), change need_p to 0.
+If need_p is 1.
+Let prow be history_collect_one(checkpoint_prepare(database, "SELECT payload FROM echo_events WHERE event=?1;", [event])).
+If not (archive_list_text(prow, 0) is "found"), give back 0.
+Change ev_payload to archive_list_text(prow, 1).
+Done.
+Done.
+Let row be an empty list.
+Let radd be append_list(row, ev_session).
+Change radd to append_list(row, event).
+Change radd to append_list(row, ev_kind).
+Change radd to append_list(row, ev_payload).
+Change radd to append_list(row, ev_occurred).
+Change radd to append_list(row, ev_previous).
+Change radd to append_list(row, ev_digest).
+Change radd to append_list(row, ev_seq_s).
 Let added be append_list(lineage, row).
 If event is objective.
-If not (archive_list_text(row, 2) is "user"), give back 0.
+If not (ev_kind is "user"), give back 0.
 Give back lineage.
 Done.
-Let link_params be an empty list.
-Change added to append_list(link_params, event).
-Let link be history_collect_one(checkpoint_prepare(database, "SELECT json_valid(payload),COALESCE(json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.run_id'),''),COALESCE(json_type(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.parent_event'),''),COALESCE(json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.parent_event'),'') FROM echo_events WHERE event=?1;", link_params)).
-If not (archive_list_text(link, 0) is "found") or not (archive_list_text(link, 1) is "1") or not (archive_list_text(link, 2) is run) or not (archive_list_text(link, 3) is "text").
+If not (ev_valid_link is "1") or not (ev_run_id is run).
 Give back 0.
 Done.
-Change event to archive_list_text(link, 4).
+Change event to ev_parent.
 Done.
 Give back 0.
+Done.
+
+To agent_run_lineage with database (Number) and run (Text) returning List.
+Give back agent_run_lineage_mode(database, run, 0).
 Done.
 
 # Reconstruct this run's accepted exchanges. Session/project context and active
@@ -65,7 +146,7 @@ Give back agent_run_messages_scoped_history_qol(database, run, boundary, fresh_r
 Done.
 
 To agent_run_messages_scoped_history_qol with database (Number), run (Text), boundary (Number), fresh_reads (Number), system_prompt (Text), short_history (Number), and midrun_qols (List) returning Text.
-Let lineage be agent_run_lineage(database, run).
+Let lineage be agent_run_lineage_mode(database, run, boundary).
 If lineage is 0, give back "".
 Let builder be create_builder().
 Let added be builder_append(builder, "[").
@@ -534,6 +615,13 @@ To agent_runtime_observations with envelope (Text) returning Text, give back age
 # tokenizing ~400 KB model_request envelopes in Epilog on every turn replay,
 # while serializing through provider_quote for byte-exact KV-prefix parity.
 To agent_runtime_observations_event with database (Number), event (Text), and short_history (Number) returning Text.
+Let cache_ok be agent_lineage_temp_cache_ready(database).
+If cache_ok is 1.
+Let memo be history_collect_one(checkpoint_prepare(database, "SELECT obs FROM temp.echo_runtime_obs_memo WHERE event=?1;", [event])).
+If archive_list_text(memo, 0) is "found".
+Give back archive_list_text(memo, 1).
+Done.
+Done.
 Let params be an empty list.
 Let added be append_list(params, event).
 Let statement be checkpoint_prepare(database, "WITH req AS (SELECT CASE WHEN json_valid(payload) AND json_type(payload,'$.request_body')='text' AND json_valid(json_extract(payload,'$.request_body')) AND json_type(json_extract(payload,'$.request_body'),'$.messages')='array' THEN json_extract(payload,'$.request_body') ELSE '{}' END AS body FROM echo_events WHERE event=?1) SELECT json_extract(m.value,'$.content') FROM req,json_each(req.body,'$.messages') m WHERE json_type(m.value,'$.echo_runtime_observation')='true' AND json_extract(m.value,'$.role')='user' AND json_type(m.value,'$.content')='text' ORDER BY CAST(m.key AS INTEGER);", params).
@@ -566,7 +654,14 @@ Done.
 Let closed be ep_sqlite3_finalize(statement).
 If step is not 101 or closed is not 0, give back "[]".
 Change added to builder_append(builder, "]").
-Give back ptr_to_str(builder_to_string(builder)).
+Let out_obs be ptr_to_str(builder_to_string(builder)).
+If cache_ok is 1.
+Let mstmt be checkpoint_prepare(database, "INSERT OR IGNORE INTO temp.echo_runtime_obs_memo(event,obs) VALUES(?1,?2);", [event, out_obs]).
+If mstmt is not 0.
+Let mfin be archive_finish(mstmt, 101).
+Done.
+Done.
+Give back out_obs.
 Done.
 
 To agent_runtime_observations_mode with envelope (Text) and short_history (Number) returning Text.
