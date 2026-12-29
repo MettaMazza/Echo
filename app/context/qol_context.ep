@@ -689,6 +689,7 @@ Done.
 Let effective_config_text be config_text joined with ("\n" joined with qol_overrides_text()).
 Let runtime be echo_runtime_binding(database, run) joined with (tools_digest joined with ep_sha256(effective_config_text)).
 Let access_revision be memory_context_revision(database, run).
+Let access_scope_rev be memory_context_access_scope_revision(database, run).
 Let pinned_params be an empty list.
 Let added be append_list(pinned_params, session).
 Change added to append_list(pinned_params, run).
@@ -799,6 +800,7 @@ Let delta_text be ptr_to_str(builder_to_string(db_b)).
 Let d_payload be "{\"run_id\":" joined with provider_quote(run).
 Change d_payload to d_payload joined with (",\"scope\":" joined with provider_quote(scope)).
 Change d_payload to d_payload joined with (",\"access_revision\":" joined with provider_quote(access_revision)).
+Change d_payload to d_payload joined with (",\"access_scope_rev\":" joined with provider_quote(access_scope_rev)).
 Change d_payload to d_payload joined with (",\"runtime\":" joined with provider_quote(runtime)).
 Change d_payload to d_payload joined with (",\"build_sha\":" joined with provider_quote(ptr_to_str(get_env("ECHO_RUNTIME_BUILD_SHA256")))).
 Change d_payload to d_payload joined with (",\"release_name\":" joined with provider_quote(qol_active_release_name())).
@@ -908,6 +910,7 @@ Let through be history_collect_one(checkpoint_prepare(database, "SELECT COALESCE
 Let payload be "{\"run_id\":" joined with provider_quote(run).
 Change payload to payload joined with (",\"scope\":" joined with provider_quote(scope)).
 Change payload to payload joined with (",\"access_revision\":" joined with provider_quote(access_revision)).
+Change payload to payload joined with (",\"access_scope_rev\":" joined with provider_quote(access_scope_rev)).
 Change payload to payload joined with (",\"runtime\":" joined with provider_quote(runtime)).
 Change payload to payload joined with (",\"build_sha\":" joined with provider_quote(live_build_sha)).
 Change payload to payload joined with (",\"release_name\":" joined with provider_quote(live_release)).
@@ -975,6 +978,92 @@ Let query be session_scope_sql() joined with "SELECT json_extract(e.payload,'$.c
 Let row be history_collect_one(checkpoint_prepare(database, query, parameters)).
 If archive_list_text(row, 0) is "found", give back archive_list_text(row, 1).
 Give back "".
+Done.
+
+# Append-only prefix-preserving QoL replay: pin the earliest post-checkpoint
+# authorized qol_context_snapshot at run start (never rewriting token ~29k
+# mid-run when runtime/me/briefs change), and return later authorized updates
+# via qol_context_midrun_updates so they interleave chronologically.
+To qol_context_replay_initial_enabled with database (Number), current_run (Text), source_run (Text), revision (Text), access_scope_rev (Text), and qol_active (Number) returning List.
+If qol_active is 0, give back ["0", ""].
+Let scope be scratchpad_scope(database, current_run).
+If string_length(scope) is 0, give back ["0", ""].
+Let owner be agent_run_read(database, current_run).
+If owner is 0, give back ["0", ""].
+Let sess be archive_list_text(owner, 0).
+Let win_boundary be "0".
+Let win_cp be checkpoint_read_active(database, sess).
+If win_cp is not 0.
+Let win_ep be archive_read_event(database, archive_list_text(win_cp, 1)).
+If win_ep is not 0, change win_boundary to archive_list_text(win_ep, 7).
+Done.
+If source_run is current_run.
+Let p_cur be [sess, win_boundary, current_run, scope, revision, access_scope_rev].
+Let row_cur be history_collect_one(checkpoint_prepare(database, "SELECT CAST(sequence AS TEXT),json_extract(payload,'$.content') FROM echo_events WHERE session=?1 AND sequence>CAST(?2 AS INTEGER) AND kind='qol_context_snapshot' AND json_valid(payload) AND json_extract(payload,'$.run_id')=?3 AND json_extract(payload,'$.scope')=?4 AND (json_extract(payload,'$.access_revision')=?5 OR (?6<>'' AND json_extract(payload,'$.access_scope_rev')=?6)) ORDER BY sequence ASC LIMIT 1;", p_cur)).
+If archive_list_text(row_cur, 0) is "found".
+Give back [archive_list_text(row_cur, 1), archive_list_text(row_cur, 2)].
+Done.
+If not (win_boundary is "0").
+Let row_pre be history_collect_one(checkpoint_prepare(database, "SELECT CAST(sequence AS TEXT),json_extract(payload,'$.content') FROM echo_events WHERE session=?1 AND sequence<=CAST(?2 AS INTEGER) AND kind='qol_context_snapshot' AND json_valid(payload) AND json_extract(payload,'$.run_id')=?3 AND json_extract(payload,'$.scope')=?4 AND (json_extract(payload,'$.access_revision')=?5 OR (?6<>'' AND json_extract(payload,'$.access_scope_rev')=?6)) ORDER BY sequence DESC LIMIT 1;", p_cur)).
+If archive_list_text(row_pre, 0) is "found".
+Give back [archive_list_text(row_pre, 1), archive_list_text(row_pre, 2)].
+Done.
+Done.
+Let prior_row be history_collect_one(checkpoint_prepare(database, "SELECT 1 FROM echo_events WHERE session=?1 AND sequence>CAST(?2 AS INTEGER) AND kind='qol_context_snapshot' AND json_valid(payload) AND json_extract(payload,'$.scope')=?3 AND (json_extract(payload,'$.access_revision')=?4 OR (?5<>'' AND json_extract(payload,'$.access_scope_rev')=?5)) ORDER BY sequence DESC LIMIT 1;", [sess, win_boundary, scope, revision, access_scope_rev])).
+If archive_list_text(prior_row, 0) is "found", give back ["0", ""].
+Give back ["0", "QoL context unavailable; notes and earlier history have not been deleted."].
+Done.
+If string_length(revision) is 0 and string_length(access_scope_rev) is 0, give back ["0", ""].
+Let params be [sess, source_run, scope, revision, access_scope_rev, win_boundary].
+Let q_after be session_scope_sql() joined with "SELECT CAST(e.sequence AS TEXT),json_extract(e.payload,'$.content') FROM scopes s JOIN echo_events e ON e.session=s.session AND e.sequence<=s.boundary JOIN echo_runs r ON r.run=?2 AND r.session=e.session JOIN echo_events objective ON objective.event=r.objective_event WHERE e.kind='qol_context_snapshot' AND e.sequence>CAST(?6 AS INTEGER) AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?2 AND json_extract(e.payload,'$.scope')=?3 AND (json_extract(e.payload,'$.access_revision')=?4 OR (?5<>'' AND json_extract(e.payload,'$.access_scope_rev')=?5)) AND objective.event<>s.omit_user AND objective.sequence<=s.boundary ORDER BY e.sequence ASC LIMIT 1;".
+Let r_after be history_collect_one(checkpoint_prepare(database, q_after, params)).
+If archive_list_text(r_after, 0) is "found".
+Give back [archive_list_text(r_after, 1), archive_list_text(r_after, 2)].
+Done.
+If not (win_boundary is "0").
+Let q_before be session_scope_sql() joined with "SELECT CAST(e.sequence AS TEXT),json_extract(e.payload,'$.content') FROM scopes s JOIN echo_events e ON e.session=s.session AND e.sequence<=s.boundary JOIN echo_runs r ON r.run=?2 AND r.session=e.session JOIN echo_events objective ON objective.event=r.objective_event WHERE e.kind='qol_context_snapshot' AND e.sequence<=CAST(?6 AS INTEGER) AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?2 AND json_extract(e.payload,'$.scope')=?3 AND (json_extract(e.payload,'$.access_revision')=?4 OR (?5<>'' AND json_extract(e.payload,'$.access_scope_rev')=?5)) AND objective.event<>s.omit_user AND objective.sequence<=s.boundary ORDER BY e.sequence DESC LIMIT 1;".
+Let r_before be history_collect_one(checkpoint_prepare(database, q_before, params)).
+If archive_list_text(r_before, 0) is "found".
+Give back [archive_list_text(r_before, 1), archive_list_text(r_before, 2)].
+Done.
+Done.
+Give back ["0", ""].
+Done.
+
+To qol_context_midrun_updates with database (Number), current_run (Text), source_run (Text), revision (Text), access_scope_rev (Text), after_seq (Text), and qol_active (Number) returning List.
+Let updates be an empty list.
+If qol_active is 0 or string_length(after_seq) is 0 or after_seq is "0", give back updates.
+Let scope be scratchpad_scope(database, current_run).
+If string_length(scope) is 0, give back updates.
+Let owner be agent_run_read(database, current_run).
+If owner is 0, give back updates.
+Let sess be archive_list_text(owner, 0).
+Let stmt be 0.
+If source_run is current_run.
+Change stmt to checkpoint_prepare(database, "SELECT CAST(sequence AS TEXT),json_extract(payload,'$.content') FROM echo_events WHERE session=?1 AND sequence>CAST(?2 AS INTEGER) AND kind='qol_context_snapshot' AND json_valid(payload) AND json_extract(payload,'$.run_id')=?3 AND json_extract(payload,'$.scope')=?4 AND (json_extract(payload,'$.access_revision')=?5 OR (?6<>'' AND json_extract(payload,'$.access_scope_rev')=?6)) ORDER BY sequence ASC;", [sess, after_seq, current_run, scope, revision, access_scope_rev]).
+Otherwise.
+Let q_mid be session_scope_sql() joined with "SELECT CAST(e.sequence AS TEXT),json_extract(e.payload,'$.content') FROM scopes s JOIN echo_events e ON e.session=s.session AND e.sequence<=s.boundary JOIN echo_runs r ON r.run=?2 AND r.session=e.session JOIN echo_events objective ON objective.event=r.objective_event WHERE e.kind='qol_context_snapshot' AND e.sequence>CAST(?6 AS INTEGER) AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?2 AND json_extract(e.payload,'$.scope')=?3 AND (json_extract(e.payload,'$.access_revision')=?4 OR (?5<>'' AND json_extract(e.payload,'$.access_scope_rev')=?5)) AND objective.event<>s.omit_user AND objective.sequence<=s.boundary ORDER BY e.sequence ASC;".
+Change stmt to checkpoint_prepare(database, q_mid, [sess, source_run, scope, revision, access_scope_rev, after_seq]).
+Done.
+If stmt is 0, give back updates.
+Let prev_content be "".
+Repeat while 1 is 1.
+Let step be ep_sqlite3_step(stmt).
+If step is 101, stop.
+If step is not 100.
+Let c_err be ep_sqlite3_finalize(stmt).
+Give back updates.
+Done.
+Let seq_s be ptr_to_str(ep_sqlite3_column_text(stmt, 0)) joined with "".
+Let txt_s be ptr_to_str(ep_sqlite3_column_text(stmt, 1)) joined with "".
+If string_length(txt_s) is greater than 0 and not (txt_s is prev_content).
+Let pair be [seq_s, txt_s].
+Let add_u be append_list(updates, pair).
+Change prev_content to txt_s.
+Done.
+Done.
+Let c_ok be ep_sqlite3_finalize(stmt).
+Give back updates.
 Done.
 
 # Substantive embodiment watermark: hashes only the ledger sequence span and the
