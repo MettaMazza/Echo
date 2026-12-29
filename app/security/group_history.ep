@@ -10,7 +10,10 @@ To group_history_allows with database (Number) and session (Text) returning Numb
 Let installed be history_collect_one(archive_prepare(database, "SELECT name FROM sqlite_master WHERE type='table' AND name='echo_group_run_origins';")).
 If archive_list_text(installed, 0) is "end", give back 1.
 If not (archive_list_text(installed, 0) is "found"), give back 0.
-Let imports be checkpoint_prepare(database, session_scope_sql() joined with "SELECT e.event FROM scopes s JOIN echo_events e ON e.session=s.session AND e.sequence<=s.boundary WHERE e.kind='source_import';", [session]).
+Let any_imp be history_collect_one(archive_prepare(database, "SELECT 1 FROM echo_events WHERE kind='source_import' LIMIT 1;")).
+If not (archive_list_text(any_imp, 0) is "found" or else archive_list_text(any_imp, 0) is "end"), give back 0.
+If archive_list_text(any_imp, 0) is "found".
+Let imports be checkpoint_prepare(database, session_scope_sql() joined with "SELECT e.event FROM scopes s CROSS JOIN echo_events e ON e.session=s.session AND e.kind='source_import' AND e.sequence<=s.boundary;", [session]).
 If imports is 0, give back 0.
 Repeat while 1 is 1.
 Let step be ep_sqlite3_step(imports).
@@ -26,11 +29,50 @@ Give back 0.
 Done.
 Done.
 If ep_sqlite3_finalize(imports) is not 0, give back 0.
-Let values be [session].
-Let query be session_scope_sql() joined with "SELECT DISTINCT g.run,json_extract(q.payload,'$.name'),CASE WHEN json_extract(q.payload,'$.name') IN ('host_execute','host_git','host_read_text') OR COALESCE(json_extract(e.payload,'$.result.status'),'')='task-complete-return-result' THEN json_extract(e.payload,'$.result') ELSE '' END,CASE WHEN json_extract(q.payload,'$.name') IN ('host_execute','host_git','host_read_text') OR COALESCE(json_extract(e.payload,'$.result.status'),'')='task-complete-return-result' THEN q.event ELSE '' END FROM scopes s JOIN echo_group_run_origins g ON g.session=s.session JOIN echo_tool_calls t ON t.run=g.run JOIN echo_events q ON q.event=t.request_event JOIN echo_events e ON e.event=t.result_event WHERE e.sequence<=s.boundary AND NOT (COALESCE(json_extract(e.payload,'$.result.stage'),'')='tool-dispatch' AND COALESCE(json_extract(e.payload,'$.result.effects'),'')='none' AND COALESCE(json_extract(e.payload,'$.result.status'),'') IN ('not-authorized','tool-unavailable','admin-required','audience-restricted','invalid-arguments','invalid-request','duplicate-failed-call-blocked','duplicate-read-skipped','host-policy-not-configured','connector-secret-isolated','review-required','unavailable','host-root-unavailable')) AND NOT (json_extract(q.payload,'$.name')='host_execute' AND COALESCE(json_extract(e.payload,'$.result.stage'),'') IN ('compiler-preflight','execution-preflight') AND COALESCE(json_extract(e.payload,'$.result.effects'),'') IN ('compiler-not-started','none')) AND NOT (json_extract(q.payload,'$.name')='host_read_text' AND COALESCE(json_extract(e.payload,'$.result.audience'),'')='public-application-source') AND NOT (COALESCE(json_extract(e.payload,'$.result.stage'),'') IN ('pre-tool-coherence-check','pre-tool-observer-gate') AND COALESCE(json_extract(e.payload,'$.result.effects'),'')='none' AND COALESCE(json_extract(e.payload,'$.result.status'),'') IN ('blocked-incoherence','blocked-sft-caveat-sabotage','blocked-observer-rule','blocked-observer-unavailable')) AND NOT (json_extract(q.payload,'$.name') IN ('host_execute','host_git','self_improve','rsi_status','rsi_cycle','qol_flags','host_notify','body_list','body_inspect','body_perceive','body_act','body_action_log','body_presence','minecraft_power','substack','instagram','echo_github','ai_village','echo_gmail','memory_hygiene','automation_flows','weight_rsi','unison_lab','model_studies') AND COALESCE(json_extract(e.payload,'$.result.audience'),'')='public-system') AND NOT (json_extract(q.payload,'$.name')='substack' AND COALESCE(json_extract(e.payload,'$.result.operation'),'') IN ('draft_article','list_drafts','publish_article','update_draft') AND COALESCE(json_extract(e.payload,'$.result.audience'),'') IN ('everyone','only_paid','founding','only_free')) AND NOT (json_extract(q.payload,'$.name')='schedule');".
+Done.
+Let has_branch be history_collect_one(checkpoint_prepare(database, "SELECT 1 FROM echo_events WHERE session=?1 AND kind='session_branch' LIMIT 1;", [session])).
+If not (archive_list_text(has_branch, 0) is "found" or else archive_list_text(has_branch, 0) is "end"), give back 0.
+Let scope_prefix be session_scope_sql().
+If archive_list_text(has_branch, 0) is "end".
+Change scope_prefix to "WITH scopes(session,boundary,omit_user) AS (SELECT ?1,COALESCE((SELECT MAX(sequence) FROM echo_events WHERE session=?1),0),'') ".
+Done.
+# Phase 1: enumerate distinct (run, tool_name) across observed calls without
+# reading multi-megabyte tool_result payloads for ordinary user-role tools.
+Let p1_q be scope_prefix joined with "SELECT DISTINCT g.run,COALESCE(json_extract(q.payload,'$.name'),'') FROM scopes s CROSS JOIN echo_group_run_origins g ON g.session=s.session CROSS JOIN echo_tool_calls t ON t.run=g.run CROSS JOIN echo_events q ON q.event=t.request_event CROSS JOIN echo_events e ON e.event=t.result_event WHERE e.sequence<=s.boundary;".
+Let p1_stmt be checkpoint_prepare(database, p1_q, [session]).
+If p1_stmt is 0, give back 0.
+Let risky_runs be an empty list.
+Let risky_names be an empty list.
+Repeat while 1 is 1.
+Let p1_step be ep_sqlite3_step(p1_stmt).
+If p1_step is 101, stop.
+If p1_step is not 100.
+Let p1_err be ep_sqlite3_finalize(p1_stmt).
+Give back 0.
+Done.
+Let p1_run be ptr_to_str(ep_sqlite3_column_text(p1_stmt, 0)) joined with "".
+Let p1_name be ptr_to_str(ep_sqlite3_column_text(p1_stmt, 1)) joined with "".
+Let p1_role be capability_role(tool_capability(p1_name)).
+Let need_p2 be 0.
+If string_length(p1_role) is 0, change need_p2 to 1.
+If need_p2 is 0 and p1_role is "admin" and group_privileged_audience_allows(database, p1_run) is 0, change need_p2 to 1.
+If need_p2 is 1.
+Let r_add1 be append_list(risky_runs, p1_run).
+Let r_add2 be append_list(risky_names, p1_name).
+Done.
+Done.
+If ep_sqlite3_finalize(p1_stmt) is not 0, give back 0.
+If the length of risky_runs is 0, give back 1.
+# Phase 2: exact payload & non-execution audit ONLY for potentially restricted calls.
+Let ri be 0.
+Repeat while ri is less than the length of risky_runs.
+Let r_run be archive_list_text(risky_runs, ri).
+Let r_name be archive_list_text(risky_names, ri).
+Let values be [session, r_run, r_name].
+Let query be scope_prefix joined with "SELECT DISTINCT g.run,json_extract(q.payload,'$.name'),CASE WHEN json_extract(q.payload,'$.name') IN ('host_execute','host_git','host_read_text') OR COALESCE(json_extract(e.payload,'$.result.status'),'')='task-complete-return-result' THEN json_extract(e.payload,'$.result') ELSE '' END,CASE WHEN json_extract(q.payload,'$.name') IN ('host_execute','host_git','host_read_text') OR COALESCE(json_extract(e.payload,'$.result.status'),'')='task-complete-return-result' THEN q.event ELSE '' END FROM scopes s CROSS JOIN echo_group_run_origins g ON g.session=s.session CROSS JOIN echo_tool_calls t ON t.run=g.run CROSS JOIN echo_events q ON q.event=t.request_event CROSS JOIN echo_events e ON e.event=t.result_event WHERE g.run=?2 AND COALESCE(json_extract(q.payload,'$.name'),'')=?3 AND e.sequence<=s.boundary AND NOT (COALESCE(json_extract(e.payload,'$.result.stage'),'')='tool-dispatch' AND COALESCE(json_extract(e.payload,'$.result.effects'),'')='none' AND COALESCE(json_extract(e.payload,'$.result.status'),'') IN ('not-authorized','tool-unavailable','admin-required','audience-restricted','invalid-arguments','invalid-request','duplicate-failed-call-blocked','duplicate-read-skipped','host-policy-not-configured','connector-secret-isolated','review-required','unavailable','host-root-unavailable')) AND NOT (json_extract(q.payload,'$.name')='host_execute' AND COALESCE(json_extract(e.payload,'$.result.stage'),'') IN ('compiler-preflight','execution-preflight') AND COALESCE(json_extract(e.payload,'$.result.effects'),'') IN ('compiler-not-started','none')) AND NOT (json_extract(q.payload,'$.name')='host_read_text' AND COALESCE(json_extract(e.payload,'$.result.audience'),'')='public-application-source') AND NOT (COALESCE(json_extract(e.payload,'$.result.stage'),'') IN ('pre-tool-coherence-check','pre-tool-observer-gate') AND COALESCE(json_extract(e.payload,'$.result.effects'),'')='none' AND COALESCE(json_extract(e.payload,'$.result.status'),'') IN ('blocked-incoherence','blocked-sft-caveat-sabotage','blocked-observer-rule','blocked-observer-unavailable')) AND NOT (json_extract(q.payload,'$.name') IN ('host_execute','host_git','self_improve','rsi_status','rsi_cycle','qol_flags','host_notify','body_list','body_inspect','body_perceive','body_act','body_action_log','body_presence','minecraft_power','substack','instagram','echo_github','ai_village','echo_gmail','memory_hygiene','automation_flows','weight_rsi','unison_lab','model_studies') AND COALESCE(json_extract(e.payload,'$.result.audience'),'')='public-system') AND NOT (json_extract(q.payload,'$.name')='substack' AND COALESCE(json_extract(e.payload,'$.result.operation'),'') IN ('draft_article','list_drafts','publish_article','update_draft') AND COALESCE(json_extract(e.payload,'$.result.audience'),'') IN ('everyone','only_paid','founding','only_free')) AND NOT (json_extract(q.payload,'$.name')='schedule');".
 Let statement be checkpoint_prepare(database, query, values).
 If statement is 0, give back 0.
-Let calls be an empty list.
+Let blocked be 0.
 Repeat while 1 is 1.
 Let step be ep_sqlite3_step(statement).
 If step is 101, stop.
@@ -43,19 +85,13 @@ Let name be ptr_to_str(ep_sqlite3_column_text(statement, 1)) joined with "".
 Let result be ptr_to_str(ep_sqlite3_column_text(statement, 2)) joined with "".
 Let request be ptr_to_str(ep_sqlite3_column_text(statement, 3)) joined with "".
 If group_history_non_execution(name, request, result) is 0.
-Let added be append_list(calls, run).
-Change added to append_list(calls, name).
+Change blocked to 1.
+Stop.
 Done.
 Done.
 If ep_sqlite3_finalize(statement) is not 0, give back 0.
-Let index be 0.
-Repeat while index is less than the length of calls.
-Let role be capability_role(tool_capability(archive_list_text(calls, index + 1))).
-If string_length(role) is 0, give back 0.
-If role is "admin" and group_privileged_audience_allows(database, archive_list_text(calls, index)) is 0.
-Give back 0.
-Done.
-Increase index by 2.
+If blocked is 1, give back 0.
+Increase ri by 1.
 Done.
 Give back 1.
 Done.
