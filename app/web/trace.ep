@@ -17,6 +17,32 @@ If start is at least string_length(model), give back "local model".
 Give back ptr_to_str(substring(model, start, string_length(model) - start)).
 Done.
 
+# Cache immutable session model_request -> run_id mappings incrementally per
+# connection so live trace polling never rescans hundreds of MB of historical
+# request payloads on every tick. Returns 1 when TEMP cache is ready, 0 on fallback.
+To web_trace_sync_requests with database (Number) and session (Text) returning Number.
+If sql_execute(database, "CREATE TEMP TABLE IF NOT EXISTS echo_trace_req_wm(session TEXT PRIMARY KEY,max_seq INTEGER NOT NULL); CREATE TEMP TABLE IF NOT EXISTS echo_trace_req_map(session TEXT NOT NULL,run_id TEXT NOT NULL,event TEXT NOT NULL,PRIMARY KEY(session,run_id,event));") is not 0.
+Give back 0.
+Done.
+Let wm_row be history_collect_one(checkpoint_prepare(database, "SELECT max_seq FROM temp.echo_trace_req_wm WHERE session=?1;", [session])).
+Let wm be 0.
+If archive_list_text(wm_row, 0) is "found".
+Change wm to http_decimal(archive_list_text(wm_row, 1)).
+Done.
+Let latest_row be history_collect_one(checkpoint_prepare(database, "SELECT COALESCE(MAX(sequence),0) FROM echo_events WHERE session=?1 AND kind='model_request' AND sequence>CAST(?2 AS INTEGER);", [session, int_to_string(wm)])).
+If not (archive_list_text(latest_row, 0) is "found"), give back 0.
+Let latest be http_decimal(archive_list_text(latest_row, 1)).
+If latest is greater than wm.
+If archive_finish(checkpoint_prepare(database, "INSERT OR IGNORE INTO temp.echo_trace_req_map(session,run_id,event) SELECT ?1,json_extract(m.payload,'$.run_id'),m.event FROM echo_events m WHERE m.session=?1 AND m.kind='model_request' AND m.sequence>CAST(?2 AS INTEGER) AND m.sequence<=CAST(?3 AS INTEGER) AND m.event NOT LIKE 'memory:%' AND json_valid(m.payload) AND json_extract(m.payload,'$.run_id') IS NOT NULL AND json_extract(m.payload,'$.run_id')<>'';", [session, int_to_string(wm), int_to_string(latest)]), 101) is not 0.
+Give back 0.
+Done.
+If archive_finish(checkpoint_prepare(database, "INSERT INTO temp.echo_trace_req_wm(session,max_seq) VALUES(?1,CAST(?2 AS INTEGER)) ON CONFLICT(session) DO UPDATE SET max_seq=excluded.max_seq;", [session, int_to_string(latest)]), 101) is not 0.
+Give back 0.
+Done.
+Done.
+Give back 1.
+Done.
+
 # The route authenticates device ownership before calling this reader. Run and
 # session are joined here too; provider records must belong to this run's request.
 # Paging is chosen by the caller. Original records are never changed or clipped.
@@ -36,7 +62,12 @@ Change retained_added to append_list(retained_list_1, retained_item_1_2).
 Let retained_item_1_3 be int_to_string(events).
 Change retained_added to append_list(retained_list_1, retained_item_1_3).
 Let values be retained_list_1.
-Let query be "SELECT e.sequence,e.kind,e.payload,e.event FROM echo_events e WHERE e.session=?1 AND e.sequence>CAST(?3 AS INTEGER) AND json_valid(e.payload) AND ((e.kind IN ('model_request','tool_call','tool_result','worker_recovery','agent_observation','assistant_final','guidance_received','user_guidance','agent_recovered','agent_resume','compaction_binding','run_attempt_result') AND json_extract(e.payload,'$.run_id')=?2 AND NOT (e.kind='model_request' AND e.event LIKE 'memory:%')) OR (e.kind IN ('recap_fragment_notes','recap_merge_progress','recap_candidate','recap_fragment_review','recap_review','recap_review_synthesis','compaction_attachment_verification') AND EXISTS(SELECT 1 FROM echo_events b WHERE b.session=e.session AND b.kind='compaction_binding' AND json_valid(b.payload) AND json_extract(b.payload,'$.run_id')=?2 AND length(json_extract(b.payload,'$.job'))>0 AND substr(e.event,1,length(json_extract(b.payload,'$.job'))+1)=json_extract(b.payload,'$.job')||':' AND b.sequence<e.sequence)) OR (e.kind='run_vision_profile' AND e.event=?2||':vision-profile') OR (e.kind='provider_event' AND json_extract(e.payload,'$.request_event') IN (SELECT m.event FROM echo_events m WHERE m.session=?1 AND m.kind='model_request' AND m.event NOT LIKE 'memory:%' AND json_valid(m.payload) AND json_extract(m.payload,'$.run_id')=?2))) ORDER BY e.sequence LIMIT CAST(?4 AS INTEGER);".
+Let req_cache_ok be web_trace_sync_requests(database, retained_item_1_0).
+Let req_subquery be "SELECT m.event FROM echo_events m WHERE m.session=?1 AND m.kind='model_request' AND m.event NOT LIKE 'memory:%' AND json_valid(m.payload) AND json_extract(m.payload,'$.run_id')=?2".
+If req_cache_ok is 1.
+Change req_subquery to "SELECT event FROM temp.echo_trace_req_map WHERE session=?1 AND run_id=?2".
+Done.
+Let query be "SELECT e.sequence,e.kind,e.payload,e.event FROM echo_events e WHERE e.session=?1 AND e.sequence>CAST(?3 AS INTEGER) AND json_valid(e.payload) AND ((e.kind IN ('model_request','tool_call','tool_result','worker_recovery','agent_observation','assistant_final','guidance_received','user_guidance','agent_recovered','agent_resume','compaction_binding','run_attempt_result') AND json_extract(e.payload,'$.run_id')=?2 AND NOT (e.kind='model_request' AND e.event LIKE 'memory:%')) OR (e.kind IN ('recap_fragment_notes','recap_merge_progress','recap_candidate','recap_fragment_review','recap_review','recap_review_synthesis','compaction_attachment_verification') AND EXISTS(SELECT 1 FROM echo_events b WHERE b.session=e.session AND b.kind='compaction_binding' AND json_valid(b.payload) AND json_extract(b.payload,'$.run_id')=?2 AND length(json_extract(b.payload,'$.job'))>0 AND substr(e.event,1,length(json_extract(b.payload,'$.job'))+1)=json_extract(b.payload,'$.job')||':' AND b.sequence<e.sequence)) OR (e.kind='run_vision_profile' AND e.event=?2||':vision-profile') OR (e.kind='provider_event' AND json_extract(e.payload,'$.request_event') IN (" joined with (req_subquery joined with "))) ORDER BY e.sequence LIMIT CAST(?4 AS INTEGER);").
 Let statement be checkpoint_prepare(database, query, values).
 If statement is 0, give back "{\"status\":\"database-error\"}".
 Let builder be create_builder().

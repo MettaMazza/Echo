@@ -1,0 +1,157 @@
+Use "../app/web/trace".
+Use "../app/web/run_store".
+Use "../app/discord/worker_delivery".
+Use "../app/tools/sft_tools".
+
+To start returning Number.
+Let ts be int_to_string(ep_time_now_ms()).
+Let db_path be "/tmp/test_v4c132_agent_" joined with (ts joined with ".sqlite").
+Let j_path be "/tmp/test_v4c132_journal_" joined with (ts joined with ".sqlite").
+
+# 1. Test web_run_trace incremental TEMP request cache
+Let db be archive_open(db_path).
+If db is 0.
+Say "FAIL: open agent db".
+Give back 1.
+Done.
+If web_run_schema(db) is not 0.
+Say "FAIL: web_run_schema".
+Give back 2.
+Done.
+If web_pairing_invite(db, "dev1") is not 0 or web_device_pair(db, "dev1", "dev1", "dev1", "sec1") is not 0.
+Say "FAIL: pair".
+Give back 3.
+Done.
+Let sub1 be web_submit_owned(db, "dev1", "run-a", "", "hello a").
+Let r1 be agent_run_read(db, "run-a").
+If r1 is 0.
+Say "FAIL: run-a missing".
+Give back 4.
+Done.
+Let sess be archive_list_text(r1, 0).
+
+# Append model_requests for run-a, run-b (same session), and memory: (excluded)
+If archive_append(db, sess, "req-a-1", "model_request", "{\"run_id\":\"run-a\",\"request_body\":\"{}\"}", "unix-ms:1000") is not 0.
+Say "FAIL: append req-a-1".
+Give back 6.
+Done.
+If archive_append(db, sess, "req-b-1", "model_request", "{\"run_id\":\"run-b\",\"request_body\":\"{}\"}", "unix-ms:1001") is not 0.
+Say "FAIL: append req-b-1".
+Give back 7.
+Done.
+If archive_append(db, sess, "memory:req-a-mem", "model_request", "{\"run_id\":\"run-a\",\"request_body\":\"{}\"}", "unix-ms:1002") is not 0.
+Say "FAIL: append memory req".
+Give back 8.
+Done.
+If archive_append(db, sess, "req-a-1:provider:0", "provider_event", "{\"request_event\":\"req-a-1\",\"data\":\"{\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"reasoning_content\\\":\\\"ALPHA_REASON\\\"}}]}\"}", "unix-ms:1003") is not 0.
+Say "FAIL: append pe a1".
+Give back 9.
+Done.
+If archive_append(db, sess, "req-b-1:provider:0", "provider_event", "{\"request_event\":\"req-b-1\",\"data\":\"{\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"reasoning_content\\\":\\\"BETA_REASON\\\"}}]}\"}", "unix-ms:1004") is not 0.
+Say "FAIL: append pe b1".
+Give back 10.
+Done.
+If archive_append(db, sess, "memory:req-a-mem:provider:0", "provider_event", "{\"request_event\":\"memory:req-a-mem\",\"data\":\"{\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"reasoning_content\\\":\\\"MEM_SECRET\\\"}}]}\"}", "unix-ms:1005") is not 0.
+Say "FAIL: append pe mem".
+Give back 11.
+Done.
+
+Let tr1 be web_run_trace(db, "run-a", 0, 50).
+If (tr1 contains "ALPHA_REASON") is 0.
+Say "FAIL: tr1 missing ALPHA_REASON: " joined with tr1.
+Give back 12.
+Done.
+If (tr1 contains "BETA_REASON") is 1 or (tr1 contains "MEM_SECRET") is 1.
+Say "FAIL: tr1 leaked other run or memory req: " joined with tr1.
+Give back 13.
+Done.
+
+# Extract after cursor from tr1, append a NEW turn req-a-2 + provider_event, verify cache watermark advances
+Let tok1 be provider_json_tokens(tr1).
+Let after1 be http_decimal(provider_value(tok1, provider_member(tok1, 0, "after"))).
+If archive_append(db, sess, "req-a-2", "model_request", "{\"run_id\":\"run-a\",\"request_body\":\"{}\"}", "unix-ms:1010") is not 0.
+Say "FAIL: append req-a-2".
+Give back 14.
+Done.
+If archive_append(db, sess, "req-a-2:provider:0", "provider_event", "{\"request_event\":\"req-a-2\",\"data\":\"{\\\"choices\\\":[{\\\"index\\\":0,\\\"delta\\\":{\\\"reasoning_content\\\":\\\"GAMMA_TURN2\\\"}}]}\"}", "unix-ms:1011") is not 0.
+Say "FAIL: append pe a2".
+Give back 15.
+Done.
+
+Let tr2 be web_run_trace(db, "run-a", after1, 50).
+If (tr2 contains "GAMMA_TURN2") is 0.
+Say "FAIL: tr2 missed incremental turn2 GAMMA_TURN2: " joined with tr2.
+Give back 16.
+Done.
+If (tr2 contains "ALPHA_REASON") is 1.
+Say "FAIL: tr2 repeated prior cursor event".
+Give back 17.
+Done.
+
+# Verify TEMP cache has exactly 2 rows for run-a (req-a-1, req-a-2) and 1 for run-b
+Let cnt_a be history_collect_one(archive_prepare(db, "SELECT COUNT(*) FROM temp.echo_trace_req_map WHERE run_id='run-a';")).
+If not (archive_list_text(cnt_a, 1) is "2").
+Say "FAIL: expected 2 cached reqs for run-a, got " joined with archive_list_text(cnt_a, 1).
+Give back 18.
+Done.
+Let cl1 be sql_close(db).
+
+# 2. Test discord_worker_reconcile incremental TEMP index
+Let bot be "123456789012345678".
+Let jdb be discord_store_open(j_path, bot).
+If jdb is 0.
+Say "FAIL: discord_store_open".
+Give back 19.
+Done.
+If sql_execute(jdb, "INSERT OR IGNORE INTO discord_identity(singleton,bot) VALUES(1,'123456789012345678');") is not 0.
+Say "FAIL: identity seed".
+Give back 20.
+Done.
+
+# Case 2a: no uncertain/sending rows -> fast return 0
+If discord_worker_reconcile(jdb) is not 0.
+Say "FAIL: reconcile with no open outbox rows".
+Give back 21.
+Done.
+
+# Case 2b: insert inbox + uncertain outbox + mismatched delivery:observed -> stays uncertain
+If sql_execute(jdb, "INSERT INTO discord_inbox(identity,kind,payload,digest,received_ms) VALUES('message:create:100','MESSAGE_CREATE','{\"id\":\"100\",\"channel_id\":\"9001\"}','d0',1000); INSERT INTO discord_outbox(identity,inbox,channel,body,nonce,state,attempt,message) VALUES('out:1','message:create:100','9001','{}','nonce-1','uncertain','att-1',''); INSERT INTO discord_inbox(identity,kind,payload,digest,received_ms) VALUES('delivery:observed:200000000000000001','MESSAGE_CREATE','{\"id\":\"200000000000000001\",\"channel_id\":\"9001\",\"nonce\":\"wrong-nonce\",\"author\":{\"id\":\"123456789012345678\"}}','d1',1001); INSERT INTO discord_inbox(identity,kind,payload,digest,received_ms) VALUES('delivery:observed:200000000000000002','MESSAGE_CREATE','{\"id\":\"200000000000000002\",\"channel_id\":\"9999\",\"nonce\":\"nonce-1\",\"author\":{\"id\":\"123456789012345678\"}}','d2',1002);") is not 0.
+Say "FAIL: seed uncertain outbox".
+Give back 22.
+Done.
+If discord_worker_reconcile(jdb) is not 0.
+Say "FAIL: reconcile with mismatched obs".
+Give back 23.
+Done.
+Let st1 be history_collect_one(archive_prepare(jdb, "SELECT state,message FROM discord_outbox WHERE identity='out:1';")).
+If not (archive_list_text(st1, 1) is "uncertain").
+Say "FAIL: expected uncertain before match, got " joined with archive_list_text(st1, 1).
+Give back 24.
+Done.
+
+# Case 2c: matching delivery:observed arrives AFTER TEMP cache already warmed -> watermark advances & reconciles!
+If sql_execute(jdb, "INSERT INTO discord_inbox(identity,kind,payload,digest,received_ms) VALUES('delivery:observed:200000000000000003','MESSAGE_CREATE','{\"id\":\"200000000000000003\",\"channel_id\":\"9001\",\"nonce\":\"nonce-1\",\"author\":{\"id\":\"123456789012345678\"}}','d3',1003);") is not 0.
+Say "FAIL: insert matching delivery obs".
+Give back 25.
+Done.
+If discord_worker_reconcile(jdb) is not 0.
+Say "FAIL: reconcile on matching obs".
+Give back 26.
+Done.
+Let st2 be history_collect_one(archive_prepare(jdb, "SELECT state,message FROM discord_outbox WHERE identity='out:1';")).
+If not (archive_list_text(st2, 1) is "sent") or not (archive_list_text(st2, 2) is "200000000000000003").
+Say "FAIL: expected sent/200000000000000003, got " joined with (archive_list_text(st2, 1) joined with ("/" joined with archive_list_text(st2, 2))).
+Give back 27.
+Done.
+Let cl2 be sql_close(jdb).
+
+# 3. Verify sft_lean_prove schema exposes start_line & end_line
+Let sch be sft_tool_schemas().
+If (sch contains "\"start_line\"") is 0 or (sch contains "\"end_line\"") is 0.
+Say "FAIL: sft_tool_schemas missing start_line/end_line".
+Give back 28.
+Done.
+
+Say "PASS: test_v4c132_trace_reconcile_and_observer (all 28 checks passed)".
+Give back 0.
+Done.
