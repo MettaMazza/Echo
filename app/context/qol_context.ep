@@ -720,9 +720,13 @@ Let sub_priv be group_privileged_audience_allows(database, run).
 Change sub_brief to substack_context_brief_scoped(sub_is_admin, sub_priv).
 If string_length(sub_brief) is greater than 0, change sub_wm to ep_sha256(sub_brief).
 Done.
-Let core_raw be access_revision joined with (runtime joined with (scope joined with (archive_list_text(note, 1) joined with (raw_notices joined with (effective_config_text joined with archive_list_text(expired, 1)))))).
+Let notices_wm be "none".
+If notices_enabled and string_length(raw_notices) is greater than 0.
+Change notices_wm to ep_sha256(raw_notices).
+Done.
+Let core_raw be access_revision joined with (runtime joined with (scope joined with (archive_list_text(note, 1) joined with (effective_config_text joined with archive_list_text(expired, 1))))).
 Let core_binding be ep_sha256(core_raw).
-Let stable_raw be core_raw joined with (":" joined with (cross_wm joined with (":" joined with (emb_wm joined with (":" joined with sub_wm))))).
+Let stable_raw be core_raw joined with (":" joined with (cross_wm joined with (":" joined with (emb_wm joined with (":" joined with (sub_wm joined with (":" joined with notices_wm))))))).
 Let stable_binding be ep_sha256(stable_raw).
 Let win_boundary be "0".
 Let win_cp be checkpoint_read_active(database, session).
@@ -789,6 +793,22 @@ Change delta_has_body to 1.
 Done.
 Done.
 Done.
+Let delta_through be prior_through.
+If notices_enabled and provider_kind(provider_json_tokens(raw_notices), 0) is "[".
+Let d_max_row be history_collect_one(checkpoint_prepare(database, "SELECT COALESCE(MAX(CAST(json_extract(value,'$.sequence') AS INTEGER)),0) FROM json_each(CASE WHEN json_valid(?1) THEN ?1 ELSE '[]' END);", [raw_notices])).
+Let d_max_s be archive_list_text(d_max_row, 1).
+If http_decimal(d_max_s) is greater than http_decimal(prior_through).
+Let d_limit be qol_number("notice_lines", 5).
+If d_limit is less than 1 or d_limit is greater than 20, change d_limit to 5.
+Let d_new_notices be history_collect_one(checkpoint_prepare(database, "SELECT COALESCE(group_concat(line,char(10)),'') FROM (SELECT json_extract(value,'$.at')||' | '||json_extract(value,'$.kind')||' | '||json_extract(value,'$.summary')||' | actor='||json_extract(value,'$.actor')||' | version='||json_extract(value,'$.version') AS line FROM json_each(CASE WHEN json_valid(?1) THEN ?1 ELSE '[]' END) WHERE CAST(json_extract(value,'$.sequence') AS INTEGER)>CAST(?2 AS INTEGER) ORDER BY CAST(json_extract(value,'$.sequence') AS INTEGER) DESC LIMIT CAST(?3 AS INTEGER));", [raw_notices, prior_through, int_to_string(d_limit)])).
+If archive_list_text(d_new_notices, 0) is "found" and string_length(archive_list_text(d_new_notices, 1)) is greater than 0.
+Change d_add to builder_append(db_b, "\nNew change notices:\n").
+Change d_add to builder_append(db_b, archive_list_text(d_new_notices, 1)).
+Change delta_has_body to 1.
+Change delta_through to d_max_s.
+Done.
+Done.
+Done.
 Let d_claim_audit be audit_notice(database, session).
 If string_length(d_claim_audit) is greater than 0.
 Change d_add to builder_append(db_b, "\n").
@@ -813,7 +833,7 @@ Change d_payload to d_payload joined with (",\"sub_wm\":" joined with provider_q
 Change d_payload to d_payload joined with (",\"cross_wm\":" joined with provider_quote(cross_wm)).
 Change d_payload to d_payload joined with (",\"cross_seqs\":" joined with provider_quote(cross_seqs)).
 Change d_payload to d_payload joined with ",\"is_delta\":true".
-Change d_payload to d_payload joined with (",\"notice_through\":" joined with prior_through).
+Change d_payload to d_payload joined with (",\"notice_through\":" joined with delta_through).
 Change d_payload to d_payload joined with (",\"content\":" joined with (provider_quote(delta_text) joined with "}")).
 Give back archive_append(database, session, delta_identity, "qol_context_snapshot", d_payload, "unix-ms:" joined with int_to_string(ep_time_now_ms())).
 Done.
@@ -1035,19 +1055,22 @@ Done.
 Let meta_ok be qol_snap_meta_sync(database, sess).
 If source_run is current_run.
 Let p_cur be [sess, win_boundary, current_run, scope, revision, access_scope_rev].
-Let q_cur_after be "SELECT CAST(sequence AS TEXT),json_extract(payload,'$.content') FROM echo_events WHERE session=?1 AND sequence>CAST(?2 AS INTEGER) AND kind='qol_context_snapshot' AND json_valid(payload) AND json_extract(payload,'$.run_id')=?3 AND json_extract(payload,'$.scope')=?4 AND (json_extract(payload,'$.access_revision')=?5 OR (?6<>'' AND json_extract(payload,'$.access_scope_rev')=?6)) ORDER BY sequence ASC LIMIT 1;".
-If meta_ok is 1, change q_cur_after to "SELECT CAST(sequence AS TEXT),content FROM temp.echo_qol_snap_meta WHERE session=?1 AND run_id=?3 AND sequence>CAST(?2 AS INTEGER) AND scope=?4 AND (access_revision=?5 OR (?6<>'' AND access_scope_rev=?6)) ORDER BY sequence ASC LIMIT 1;".
-Let row_cur be history_collect_one(checkpoint_prepare(database, q_cur_after, p_cur)).
-If archive_list_text(row_cur, 0) is "found".
-Give back [archive_list_text(row_cur, 1), archive_list_text(row_cur, 2)].
-Done.
+# Pin pre-checkpoint snapshot FIRST for runs that began before win_boundary so
+# a mid-run post-checkpoint snapshot never teleports back to run-start and wipes
+# the prompt KV cache; post-checkpoint updates stream chronologically via midrun_qols.
 If not (win_boundary is "0").
 Let q_cur_pre be "SELECT CAST(sequence AS TEXT),json_extract(payload,'$.content') FROM echo_events WHERE session=?1 AND sequence<=CAST(?2 AS INTEGER) AND kind='qol_context_snapshot' AND json_valid(payload) AND json_extract(payload,'$.run_id')=?3 AND json_extract(payload,'$.scope')=?4 AND (json_extract(payload,'$.access_revision')=?5 OR (?6<>'' AND json_extract(payload,'$.access_scope_rev')=?6)) ORDER BY sequence DESC LIMIT 1;".
 If meta_ok is 1, change q_cur_pre to "SELECT CAST(sequence AS TEXT),content FROM temp.echo_qol_snap_meta WHERE session=?1 AND run_id=?3 AND sequence<=CAST(?2 AS INTEGER) AND scope=?4 AND (access_revision=?5 OR (?6<>'' AND access_scope_rev=?6)) ORDER BY sequence DESC LIMIT 1;".
 Let row_pre be history_collect_one(checkpoint_prepare(database, q_cur_pre, p_cur)).
 If archive_list_text(row_pre, 0) is "found".
-Give back [archive_list_text(row_pre, 1), archive_list_text(row_pre, 2)].
+Give back [win_boundary, archive_list_text(row_pre, 2)].
 Done.
+Done.
+Let q_cur_after be "SELECT CAST(sequence AS TEXT),json_extract(payload,'$.content') FROM echo_events WHERE session=?1 AND sequence>CAST(?2 AS INTEGER) AND kind='qol_context_snapshot' AND json_valid(payload) AND json_extract(payload,'$.run_id')=?3 AND json_extract(payload,'$.scope')=?4 AND (json_extract(payload,'$.access_revision')=?5 OR (?6<>'' AND json_extract(payload,'$.access_scope_rev')=?6)) ORDER BY sequence ASC LIMIT 1;".
+If meta_ok is 1, change q_cur_after to "SELECT CAST(sequence AS TEXT),content FROM temp.echo_qol_snap_meta WHERE session=?1 AND run_id=?3 AND sequence>CAST(?2 AS INTEGER) AND scope=?4 AND (access_revision=?5 OR (?6<>'' AND access_scope_rev=?6)) ORDER BY sequence ASC LIMIT 1;".
+Let row_cur be history_collect_one(checkpoint_prepare(database, q_cur_after, p_cur)).
+If archive_list_text(row_cur, 0) is "found".
+Give back [archive_list_text(row_cur, 1), archive_list_text(row_cur, 2)].
 Done.
 Let q_prior be "SELECT 1 FROM echo_events WHERE session=?1 AND sequence>CAST(?2 AS INTEGER) AND kind='qol_context_snapshot' AND json_valid(payload) AND json_extract(payload,'$.scope')=?3 AND (json_extract(payload,'$.access_revision')=?4 OR (?5<>'' AND json_extract(payload,'$.access_scope_rev')=?5)) ORDER BY sequence DESC LIMIT 1;".
 If meta_ok is 1, change q_prior to "SELECT 1 FROM temp.echo_qol_snap_meta WHERE session=?1 AND sequence>CAST(?2 AS INTEGER) AND scope=?3 AND (access_revision=?4 OR (?5<>'' AND access_scope_rev=?5)) ORDER BY sequence DESC LIMIT 1;".
@@ -1057,19 +1080,19 @@ Give back ["0", "QoL context unavailable; notes and earlier history have not bee
 Done.
 If string_length(revision) is 0 and string_length(access_scope_rev) is 0, give back ["0", ""].
 Let params be [sess, source_run, scope, revision, access_scope_rev, win_boundary].
-Let q_after be session_scope_sql() joined with "SELECT CAST(e.sequence AS TEXT),json_extract(e.payload,'$.content') FROM echo_runs r CROSS JOIN scopes s ON s.session=r.session CROSS JOIN echo_events objective ON objective.event=r.objective_event CROSS JOIN echo_events e ON e.session=r.session AND e.kind='qol_context_snapshot' AND e.sequence>CAST(?6 AS INTEGER) AND e.sequence<=s.boundary WHERE r.run=?2 AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?2 AND json_extract(e.payload,'$.scope')=?3 AND (json_extract(e.payload,'$.access_revision')=?4 OR (?5<>'' AND json_extract(e.payload,'$.access_scope_rev')=?5)) AND objective.event<>s.omit_user AND objective.sequence<=s.boundary ORDER BY +e.sequence ASC LIMIT 1;".
-If meta_ok is 1, change q_after to session_scope_sql() joined with "SELECT CAST(m.sequence AS TEXT),m.content FROM echo_runs r CROSS JOIN scopes s ON s.session=r.session CROSS JOIN echo_events objective ON objective.event=r.objective_event CROSS JOIN temp.echo_qol_snap_meta m ON m.session=r.session AND m.run_id=?2 AND m.sequence>CAST(?6 AS INTEGER) AND m.sequence<=s.boundary WHERE r.run=?2 AND m.scope=?3 AND (m.access_revision=?4 OR (?5<>'' AND m.access_scope_rev=?5)) AND objective.event<>s.omit_user AND objective.sequence<=s.boundary ORDER BY +m.sequence ASC LIMIT 1;".
-Let r_after be history_collect_one(checkpoint_prepare(database, q_after, params)).
-If archive_list_text(r_after, 0) is "found".
-Give back [archive_list_text(r_after, 1), archive_list_text(r_after, 2)].
-Done.
 If not (win_boundary is "0").
 Let q_before be session_scope_sql() joined with "SELECT CAST(e.sequence AS TEXT),json_extract(e.payload,'$.content') FROM echo_runs r CROSS JOIN scopes s ON s.session=r.session CROSS JOIN echo_events objective ON objective.event=r.objective_event CROSS JOIN echo_events e ON e.session=r.session AND e.kind='qol_context_snapshot' AND e.sequence<=CAST(?6 AS INTEGER) AND e.sequence<=s.boundary WHERE r.run=?2 AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?2 AND json_extract(e.payload,'$.scope')=?3 AND (json_extract(e.payload,'$.access_revision')=?4 OR (?5<>'' AND json_extract(e.payload,'$.access_scope_rev')=?5)) AND objective.event<>s.omit_user AND objective.sequence<=s.boundary ORDER BY +e.sequence DESC LIMIT 1;".
 If meta_ok is 1, change q_before to session_scope_sql() joined with "SELECT CAST(m.sequence AS TEXT),m.content FROM echo_runs r CROSS JOIN scopes s ON s.session=r.session CROSS JOIN echo_events objective ON objective.event=r.objective_event CROSS JOIN temp.echo_qol_snap_meta m ON m.session=r.session AND m.run_id=?2 AND m.sequence<=CAST(?6 AS INTEGER) AND m.sequence<=s.boundary WHERE r.run=?2 AND m.scope=?3 AND (m.access_revision=?4 OR (?5<>'' AND m.access_scope_rev=?5)) AND objective.event<>s.omit_user AND objective.sequence<=s.boundary ORDER BY +m.sequence DESC LIMIT 1;".
 Let r_before be history_collect_one(checkpoint_prepare(database, q_before, params)).
 If archive_list_text(r_before, 0) is "found".
-Give back [archive_list_text(r_before, 1), archive_list_text(r_before, 2)].
+Give back [win_boundary, archive_list_text(r_before, 2)].
 Done.
+Done.
+Let q_after be session_scope_sql() joined with "SELECT CAST(e.sequence AS TEXT),json_extract(e.payload,'$.content') FROM echo_runs r CROSS JOIN scopes s ON s.session=r.session CROSS JOIN echo_events objective ON objective.event=r.objective_event CROSS JOIN echo_events e ON e.session=r.session AND e.kind='qol_context_snapshot' AND e.sequence>CAST(?6 AS INTEGER) AND e.sequence<=s.boundary WHERE r.run=?2 AND json_valid(e.payload) AND json_extract(e.payload,'$.run_id')=?2 AND json_extract(e.payload,'$.scope')=?3 AND (json_extract(e.payload,'$.access_revision')=?4 OR (?5<>'' AND json_extract(e.payload,'$.access_scope_rev')=?5)) AND objective.event<>s.omit_user AND objective.sequence<=s.boundary ORDER BY +e.sequence ASC LIMIT 1;".
+If meta_ok is 1, change q_after to session_scope_sql() joined with "SELECT CAST(m.sequence AS TEXT),m.content FROM echo_runs r CROSS JOIN scopes s ON s.session=r.session CROSS JOIN echo_events objective ON objective.event=r.objective_event CROSS JOIN temp.echo_qol_snap_meta m ON m.session=r.session AND m.run_id=?2 AND m.sequence>CAST(?6 AS INTEGER) AND m.sequence<=s.boundary WHERE r.run=?2 AND m.scope=?3 AND (m.access_revision=?4 OR (?5<>'' AND m.access_scope_rev=?5)) AND objective.event<>s.omit_user AND objective.sequence<=s.boundary ORDER BY +m.sequence ASC LIMIT 1;".
+Let r_after be history_collect_one(checkpoint_prepare(database, q_after, params)).
+If archive_list_text(r_after, 0) is "found".
+Give back [archive_list_text(r_after, 1), archive_list_text(r_after, 2)].
 Done.
 Give back ["0", ""].
 Done.
