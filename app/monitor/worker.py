@@ -92,25 +92,8 @@ def _foreground_active(config, inflight=False):
     # or (pre-launch) foreground activity occurred within the idle cooldown window.
     if config.get('maintenance') and Path(config['maintenance']).exists():
         return True
-    model_port = config.get('model_port')
-    for port in config['ports']:
-        try:
-            with urllib.request.urlopen(f'http://127.0.0.1:{port}/slots', timeout=1) as response:
-                slots = json.load(response)
-        except OSError:
-            if port != model_port and _optional_port_unloaded(port):
-                continue
-            if inflight:
-                return True
-            raise
-        if not slots:
-            return True
-        busy_count = sum(1 for slot in slots if slot.get('is_processing'))
-        if inflight and port == model_port:
-            if busy_count >= 2:
-                return True
-        elif busy_count >= 1:
-            return True
+    # Check local SQLite archives FIRST (<1ms) so active foreground chat or /auto runs
+    # never receive unnecessary HTTP /slots probes into llama-server's inference loop.
     cooldown_s = float(config.get('idle_cooldown_seconds', DEFAULT_IDLE_COOLDOWN_SECONDS))
     now_ms = int(time.time() * 1000)
     for archive in config['archives']:
@@ -141,6 +124,25 @@ def _foreground_active(config, inflight=False):
             if inflight:
                 return True
             raise
+    model_port = config.get('model_port')
+    for port in config['ports']:
+        try:
+            with urllib.request.urlopen(f'http://127.0.0.1:{port}/slots', timeout=5) as response:
+                slots = json.load(response)
+        except OSError:
+            if port != model_port and _optional_port_unloaded(port):
+                continue
+            if inflight:
+                return True
+            raise
+        if not slots:
+            return True
+        busy_count = sum(1 for slot in slots if slot.get('is_processing'))
+        if inflight and port == model_port:
+            if busy_count >= 2:
+                return True
+        elif busy_count >= 1:
+            return True
     return False
 
 
