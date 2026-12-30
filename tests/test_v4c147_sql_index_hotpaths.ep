@@ -1,0 +1,113 @@
+Use "../app/agent/provider_profile".
+Use "../app/agent/live_observer".
+Use "../app/memory/context_snapshot".
+Use "../app/context/qol_context".
+Use "fs".
+Use "sql".
+Use "string".
+
+To explain_plan with db (Number), query (Text), and params (List) returning Text.
+Let stmt be checkpoint_prepare(db, "EXPLAIN QUERY PLAN " joined with query, params).
+If stmt is 0, give back "PREPARE_ERR".
+Let b be create_builder().
+Repeat while ep_sqlite3_step(stmt) is 100.
+Let detail be ptr_to_str(ep_sqlite3_column_text(stmt, 3)) joined with "".
+Let z be builder_append(b, detail).
+Change z to builder_append(b, " | ").
+Done.
+Let f be ep_sqlite3_finalize(stmt).
+Give back ptr_to_str(builder_to_string(b)) joined with "".
+Done.
+
+To main returning Number.
+Let tmp_db be "/tmp/test_v4c147_sql_index_hotpaths.sqlite".
+If file_exists(tmp_db), let rm0 be fs_delete_file(tmp_db).
+Let db be archive_open(tmp_db).
+If db is 0.
+Say "FAIL: archive_open".
+Give back 1.
+Done.
+If agent_run_schema(db) is not 0.
+Say "FAIL: agent_run_schema".
+Give back 2.
+Done.
+Let e0 be archive_append(db, "sess-v4c147", "ev-user-1", "user", "hello", "unix-ms:1001").
+Let r0 be agent_run_create(db, "run-1", "sess-v4c147", "ev-user-1").
+If r0 is not 0.
+Say "FAIL: agent_run_create".
+Give back 4.
+Done.
+Let p1 be "{\"adapter\":\"llama.cpp\",\"port\":8080,\"model\":\"model-a\"}".
+Let p2 be "{\"adapter\":\"llama.cpp\",\"port\":8080,\"model\":\"model-b\"}".
+Let p_other be "{\"adapter\":\"llama.cpp\",\"port\":8080,\"model\":\"model-other\"}".
+Let a1 be archive_append(db, "sess-v4c147", "run-1:provider-profile", "run_provider_profile", p1, "unix-ms:1002").
+Let a_other be archive_append(db, "sess-v4c147", "run-10:provider-profile", "run_provider_profile", p_other, "unix-ms:1003").
+Let a_other_rb be archive_append(db, "sess-v4c147", "run-10:provider-profile:rebind:abc", "run_provider_rebound", p_other, "unix-ms:1004").
+
+# 1. Before rebind: agent_provider_read returns initial profile, never colliding with run-10
+Let got1 be agent_provider_read(db, "run-1").
+If not (got1 is p1).
+Say "FAIL 1: expected p1 got=" joined with got1.
+Give back 10.
+Done.
+
+# 2. After rebind + trailing provider_events: returns latest rebind
+Let a_rb be archive_append(db, "sess-v4c147", "run-1:provider-profile:rebind:deadbeef", "run_provider_rebound", p2, "unix-ms:1005").
+Let a_pe be archive_append(db, "sess-v4c147", "pe-1", "provider_event", "{}", "unix-ms:1006").
+Let got2 be agent_provider_read(db, "run-1").
+If not (got2 is p2).
+Say "FAIL 2: expected p2 got=" joined with got2.
+Give back 11.
+Done.
+
+# 3. live_observer_session_model_id picks latest model across profile + rebind
+Let mid be live_observer_session_model_id(db, "sess-v4c147").
+If not (mid is "model-b").
+Say "FAIL 3: expected model-b got=" joined with mid.
+Give back 12.
+Done.
+
+# 4. EXPLAIN QUERY PLAN checks: none of the rewritten queries fall back to echo_events_session scan
+Let base_id be "run-1:provider-profile".
+Let plan1 be explain_plan(db, "SELECT payload FROM (SELECT sequence,payload FROM echo_events WHERE event=?2 AND session=?1 AND kind='run_provider_profile' UNION ALL SELECT sequence,payload FROM echo_events WHERE session=?1 AND kind='run_provider_rebound' AND event>=?3 AND event<?4) ORDER BY sequence DESC LIMIT 1;", ["sess-v4c147", base_id, base_id joined with ":rebind:", base_id joined with ":rebind;"]).
+If string_index_of(plan1, "echo_events_session ") is at least 0.
+Say "FAIL 4a: prov_read fell back to echo_events_session: " joined with plan1.
+Give back 13.
+Done.
+If string_index_of(plan1, "sqlite_autoindex_echo_events_1") is less than 0.
+Say "FAIL 4b: prov_read missed event PK index: " joined with plan1.
+Give back 14.
+Done.
+
+Let plan2 be explain_plan(db, "SELECT COALESCE(json_extract(payload,'$.model'),'') FROM (SELECT sequence,payload FROM (SELECT sequence,payload FROM echo_events WHERE session=?1 AND kind='run_provider_profile' AND json_valid(payload) ORDER BY sequence DESC LIMIT 1) UNION ALL SELECT sequence,payload FROM (SELECT sequence,payload FROM echo_events WHERE session=?1 AND kind='run_provider_rebound' AND json_valid(payload) ORDER BY sequence DESC LIMIT 1)) ORDER BY sequence DESC LIMIT 1;", ["sess-v4c147"]).
+If string_index_of(plan2, "echo_events_session ") is at least 0 or string_index_of(plan2, "echo_events_session_kind_sequence") is less than 0.
+Say "FAIL 5: live_observer_session_model_id bad plan: " joined with plan2.
+Give back 15.
+Done.
+
+Let plan3 be explain_plan(db, "SELECT sub_wm FROM (SELECT sequence,sub_wm FROM (SELECT sequence,COALESCE(json_extract(payload,'$.sub_wm'),'') AS sub_wm FROM echo_events WHERE session=?1 AND kind='qol_context_snapshot' AND sequence>CAST(?2 AS INTEGER) AND json_valid(payload) AND COALESCE(json_extract(payload,'$.sub_wm'),'')<>'' ORDER BY sequence DESC LIMIT 1) UNION ALL SELECT sequence,sub_wm FROM (SELECT sequence,COALESCE(json_extract(payload,'$.sub_wm'),'') AS sub_wm FROM echo_events WHERE session=?1 AND kind='echo_social_brief_update' AND sequence>CAST(?2 AS INTEGER) AND json_valid(payload) AND COALESCE(json_extract(payload,'$.sub_wm'),'')<>'' ORDER BY sequence DESC LIMIT 1)) ORDER BY sequence DESC LIMIT 1;", ["sess-v4c147", "0"]).
+If string_index_of(plan3, "echo_events_session ") is at least 0 or string_index_of(plan3, "echo_events_session_kind_sequence") is less than 0.
+Say "FAIL 6: social_brief bad plan: " joined with plan3.
+Give back 16.
+Done.
+
+Let plan4 be explain_plan(db, "SELECT event FROM (SELECT sequence,event FROM (SELECT sequence,event FROM echo_events WHERE session=?1 AND kind='user' ORDER BY sequence DESC LIMIT 1) UNION ALL SELECT sequence,event FROM (SELECT sequence,event FROM echo_events WHERE session=?1 AND kind='assistant_final' ORDER BY sequence DESC LIMIT 1)) ORDER BY sequence DESC LIMIT 1;", ["sess-v4c147"]).
+If string_index_of(plan4, "echo_events_session ") is at least 0 or string_index_of(plan4, "echo_events_session_kind_sequence") is less than 0.
+Say "FAIL 7: qol meta_row bad plan: " joined with plan4.
+Give back 17.
+Done.
+
+# 5. Verify UNION ALL rev query returns sorted sequence array matching visibility + group_memory_claim
+Let av1 be archive_append(db, "sess-v4c147", "ev-vis-1", "attachment_visibility", "{}", "unix-ms:1007").
+Let gmc1 be archive_append(db, "sess-v4c147", "ev-gmc-1", "group_memory_claim", "{\"supersedes\":\"old-1\",\"valid_until\":\"\"}", "unix-ms:1008").
+Let rev_row be history_collect_one(archive_prepare(db, "SELECT json_group_array(sequence) FROM (SELECT sequence FROM echo_events WHERE kind IN ('attachment_visibility','group_memory_visibility') UNION ALL SELECT sequence FROM echo_events WHERE kind='group_memory_claim' AND (COALESCE(json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.supersedes'),'')<>'' OR (json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.valid_until')<>'' AND julianday(json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.valid_until'))<=julianday('now'))) ORDER BY sequence);")).
+If not (archive_list_text(rev_row, 0) is "found") or string_length(archive_list_text(rev_row, 1)) is less than 5.
+Say "FAIL 8: rev union query failed: " joined with archive_list_text(rev_row, 1).
+Give back 18.
+Done.
+
+Let cl be sql_close(db).
+Let rm1 be fs_delete_file(tmp_db).
+Say "PASS test_v4c147_sql_index_hotpaths".
+Give back 0.
+Done.
