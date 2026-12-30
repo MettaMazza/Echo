@@ -1,0 +1,139 @@
+Use "../app/discord/gateway_intake".
+Use "../app/discord/job_worker".
+Use "../app/discord/autonomy_summary".
+
+To disp with seq (Number), kind (Text), and data (Text) returning Text.
+Give back "{\"op\":0,\"s\":" joined with (int_to_string(seq) joined with (",\"t\":" joined with (provider_quote(kind) joined with (",\"d\":" joined with (data joined with "}"))))).
+Done.
+
+To start returning Number.
+Let base be "/tmp/v4c140_utest".
+Let mk be ep_run_command("rm -rf /tmp/v4c140_utest && mkdir -p /tmp/v4c140_utest").
+Let jpath be base joined with "/journal.sqlite".
+Let dpath be base joined with "/agent.sqlite".
+Let journal be discord_store_open(jpath, "900").
+If journal is 0 or discord_gateway_runtime_schema(journal) is not 0 or discord_interaction_schema(journal) is not 0.
+Say "FAIL_INIT_JOURNAL".
+Give back 1.
+Done.
+If not (discord_gateway_bind(journal, "sock-140", "sess-140") is "bound").
+Say "FAIL_BIND".
+Give back 2.
+Done.
+Let guilds be ["200"].
+Let admins be ["400"].
+
+# 1. Seed GUILD_CREATE with roles + channels (including category 400 and child text channel 300)
+Let gc be "{\"id\":\"200\",\"roles\":[{\"id\":\"201\",\"permissions\":\"1024\",\"name\":\"IgnoreRole\"}],\"channels\":[{\"id\":\"400\",\"type\":4,\"parent_id\":null,\"name\":\"UNTRUSTED_CAT\",\"permission_overwrites\":[{\"id\":\"200\",\"type\":0,\"allow\":\"0\",\"deny\":\"1024\"},{\"id\":\"401\",\"type\":0,\"allow\":\"1024\",\"deny\":\"0\"}]},{\"id\":\"300\",\"type\":0,\"parent_id\":\"400\",\"name\":\"UNTRUSTED_CH\",\"permission_overwrites\":[]}]}".
+If not (discord_gateway_intake(journal, "sock-140", "900", guilds, admins, disp(1, "GUILD_CREATE", gc)) is "recorded").
+Say "FAIL_GC".
+Give back 3.
+Done.
+Let leak be history_collect_one(archive_prepare(journal, "SELECT COUNT(*) FROM discord_inbox WHERE payload LIKE '%UNTRUSTED_%' OR payload LIKE '%IgnoreRole%';")).
+If not (archive_list_text(leak, 1) is "0").
+Say "FAIL_LEAK_TEXT".
+Give back 4.
+Done.
+
+# Register /auto interaction + anchor in channel 300 (parent category 400)
+If not (discord_command_observe(journal, "{\"id\":\"802\",\"type\":1,\"application_id\":\"900\",\"guild_id\":\"200\",\"name\":\"auto\"}", "900", "200") is "registered"), give back 5.
+Let auto_in be "{\"id\":\"701\",\"type\":2,\"application_id\":\"900\",\"guild_id\":\"200\",\"channel_id\":\"300\",\"member\":{\"user\":{\"id\":\"400\"}},\"data\":{\"type\":1,\"id\":\"802\",\"name\":\"auto\"}}".
+If not (discord_inbox_record(journal, "interaction:701", "INTERACTION_CREATE", auto_in) is "recorded"), give back 6.
+If discord_interaction_queue(journal, "interaction:701") is not 0, give back 7.
+If archive_finish(checkpoint_prepare(journal, "UPDATE discord_interaction_jobs SET state='acknowledged' WHERE identity='interaction:701';", []), 101) is not 0, give back 8.
+If archive_finish(checkpoint_prepare(journal, "INSERT INTO discord_interaction_credentials VALUES('interaction:701','cred_140','fixture',0,9999999999999);", []), 101) is not 0, give back 9.
+Let anchor_resp be "{\"id\":\"1001\",\"channel_id\":\"300\",\"author\":{\"id\":\"900\"},\"flags\":0,\"content\":\"Autonomy started\",\"interaction_metadata\":{\"id\":\"701\",\"type\":2,\"user\":{\"id\":\"400\"}}}".
+If not (discord_command_anchor_observe(journal, "interaction:701", anchor_resp, "900", guilds, admins) is "anchored"), give back 10.
+If discord_channel_scope_record(journal, "{\"id\":\"300\",\"guild_id\":\"200\",\"type\":0,\"parent_id\":\"400\"}") is not 0, give back 11.
+Let c_row be history_collect_one(archive_prepare(journal, "SELECT MAX(rowid) FROM discord_inbox;")).
+Let cursor be http_decimal(archive_list_text(c_row, 1)).
+
+# 2. Metadata-only CHANNEL_UPDATE on parent category 400 (reordered overwrites + renamed) MUST NOT trip barrier!
+Let meta_upd be "{\"id\":\"400\",\"guild_id\":\"200\",\"type\":4,\"parent_id\":null,\"name\":\"RENAMED_CAT\",\"position\":9,\"permission_overwrites\":[{\"id\":\"401\",\"type\":0,\"allow\":\"1024\",\"deny\":\"0\"},{\"id\":\"200\",\"type\":0,\"allow\":\"0\",\"deny\":\"1024\"}]}".
+If not (discord_gateway_intake(journal, "sock-140", "900", guilds, admins, disp(2, "CHANNEL_UPDATE", meta_upd)) is "recorded"), give back 12.
+Let meta_id be history_collect_one(archive_prepare(journal, "SELECT identity FROM discord_inbox WHERE kind='CHANNEL_UPDATE' ORDER BY rowid DESC LIMIT 1;")).
+If not (string_index_of(archive_list_text(meta_id, 1), "channel-metadata:audience:") is 0).
+Say "FAIL_META_ID=" joined with archive_list_text(meta_id, 1).
+Give back 13.
+Done.
+If discord_run_barrier(journal, "interaction:701", cursor, "1001", "300", "200") is not 0.
+Say "FAIL_META_TRIPPED_BARRIER".
+Give back 14.
+Done.
+
+# 3. Permission-changing CHANNEL_UPDATE on parent category 400 MUST still trip discord_run_barrier,
+#    while discord_run_source_or_cancel_barrier returns 0 (eligible for live REST revalidation)!
+Let perm_upd be "{\"id\":\"400\",\"guild_id\":\"200\",\"type\":4,\"parent_id\":null,\"permission_overwrites\":[{\"id\":\"200\",\"type\":0,\"allow\":\"0\",\"deny\":\"2048\"}]}".
+If not (discord_gateway_intake(journal, "sock-140", "900", guilds, admins, disp(3, "CHANNEL_UPDATE", perm_upd)) is "recorded"), give back 15.
+If discord_run_barrier(journal, "interaction:701", cursor, "1001", "300", "200") is not 1.
+Say "FAIL_PERM_DID_NOT_TRIP".
+Give back 16.
+Done.
+If discord_run_source_or_cancel_barrier(journal, "interaction:701", cursor, "1001", "300", "200") is not 0.
+Say "FAIL_SOURCE_OR_CANCEL_FALSE_POS".
+Give back 17.
+Done.
+
+# 4. Subsequent metadata-only CHANNEL_UPDATE with the new permissions MUST again classify as channel-metadata!
+Let wm2_row be history_collect_one(archive_prepare(journal, "SELECT MAX(rowid) FROM discord_inbox;")).
+Let cursor2 be http_decimal(archive_list_text(wm2_row, 1)).
+Let meta_upd2 be "{\"id\":\"400\",\"guild_id\":\"200\",\"type\":4,\"parent_id\":null,\"topic\":\"NO_LEAK\",\"permission_overwrites\":[{\"id\":\"200\",\"type\":0,\"allow\":\"0\",\"deny\":\"2048\"}]}".
+If not (discord_gateway_intake(journal, "sock-140", "900", guilds, admins, disp(4, "CHANNEL_UPDATE", meta_upd2)) is "recorded"), give back 18.
+If discord_run_barrier(journal, "interaction:701", cursor2, "1001", "300", "200") is not 0.
+Say "FAIL_META2_TRIPPED".
+Give back 19.
+Done.
+
+# 5. Legacy CHANNEL_UPDATE without permission_overwrites MUST stay exact legacy payload and fail closed!
+Let legacy_upd be "{\"id\":\"300\",\"guild_id\":\"200\",\"name\":\"UNTRUSTED_LEGACY\"}".
+If not (discord_gateway_intake(journal, "sock-140", "900", guilds, admins, disp(5, "CHANNEL_UPDATE", legacy_upd)) is "recorded"), give back 20.
+Let leg_p be history_collect_one(archive_prepare(journal, "SELECT payload FROM discord_inbox WHERE kind='CHANNEL_UPDATE' ORDER BY rowid DESC LIMIT 1;")).
+If not (archive_list_text(leg_p, 1) is "{\"guild_id\":\"200\",\"channel_id\":\"300\"}").
+Say "FAIL_LEGACY_PAYLOAD=" joined with archive_list_text(leg_p, 1).
+Give back 21.
+Done.
+If discord_run_barrier(journal, "interaction:701", cursor2, "1001", "300", "200") is not 1, give back 22.
+
+# 6. Explicit cancel in discord_cancel_sources MUST trip discord_run_source_or_cancel_barrier!
+If sql_execute(journal, "INSERT INTO discord_cancel_sources VALUES('interaction:701','400','manual-off',1000);") is not 0, give back 23.
+If discord_run_source_or_cancel_barrier(journal, "interaction:701", cursor2, "1001", "300", "200") is not 1.
+Say "FAIL_CANCEL_NOT_CAUGHT".
+Give back 24.
+Done.
+Let clj be sql_close(journal).
+
+# 7. Test discord_autonomy_barrier_rearm + superseded autonomy_summary_requested
+Let db be archive_open(dpath).
+If db is 0 or agent_run_schema(db) is not 0 or tool_ledger_schema(db) is not 0 or web_worker_schema(db) is not 0 or web_cancel_schema(db) is not 0.
+Say "FAIL_INIT_DB".
+Give back 25.
+Done.
+Let run be "discord-command:interaction:701".
+Let sess be "sess-auto-140".
+If archive_append(db, sess, "ev0", "user_message", "{\"content\":\"goal\"}", "t0") is not 0, give back 26.
+If sql_execute(db, "INSERT INTO echo_runs(run,session,objective_event,state,last_event) VALUES('discord-command:interaction:701','sess-auto-140','ev0','cancelled','ev0');") is not 0, give back 27.
+If archive_append(db, sess, "ev1", "autonomy_enabled", "{\"run_id\":\"discord-command:interaction:701\",\"goal\":\"Solve P=NP\",\"reason\":\"user\"}", "t1") is not 0, give back 28.
+If archive_append(db, sess, "ev2", "autonomy_disabled", "{\"run_id\":\"discord-command:interaction:701\",\"goal\":\"\",\"reason\":\"Loop stopped: cancelled\"}", "t2") is not 0, give back 29.
+If archive_append(db, sess, "ev2:summary", "autonomy_summary_requested", "{\"run_id\":\"discord-command:interaction:701\",\"goal\":\"\",\"reason\":\"Loop stopped: cancelled\"}", "t2") is not 0, give back 30.
+If discord_autonomy_barrier_rearm(db, run) is not 0.
+Say "FAIL_REARM".
+Give back 31.
+Done.
+If autonomy_enabled(db, run) is not 1 or not (autonomy_goal(db, run) is "Solve P=NP").
+Say "FAIL_REARM_GOAL=" joined with autonomy_goal(db, run).
+Give back 32.
+Done.
+Let st be agent_run_read(db, run).
+If not (archive_list_text(st, 2) is "ready").
+Say "FAIL_REARM_STATE=" joined with archive_list_text(st, 2).
+Give back 33.
+Done.
+Let pend be discord_autonomy_summary_pending(db).
+If archive_list_text(pend, 0) is "found".
+Say "FAIL_SUMMARY_NOT_SUPERSEDED".
+Give back 34.
+Done.
+Let cld be sql_close(db).
+Say "PASS: v4c140 channel-metadata classification, fail-closed perm/legacy barriers, source/cancel separation, and live /auto re-arm (10/10).".
+Give back 0.
+Done.

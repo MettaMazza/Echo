@@ -166,6 +166,11 @@ Let wm_row be history_collect_one(archive_prepare(journal, "SELECT COALESCE(MAX(
 If archive_list_text(wm_row, 0) is "found".
 Change cursor to http_decimal(archive_list_text(wm_row, 1)).
 Done.
+Otherwise if autonomy_enabled(database, run) is 1 and discord_run_source_or_cancel_barrier(journal, inbox, cursor, message, room, guild_id) is 0.
+Let wm_auto be history_collect_one(archive_prepare(journal, "SELECT COALESCE(MAX(rowid),0) FROM discord_inbox;")).
+If archive_list_text(wm_auto, 0) is "found".
+Change cursor to http_decimal(archive_list_text(wm_auto, 1)).
+Done.
 Done.
 If discord_run_barrier(journal, inbox, cursor, message, room, guild_id) is not 0.
 Let cancelled be agent_cancel_run(database, run).
@@ -190,6 +195,16 @@ Done.
 Let cancelled be agent_cancel_run(database, run).
 Give back "invalidated-before-job".
 Done.
+Let selected be agent_provider_read(database, run).
+If string_length(selected) is 0, change selected to profile.
+Let journal_path be get_argument(3) joined with "".
+Let database_path be get_argument(4) joined with "".
+Let stop_file be get_argument(6) joined with "".
+Let monitor_run be run joined with "".
+Let outcome be "cancelled".
+Let revalidate_attempts be 0.
+Repeat while revalidate_attempts is less than 64.
+Let had_autonomy be autonomy_enabled(database, run).
 Let cancellation be socket_cancellation_create(system).
 Let stop be socket_cancellation_create(system).
 If cancellation is 0 or stop is 0.
@@ -197,21 +212,82 @@ If cancellation is not 0, let closed be socket_cancellation_close(cancellation).
 If stop is not 0, let closed be socket_cancellation_close(stop).
 Give back "cancellation-unavailable".
 Done.
-Let selected be agent_provider_read(database, run).
-If string_length(selected) is 0, change selected to profile.
 Let completed be channel.
-Let journal_path be get_argument(3) joined with "".
-Let database_path be get_argument(4) joined with "".
-Let stop_file be get_argument(6) joined with "".
-Let monitor_run be run joined with "".
-Spawn discord_job_monitor(journal_path, database_path, monitor_run, inbox, cursor, message, room, guild_id, stop_file, the first item of stop, the item 1 of cancellation, completed).
-Let outcome be agent_loop_provider_managed(database, run, selected, 8192, the first item of cancellation, 65536, get_argument(6)).
+Let sp_journal be journal_path joined with "".
+Let sp_database be database_path joined with "".
+Let sp_run be monitor_run joined with "".
+Let sp_inbox be inbox joined with "".
+Let sp_message be message joined with "".
+Let sp_room be room joined with "".
+Let sp_guild be guild_id joined with "".
+Let sp_stop be stop_file joined with "".
+Spawn discord_job_monitor(sp_journal, sp_database, sp_run, sp_inbox, cursor, sp_message, sp_room, sp_guild, sp_stop, the first item of stop, the item 1 of cancellation, completed).
+Change outcome to agent_loop_provider_managed(database, run, selected, 8192, the first item of cancellation, 65536, get_argument(6)).
 Let closed be net_close(the item 1 of stop).
 Let monitored be receive from completed.
 Change closed to net_close(the first item of cancellation).
 Let current be agent_run_read(database, run).
-Let payload be "{\"run_id\":" joined with (provider_quote(run) joined with (",\"reason\":" joined with (provider_quote(archive_list_text(monitored, 1)) joined with "}"))).
+Let exit_reason be archive_list_text(monitored, 1).
+Let payload be "{\"run_id\":" joined with (provider_quote(run) joined with (",\"reason\":" joined with (provider_quote(exit_reason) joined with "}"))).
 Let noted be archive_append(database, archive_list_text(current, 0), run joined with (":monitor:" joined with agent_identity()), "worker_monitor_exit", payload, "unix-ms:" joined with int_to_string(ep_time_now_ms())).
 If the first item of monitored is not 0, give back "job-monitor-failed".
+# If an active /auto run was stopped strictly by a guild/channel/thread audience
+# event (e.g. category CHANNEL_UPDATE or unrelated guild role edit), re-verify
+# live Discord REST access + anchor freshness immediately and continue seamlessly
+# iff full authorization and source integrity still hold.
+If outcome is "cancelled" and exit_reason is "source-or-audience-barrier" and had_autonomy is 1 and not file_exists(stop_file) and node_run_status(database, run) is 1.
+Let c_req be history_collect_one(checkpoint_prepare(database, "SELECT run FROM echo_cancel_requests WHERE run=?1;", [run])).
+Let auto_off_chk be history_collect_one(checkpoint_prepare(database, "SELECT kind, COALESCE(json_extract(payload,'$.reason'),'') FROM echo_events WHERE kind IN ('autonomy_enabled','autonomy_disabled') AND json_extract(payload,'$.run_id')=?1 ORDER BY sequence DESC LIMIT 1;", [run])).
+Let clean_loop_stop be 0.
+If archive_list_text(auto_off_chk, 0) is "found" and archive_list_text(auto_off_chk, 1) is "autonomy_disabled" and archive_list_text(auto_off_chk, 2) is "Loop stopped: cancelled", change clean_loop_stop to 1.
+If archive_list_text(c_req, 0) is "end" and clean_loop_stop is 1 and discord_run_source_or_cancel_barrier(journal, inbox, cursor, message, room, guild_id) is 0.
+Let live_access be discord_access_check(get_argument(1), token, journal, get_argument(5), bot, guild_id, room, user, admins).
+If archive_list_text(live_access, 0) is "allowed".
+Let live_fresh be discord_run_source_check(get_argument(1), token, journal, get_argument(5), inbox, source).
+If live_fresh is "current".
+Let wm_next be history_collect_one(archive_prepare(journal, "SELECT COALESCE(MAX(rowid),0) FROM discord_inbox;")).
+If archive_list_text(wm_next, 0) is "found".
+Change cursor to http_decimal(archive_list_text(wm_next, 1)).
+If discord_autonomy_barrier_rearm(database, run) is 0.
+Increase revalidate_attempts by 1.
+Let sl be sleep_ms(1000).
+Skip.
+Done.
+Done.
+Done.
+Done.
+Done.
+Done.
+Stop.
+Done.
 Give back outcome.
+Done.
+
+To discord_autonomy_barrier_rearm with database (Number) and run (Text) returning Number.
+If sql_execute(database, "BEGIN IMMEDIATE;") is not 0, give back 1.
+Let row be history_collect_one(checkpoint_prepare(database, "SELECT r.session,r.last_event FROM echo_runs r WHERE r.run=?1 AND r.state='cancelled' AND NOT EXISTS(SELECT 1 FROM echo_tool_calls t WHERE t.run=?1 AND t.state<>'observed') AND NOT EXISTS(SELECT 1 FROM echo_cancel_requests c WHERE c.run=?1);", [run])).
+If not (archive_list_text(row, 0) is "found").
+Let rb be archive_rollback(database).
+Give back 2.
+Done.
+Let session be archive_list_text(row, 1).
+Let last_event be archive_list_text(row, 2).
+Let goal be autonomy_goal(database, run).
+Let recovery_event be run joined with (":audience-revalidated:" joined with agent_identity()).
+Let payload be "{\"run_id\":" joined with provider_quote(run).
+Change payload to payload joined with (",\"parent_event\":" joined with provider_quote(last_event)).
+Change payload to payload joined with ",\"reason\":\"live-audience-barrier-revalidated\"}".
+If archive_append_pending(database, session, recovery_event, "agent_recovered", payload, "unix-ms:" joined with int_to_string(ep_time_now_ms())) is not 0.
+Let rb be archive_rollback(database).
+Give back 3.
+Done.
+If autonomy_record_details_pending(database, run, recovery_event joined with ":auto-on", 1, "Live Discord access and source revalidated after benign audience event", goal) is not 0.
+Let rb be archive_rollback(database).
+Give back 4.
+Done.
+If tool_ledger_change(database, "UPDATE echo_runs SET state='ready',last_event=?2 WHERE run=?1 AND state='cancelled' RETURNING run;", [run, recovery_event]) is not 0 or sql_execute(database, "COMMIT;") is not 0.
+Let rb be archive_rollback(database).
+Give back 5.
+Done.
+Give back 0.
 Done.
