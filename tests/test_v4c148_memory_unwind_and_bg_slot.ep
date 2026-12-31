@@ -1,0 +1,131 @@
+Use "../app/agent/runner".
+Use "../app/agent/generation".
+Use "../app/agent/live_observer".
+Use "../app/interaction/autonomy".
+Use "fs".
+Use "sql".
+Use "string".
+
+To explain_plan with db (Number), query (Text), and params (List) returning Text.
+Let stmt be checkpoint_prepare(db, "EXPLAIN QUERY PLAN " joined with query, params).
+If stmt is 0, give back "PREPARE_ERR".
+Let b be create_builder().
+Repeat while ep_sqlite3_step(stmt) is 100.
+Let detail be ptr_to_str(ep_sqlite3_column_text(stmt, 3)) joined with "".
+Let z be builder_append(b, detail).
+Change z to builder_append(b, " | ").
+Done.
+Let f be ep_sqlite3_finalize(stmt).
+Give back ptr_to_str(builder_to_string(b)) joined with "".
+Done.
+
+To main returning Number.
+Let tmp_db be "/tmp/test_v4c148_memory_unwind_and_bg_slot.sqlite".
+If file_exists(tmp_db), let rm0 be fs_delete_file(tmp_db).
+Let db be archive_open(tmp_db).
+If db is 0.
+Say "FAIL: archive_open".
+Give back 1.
+Done.
+If agent_run_schema(db) is not 0.
+Say "FAIL: agent_run_schema".
+Give back 2.
+Done.
+
+# 1. Verify scheduled/background runs route to :8082 slot 2 while preserving 7-element obs_ctx
+Let sched_ctx be ["u", "", "tools", "rt", "rv", "bg", "sess-sched-1"].
+Let s_sched be live_observer_slot_for(sched_ctx).
+If s_sched is not 2.
+Say "FAIL 1: expected scheduled bg slot 2 got=" joined with int_to_string(s_sched).
+Give back 10.
+Done.
+Let user_ctx be ["u", "", "tools", "rt", "rv", "0", "sess-user-1"].
+Let s_user be live_observer_slot_for(user_ctx).
+If s_user is not 0 and s_user is not 1.
+Say "FAIL 2: expected interactive user slot 0/1 got=" joined with int_to_string(s_user).
+Give back 11.
+Done.
+Let auto_ctx be ["u", "", "tools", "rt", "rv", "1", "sess-auto-1"].
+Let s_auto be live_observer_slot_for(auto_ctx).
+If s_auto is not 2.
+Say "FAIL 3: expected auto slot 2 got=" joined with int_to_string(s_auto).
+Give back 12.
+Done.
+
+# 2. Verify autonomy_enabled and live_observer_run_is_autonomy UNION ALL logic & query plan
+Let e0 be archive_append(db, "sess-v4c148", "ev-u1", "user", "hello", "unix-ms:1001").
+Let r0 be agent_run_create(db, "run-auto-1", "sess-v4c148", "ev-u1").
+If autonomy_enabled(db, "run-auto-1") is not 0 or live_observer_run_is_autonomy(db, "run-auto-1") is not 0.
+Say "FAIL 4: expected autonomy=0 initially".
+Give back 13.
+Done.
+Let ae1 be archive_append(db, "sess-v4c148", "ev-ae1", "autonomy_enabled", "{\"run_id\":\"run-auto-1\",\"goal\":\"test\"}", "unix-ms:1002").
+If autonomy_enabled(db, "run-auto-1") is not 1 or live_observer_run_is_autonomy(db, "run-auto-1") is not 1.
+Say "FAIL 5: expected autonomy=1 after enable".
+Give back 14.
+Done.
+Let ad1 be archive_append(db, "sess-v4c148", "ev-ad1", "autonomy_disabled", "{\"run_id\":\"run-auto-1\",\"reason\":\"stop\"}", "unix-ms:1003").
+If autonomy_enabled(db, "run-auto-1") is not 0 or live_observer_run_is_autonomy(db, "run-auto-1") is not 0.
+Say "FAIL 6: expected autonomy=0 after disable".
+Give back 15.
+Done.
+Let plan_a be explain_plan(db, "SELECT kind FROM (SELECT kind,sequence FROM (SELECT kind,sequence FROM echo_events WHERE kind='autonomy_enabled' AND json_extract(payload,'$.run_id')=?1 ORDER BY sequence DESC LIMIT 1) UNION ALL SELECT kind,sequence FROM (SELECT kind,sequence FROM echo_events WHERE kind='autonomy_disabled' AND json_extract(payload,'$.run_id')=?1 ORDER BY sequence DESC LIMIT 1)) ORDER BY sequence DESC LIMIT 1;", ["run-auto-1"]).
+If string_index_of(plan_a, "echo_events_kind_sequence") is less than 0.
+Say "FAIL 7: autonomy UNION ALL missed echo_events_kind_sequence: " joined with plan_a.
+Give back 16.
+Done.
+
+# 3. Verify agent_memory_cancel_bridge + agent_memory_prepare_gated fast unwind on failure
+Let lib be ep_dlopen("/usr/lib/libSystem.B.dylib").
+If lib is 0.
+Say "FAIL 8: dlopen".
+Give back 17.
+Done.
+Let m_stop be socket_cancellation_create(lib).
+Let m_bstop be socket_cancellation_create(lib).
+Let m_eff be socket_cancellation_create(lib).
+Let m_bdone be channel.
+Let m_start be channel.
+Let m_done be channel.
+Let sp_db be tmp_db joined with "".
+Spawn agent_memory_cancel_bridge(-1, the first item of m_stop, the first item of m_bstop, the item 1 of m_eff, m_bdone).
+Spawn agent_memory_prepare_gated(sp_db, "run-auto-1", "{}", 8192, the first item of m_eff, 65536, m_start, m_done).
+Let t0 be ep_time_now_ms().
+Let cl_s be net_close(the item 1 of m_stop).
+Let sl_b be ep_sleep_ms(80).
+Send 0 to m_start.
+Let mr be receive from m_done.
+Let dt be ep_time_now_ms() - t0.
+Let cl_bs be net_close(the item 1 of m_bstop).
+Let bd be receive from m_bdone.
+Let cl_er be net_close(the first item of m_eff).
+Let cl_l be ep_dlclose(lib).
+If dt is greater than 2000.
+Say "FAIL 9: cancel bridge took too long: " joined with int_to_string(dt).
+Give back 18.
+Done.
+
+# 4. Verify agent_generation_fail transitions generating -> failed cleanly
+Let req1 be "req-fail-test-1".
+Let am1 be archive_append(db, "sess-v4c148", req1, "model_request", "{\"run_id\":\"run-auto-1\",\"parent_event\":\"ev-u1\"}", "unix-ms:1004").
+Let tr1 be agent_run_transition(db, "run-auto-1", "ready", "ev-u1", "generating", req1).
+If tr1 is not 0.
+Say "FAIL 10: transition to generating failed".
+Give back 19.
+Done.
+Let gf1 be agent_generation_fail(db, "run-auto-1", "sess-v4c148", req1, "test-fail").
+If gf1 is not 0.
+Say "FAIL 11: agent_generation_fail returned non-zero".
+Give back 20.
+Done.
+Let row_after be agent_run_read(db, "run-auto-1").
+If row_after is 0 or not (archive_list_text(row_after, 2) is "failed").
+Say "FAIL 12: run did not transition to failed".
+Give back 21.
+Done.
+
+Let cl be sql_close(db).
+Let rm1 be fs_delete_file(tmp_db).
+Say "PASS test_v4c148_memory_unwind_and_bg_slot (unwind_ms=" joined with (int_to_string(dt) joined with ")").
+Give back 0.
+Done.

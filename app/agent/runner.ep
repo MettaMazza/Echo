@@ -260,11 +260,33 @@ Let skip_memory be training_mode_active(database, run).
 Let memory_parallel be 0.
 If skip_memory is 0 and string_length(memory_path) is greater than 0, change memory_parallel to 1.
 Let memory_gate be an empty list.
+Let mem_stop be 0.
+Let mem_bridge_stop be 0.
+Let mem_eff_cancel be 0.
+Let mem_bridge_done be channel.
+Let mem_bridge_active be 0.
+Let mem_stop_closed be 0.
 If skip_memory is 0.
 If memory_parallel.
 Let memory_start be channel.
 Change memory_gate to [memory_start, 0].
-Spawn agent_memory_prepare_gated(memory_path, memory_run, memory_profile, output_reserve, cancellation_reader, read_size, memory_start, memory_done).
+Let mem_cancel_fd be cancellation_reader.
+Change mem_stop to socket_cancellation_create(library).
+Change mem_bridge_stop to socket_cancellation_create(library).
+Change mem_eff_cancel to socket_cancellation_create(library).
+If mem_stop is not 0 and mem_bridge_stop is not 0 and mem_eff_cancel is not 0.
+Change mem_cancel_fd to the first item of mem_eff_cancel.
+Change mem_bridge_active to 1.
+Spawn agent_memory_cancel_bridge(cancellation_reader, the first item of mem_stop, the first item of mem_bridge_stop, the item 1 of mem_eff_cancel, mem_bridge_done).
+Otherwise.
+If mem_stop is not 0, let cl_ms be socket_cancellation_close(mem_stop).
+If mem_bridge_stop is not 0, let cl_mb be socket_cancellation_close(mem_bridge_stop).
+If mem_eff_cancel is not 0, let cl_me be socket_cancellation_close(mem_eff_cancel).
+Change mem_stop to 0.
+Change mem_bridge_stop to 0.
+Change mem_eff_cancel to 0.
+Done.
+Spawn agent_memory_prepare_gated(memory_path, memory_run, memory_profile, output_reserve, mem_cancel_fd, read_size, memory_start, memory_done).
 Otherwise.
 Let remembered be memory_prepare(database, run, effective, output_reserve, cancellation_reader, read_size).
 Done.
@@ -282,9 +304,25 @@ Let foreground_recorded be 0.
 If result is "completed".
 Change foreground_recorded to agent_foreground_complete(database, run) is 0.
 Done.
+# If the foreground loop did not complete cleanly (failure/cancel/stop), signal
+# background memory extraction to stop immediately BEFORE releasing/joining so
+# a failed worker never hangs for tens of minutes waiting on :8080 extraction.
+If mem_bridge_active is 1 and not (result is "completed") and mem_stop_closed is 0.
+Let cl_ms_early be net_close(the item 1 of mem_stop).
+Change mem_stop_closed to 1.
+Done.
 Let released be agent_memory_release(memory_gate).
 If memory_parallel.
 Let memory_result be receive from memory_done.
+Done.
+If mem_bridge_active is 1.
+Let cl_bs_w be net_close(the item 1 of mem_bridge_stop).
+If mem_stop_closed is 0.
+Let cl_ms_late be net_close(the item 1 of mem_stop).
+Change mem_stop_closed to 1.
+Done.
+Let br_waited be receive from mem_bridge_done.
+Let cl_ec_r be net_close(the first item of mem_eff_cancel).
 Done.
 If autonomy_enabled(database, run) and autonomy_paused(database, run) is 0 and not (result is "question-suspended").
 Let disabled be autonomy_off(database, run, run joined with (":auto-exit:" joined with agent_identity()), "Loop stopped: " joined with result).
@@ -347,8 +385,12 @@ If string_length(journal_path) is greater than 0 and file_exists(journal_path).
 Change journal to sql_open(journal_path).
 If journal is not 0.
 Let pj be sql_execute(journal, "PRAGMA busy_timeout=1000; PRAGMA query_only=ON;").
+If string_length(own_inbox) is greater than 0.
 Let orow be history_collect_one(checkpoint_prepare(journal, "SELECT CAST(COALESCE(received_ms,0) AS TEXT) FROM discord_inbox WHERE identity=?1 LIMIT 1;", [own_inbox])).
 If archive_list_text(orow, 0) is "found", change own_ms to archive_list_text(orow, 1).
+Otherwise.
+Change own_ms to int_to_string(ep_time_now_ms()).
+Done.
 Done.
 Done.
 Let yielded be 0.
@@ -391,7 +433,9 @@ Let database be archive_open(path).
 Let status be "archive-unavailable".
 Let fg_yielded be 0.
 If database is not 0.
-Let use_watcher be get_argument_count() is 15 and also get_argument(13) is "--turn".
+Let is_turn_proc be get_argument_count() is 15 and also get_argument(13) is "--turn".
+Let is_job_proc be get_argument_count() is 16 and also get_argument(13) is "--job".
+Let use_watcher be is_turn_proc or else is_job_proc.
 Let w_lib be 0.
 Let mem_cancel be 0.
 Let mem_done be 0.
@@ -405,7 +449,8 @@ Change mem_done to socket_cancellation_create(w_lib).
 If mem_cancel is not 0 and mem_done is not 0.
 Change eff_cancel to the first item of mem_cancel.
 Let w_jpath be get_argument(3) joined with "".
-Let w_inbox be get_argument(14) joined with "".
+Let w_inbox be "".
+If is_turn_proc is 1, change w_inbox to get_argument(14) joined with "".
 Let w_stop be get_argument(6) joined with "".
 Spawn agent_memory_fg_watcher(w_jpath, w_inbox, w_stop, cancellation, the first item of mem_done, the item 1 of mem_cancel, watch_done).
 Otherwise.
@@ -426,12 +471,22 @@ Change fg_yielded to receive from watch_done.
 Let cl_cr be net_close(the first item of mem_cancel).
 Let cl_wl be ep_dlclose(w_lib).
 Done.
-If fg_yielded is 0 and not (status is "memory-extraction-deferred").
+Let parent_stopped be 0.
+If cancellation is at least 0.
+Let ps_lib be ep_dlopen("/usr/lib/libSystem.B.dylib").
+If ps_lib is not 0.
+If agent_cancellation_pending(ps_lib, cancellation) is not 0, change parent_stopped to 1.
+Let cl_ps be ep_dlclose(ps_lib).
+Done.
+Done.
+If fg_yielded is 0 and parent_stopped is 0 and not (status is "memory-extraction-deferred").
 Let indexed be memory_semantic_index(database, run).
 If status is "ready" and indexed is not 0, change status to "semantic-index-incomplete".
 Done.
 If fg_yielded is 1 and (status is "memory-generation:cancelled" or status is "memory-preflight:cancelled").
 Say "Background automatic-memory yielded cleanly for incoming foreground Discord turn.".
+Otherwise if parent_stopped is 1 and (status is "memory-generation:cancelled" or status is "memory-preflight:cancelled").
+Say "Background automatic-memory stopped cleanly with parent run.".
 Otherwise if not (status is "ready").
 Let owner be agent_run_read(database, run).
 Let payload be "{\"run_id\":" joined with (provider_quote(run) joined with (",\"status\":" joined with (provider_quote(status) joined with "}"))).
@@ -481,7 +536,38 @@ Done.
 Give back 0.
 Done.
 
+To agent_memory_cancel_bridge with parent_cancel (Number), stop_read (Number), done_read (Number), out_write (Number), and bridge_done (Number) returning Number.
+Let lib be ep_dlopen("/usr/lib/libSystem.B.dylib").
+Let idle be channel.
+Let waits be [idle].
+If lib is not 0.
+Repeat while 1 is 1.
+If agent_cancellation_pending(lib, done_read) is not 0, stop.
+If agent_cancellation_pending(lib, stop_read) is not 0, stop.
+If parent_cancel is at least 0 and agent_cancellation_pending(lib, parent_cancel) is not 0, stop.
+Let waited be select(waits, 50).
+Done.
+Let ul be ep_dlclose(lib).
+Done.
+Let c1 be net_close(out_write).
+Let c2 be net_close(stop_read).
+Let c3 be net_close(done_read).
+Send 0 to bridge_done.
+Give back 0.
+Done.
+
 To agent_memory_prepare_gated with path (Text), run (Text), profile (Text), reserve (Number), cancellation (Number), read_size (Number), start (Number), and completed (Number) returning Number.
 Let released be receive from start.
+If cancellation is at least 0.
+Let lib be ep_dlopen("/usr/lib/libSystem.B.dylib").
+If lib is not 0.
+Let cancelled be agent_cancellation_pending(lib, cancellation).
+Let ul be ep_dlclose(lib).
+If cancelled is not 0.
+Send 0 to completed.
+Give back 0.
+Done.
+Done.
+Done.
 Give back agent_memory_prepare_parallel(path, run, profile, reserve, cancellation, read_size, completed).
 Done.
