@@ -288,38 +288,326 @@ Done.
 Give back row.
 Done.
 
-# Stream verification one row at a time; no growing whole-session buffer.
-To archive_verify with database (Number) and session (Text) returning Number.
-Let statement be archive_prepare(database, "SELECT session,event,kind,payload,occurred,previous,digest FROM echo_events WHERE session=? ORDER BY sequence;").
-If statement is 0, give back 1.
-If archive_bind(statement, 1, session) is not 0.
-Let finished be ep_sqlite3_finalize(statement).
+# Stream verification using zero-copy hardware-accelerated CommonCrypto SHA-256
+# on macOS (identical byte framing to archive_digest), with automatic fallback
+# to archive_digest if CommonCrypto is unavailable.
+To archive_cc_update_field with fn_update (Number), ctx_ptr (Number), ptr (Number), len (Number), hdr_table (List), and colon_ptr (Number) returning Number.
+If len is at most 512.
+Let hdr be archive_list_text(hdr_table, len).
+If ep_dlcall3(fn_update, ctx_ptr, str_to_ptr(hdr), string_length(hdr)) is not 1, give back 1.
+Done.
+If len is greater than 512.
+Let ls be int_to_string(len).
+If ep_dlcall3(fn_update, ctx_ptr, str_to_ptr(ls), string_length(ls)) is not 1, give back 1.
+If ep_dlcall3(fn_update, ctx_ptr, colon_ptr, 1) is not 1, give back 1.
+Done.
+If len is greater than 0.
+If ep_dlcall3(fn_update, ctx_ptr, ptr, len) is not 1, give back 1.
+Done.
+Give back 0.
+Done.
+
+To archive_cc_digest_matches with md (List) and stored_ptr (Number) returning Number.
+If stored_ptr is 0, give back 0.
+Let stored_s be ptr_to_str(stored_ptr).
+If string_length(stored_s) is not 64, give back 0.
+Let wi be 0.
+Repeat while wi is less than 4.
+Let word be the item wi of md.
+Let hi_bit be 0.
+If word is less than 0.
+Change hi_bit to 128.
+Change word to (word + 4611686018427387904) + 4611686018427387904.
+Done.
+Let bi be 0.
+Repeat while bi is less than 8.
+Let bval be word % 256.
+Change word to word / 256.
+If bi is 7, change bval to bval + hi_bit.
+Let nib_hi be bval / 16.
+Let nib_lo be bval % 16.
+Let exp_hi be nib_hi + 48.
+If nib_hi is at least 10, change exp_hi to nib_hi + 87.
+Let exp_lo be nib_lo + 48.
+If nib_lo is at least 10, change exp_lo to nib_lo + 87.
+Let pos be (wi * 8 + bi) * 2.
+If get_character(stored_s, pos) is not exp_hi or get_character(stored_s, pos + 1) is not exp_lo.
+Give back 0.
+Done.
+Increase bi by 1.
+Done.
+Increase wi by 1.
+Done.
 Give back 1.
 Done.
-Let previous be "".
+
+To archive_verify_stream_result with status (Text), seq (Number), and digest (Text) returning List.
+Let r be an empty list.
+Let a be append_list(r, status).
+Change a to append_list(r, seq).
+Change a to append_list(r, digest).
+Give back r.
+Done.
+
+# Internal streaming verifier. When start_seq > 0, first checks that the exact
+# anchor row at start_seq still exists with start_digest and immutability
+# triggers remain installed; otherwise verifies the entire session from row 1.
+# Returns ["ok"|"fail", last_seq (Number), last_digest (Text)].
+To archive_verify_range with database (Number), session (Text), start_seq (Number), and start_digest (Text) returning List.
+Let use_anchor be 0.
+If start_seq is greater than 0 and string_length(start_digest) is 64.
+Let tstmt be archive_prepare(database, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='echo_events' AND name IN ('echo_events_no_update','echo_events_no_delete');").
+If tstmt is not 0.
+If ep_sqlite3_step(tstmt) is 100.
+Let tcnt be ptr_to_str(ep_sqlite3_column_text(tstmt, 0)) joined with "".
+If tcnt is "2", change use_anchor to 1.
+Done.
+Let tfin be ep_sqlite3_finalize(tstmt).
+Done.
+Done.
+
+Let statement be 0.
+If use_anchor is 1.
+Change statement to archive_prepare(database, "SELECT sequence,session,event,kind,payload,occurred,previous,digest FROM echo_events WHERE session=? AND sequence>=CAST(? AS INTEGER) ORDER BY sequence;").
+If statement is 0, give back archive_verify_stream_result("fail", 0, "").
+If archive_bind(statement, 1, session) is not 0 or archive_bind(statement, 2, int_to_string(start_seq)) is not 0.
+Let finished be ep_sqlite3_finalize(statement).
+Give back archive_verify_stream_result("fail", 0, "").
+Done.
+Done.
+If use_anchor is 0.
+Change statement to archive_prepare(database, "SELECT sequence,session,event,kind,payload,occurred,previous,digest FROM echo_events WHERE session=? ORDER BY sequence;").
+If statement is 0, give back archive_verify_stream_result("fail", 0, "").
+If archive_bind(statement, 1, session) is not 0.
+Let finished be ep_sqlite3_finalize(statement).
+Give back archive_verify_stream_result("fail", 0, "").
+Done.
+Done.
+
+Let sys_lib be ep_dlopen("/usr/lib/libSystem.B.dylib").
+Let sql_lib be ep_dlopen("/usr/lib/libsqlite3.dylib").
+Let fn_init be 0.
+Let fn_update be 0.
+Let fn_final be 0.
+Let fn_strlen be 0.
+Let fn_memcmp be 0.
+Let fn_memcpy be 0.
+Let fn_col_int64 be 0.
+Let use_cc be 0.
+If sql_lib is not 0.
+Change fn_col_int64 to ep_dlsym(sql_lib, "sqlite3_column_int64").
+Done.
+If sys_lib is not 0 and fn_col_int64 is not 0.
+Change fn_init to ep_dlsym(sys_lib, "CC_SHA256_Init").
+Change fn_update to ep_dlsym(sys_lib, "CC_SHA256_Update").
+Change fn_final to ep_dlsym(sys_lib, "CC_SHA256_Final").
+Change fn_strlen to ep_dlsym(sys_lib, "strlen").
+Change fn_memcmp to ep_dlsym(sys_lib, "memcmp").
+Change fn_memcpy to ep_dlsym(sys_lib, "memcpy").
+If fn_init is not 0 and fn_update is not 0 and fn_final is not 0 and fn_strlen is not 0 and fn_memcmp is not 0 and fn_memcpy is not 0.
+Change use_cc to 1.
+Done.
+Done.
+
+Let last_seq be 0.
+Let anchor_checked be 0.
+If use_anchor is 0, change anchor_checked to 1.
+
+If use_cc is 1.
+Let ctx_list be [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].
+Let ctx_ptr be get_list_data_ptr(ctx_list).
+Let md_list be [0, 0, 0, 0].
+Let md_ptr be get_list_data_ptr(md_list).
+Let prev_list be [0, 0, 0, 0, 0, 0, 0, 0, 0].
+Let prev_ptr be get_list_data_ptr(prev_list).
+Let prev_len be 0.
+Let hdr_table be an empty list.
+Let hi be 0.
+Repeat while hi is at most 512.
+Let ha be append_list(hdr_table, int_to_string(hi) joined with ":").
+Increase hi by 1.
+Done.
+Let colon_str be ":".
+Let colon_ptr be str_to_ptr(colon_str).
+Let zero_hdr be "0:".
+Let zero_hdr_ptr be str_to_ptr(zero_hdr).
+Let d64_hdr be "64:".
+Let d64_hdr_ptr be str_to_ptr(d64_hdr).
+Let sess_len be string_length(session).
+Let sess_ptr be str_to_ptr(session).
+Let sess_prefix be "echo-event-v1:" joined with archive_hash_field(session).
+Let sess_prefix_ptr be str_to_ptr(sess_prefix).
+Let sess_prefix_len be string_length(sess_prefix).
+
 Let result be ep_sqlite3_step(statement).
 Repeat while result is 100.
-Let stored_session be ptr_to_str(ep_sqlite3_column_text(statement, 0)).
-Let event be ptr_to_str(ep_sqlite3_column_text(statement, 1)).
-Let kind be ptr_to_str(ep_sqlite3_column_text(statement, 2)).
-Let payload be ptr_to_str(ep_sqlite3_column_text(statement, 3)).
-Let occurred be ptr_to_str(ep_sqlite3_column_text(statement, 4)).
-Let stored_previous be ptr_to_str(ep_sqlite3_column_text(statement, 5)).
-Let stored_digest be ptr_to_str(ep_sqlite3_column_text(statement, 6)).
+Let row_seq be ep_dlcall2(fn_col_int64, statement, 0).
+Let ss_ptr be ep_sqlite3_column_text(statement, 1).
+Let ev_ptr be ep_sqlite3_column_text(statement, 2).
+Let kd_ptr be ep_sqlite3_column_text(statement, 3).
+Let pl_ptr be ep_sqlite3_column_text(statement, 4).
+Let oc_ptr be ep_sqlite3_column_text(statement, 5).
+Let sp_ptr be ep_sqlite3_column_text(statement, 6).
+Let sd_ptr be ep_sqlite3_column_text(statement, 7).
+
+If anchor_checked is 0.
+Let rdig_s be ptr_to_str(sd_ptr) joined with "".
+If row_seq is not start_seq or not (rdig_s is start_digest).
+Say "Archive incremental anchor mismatch at sequence:".
+Say int_to_string(start_seq).
+Let finished be ep_sqlite3_finalize(statement).
+If sys_lib is not 0, let cl1 be ep_dlclose(sys_lib).
+If sql_lib is not 0, let cl2 be ep_dlclose(sql_lib).
+Give back archive_verify_stream_result("fail", 0, "").
+Done.
+Let cp0 be ep_dlcall3(fn_memcpy, prev_ptr, sd_ptr, 64).
+Change prev_len to 64.
+Change last_seq to row_seq.
+Change anchor_checked to 1.
+Change result to ep_sqlite3_step(statement).
+Skip.
+Done.
+
+Let ss_len be 0.
+If ss_ptr is not 0, change ss_len to ep_dlcall1(fn_strlen, ss_ptr).
+Let ev_len be 0.
+If ev_ptr is not 0, change ev_len to ep_dlcall1(fn_strlen, ev_ptr).
+Let kd_len be 0.
+If kd_ptr is not 0, change kd_len to ep_dlcall1(fn_strlen, kd_ptr).
+Let pl_len be 0.
+If pl_ptr is not 0, change pl_len to ep_dlcall1(fn_strlen, pl_ptr).
+Let oc_len be 0.
+If oc_ptr is not 0, change oc_len to ep_dlcall1(fn_strlen, oc_ptr).
+Let sp_len be 0.
+If sp_ptr is not 0, change sp_len to ep_dlcall1(fn_strlen, sp_ptr).
+
+Let prev_ok be 1.
+If sp_len is not prev_len.
+Change prev_ok to 0.
+Otherwise if prev_len is greater than 0.
+If archive_signed_int32(ep_dlcall3(fn_memcmp, sp_ptr, prev_ptr, prev_len)) is not 0.
+Change prev_ok to 0.
+Done.
+Done.
+Let sess_ok be 1.
+If ss_len is not sess_len.
+Change sess_ok to 0.
+Otherwise if sess_len is greater than 0.
+If archive_signed_int32(ep_dlcall3(fn_memcmp, ss_ptr, sess_ptr, sess_len)) is not 0.
+Change sess_ok to 0.
+Done.
+Done.
+
+Let hash_ok be 0.
+If prev_ok is 1 and sess_ok is 1.
+If ep_dlcall1(fn_init, ctx_ptr) is 1.
+Let u_ok be ep_dlcall3(fn_update, ctx_ptr, sess_prefix_ptr, sess_prefix_len).
+If u_ok is 1 and archive_cc_update_field(fn_update, ctx_ptr, ev_ptr, ev_len, hdr_table, colon_ptr) is 0 and archive_cc_update_field(fn_update, ctx_ptr, kd_ptr, kd_len, hdr_table, colon_ptr) is 0 and archive_cc_update_field(fn_update, ctx_ptr, pl_ptr, pl_len, hdr_table, colon_ptr) is 0 and archive_cc_update_field(fn_update, ctx_ptr, oc_ptr, oc_len, hdr_table, colon_ptr) is 0.
+Let p_ok be 0.
+If prev_len is 0.
+Change p_ok to ep_dlcall3(fn_update, ctx_ptr, zero_hdr_ptr, 2).
+Otherwise.
+If ep_dlcall3(fn_update, ctx_ptr, d64_hdr_ptr, 3) is 1.
+Change p_ok to ep_dlcall3(fn_update, ctx_ptr, prev_ptr, 64).
+Done.
+Done.
+If p_ok is 1 and ep_dlcall2(fn_final, md_ptr, ctx_ptr) is 1.
+Change hash_ok to archive_cc_digest_matches(md_list, sd_ptr).
+Done.
+Done.
+Done.
+Done.
+
+If hash_ok is not 1.
+Say "Archive integrity verification failed at event:".
+Say ptr_to_str(ev_ptr) joined with "".
+Let finished be ep_sqlite3_finalize(statement).
+If sys_lib is not 0, let cl1 be ep_dlclose(sys_lib).
+If sql_lib is not 0, let cl2 be ep_dlclose(sql_lib).
+Give back archive_verify_stream_result("fail", 0, "").
+Done.
+
+Let cp1 be ep_dlcall3(fn_memcpy, prev_ptr, sd_ptr, 64).
+Change prev_len to 64.
+Change last_seq to row_seq.
+Change result to ep_sqlite3_step(statement).
+Done.
+
+Let finalized be ep_sqlite3_finalize(statement).
+If sys_lib is not 0, let cl1 be ep_dlclose(sys_lib).
+If sql_lib is not 0, let cl2 be ep_dlclose(sql_lib).
+If result is not 101 or finalized is not 0 or anchor_checked is 0.
+Say "Archive integrity scan failed.".
+Give back archive_verify_stream_result("fail", 0, "").
+Done.
+Let final_digest be "".
+If prev_len is 64, change final_digest to ptr_to_str(prev_ptr) joined with "".
+Give back archive_verify_stream_result("ok", last_seq, final_digest).
+Done.
+
+If sys_lib is not 0, let cl1 be ep_dlclose(sys_lib).
+If sql_lib is not 0, let cl2 be ep_dlclose(sql_lib).
+Let previous be "".
+Let start_seq_s2 be int_to_string(start_seq).
+Let result2 be ep_sqlite3_step(statement).
+Repeat while result2 is 100.
+Let row_seq_s2 be ptr_to_str(ep_sqlite3_column_text(statement, 0)) joined with "".
+Let stored_session be ptr_to_str(ep_sqlite3_column_text(statement, 1)).
+Let event be ptr_to_str(ep_sqlite3_column_text(statement, 2)).
+Let kind be ptr_to_str(ep_sqlite3_column_text(statement, 3)).
+Let payload be ptr_to_str(ep_sqlite3_column_text(statement, 4)).
+Let occurred be ptr_to_str(ep_sqlite3_column_text(statement, 5)).
+Let stored_previous be ptr_to_str(ep_sqlite3_column_text(statement, 6)).
+Let stored_digest be ptr_to_str(ep_sqlite3_column_text(statement, 7)).
+If anchor_checked is 0.
+If not (row_seq_s2 is start_seq_s2) or not (stored_digest is start_digest).
+Say "Archive incremental anchor mismatch at sequence:".
+Say start_seq_s2.
+Let finished be ep_sqlite3_finalize(statement).
+Give back archive_verify_stream_result("fail", 0, "").
+Done.
+Change previous to stored_digest joined with "".
+Change last_seq to start_seq.
+Change anchor_checked to 1.
+Change result2 to ep_sqlite3_step(statement).
+Skip.
+Done.
 Let expected be archive_digest(stored_session, event, kind, payload, occurred, previous).
 If not (stored_previous is previous) or not (stored_digest is expected).
 Say "Archive integrity verification failed at event:".
 Say event.
 Let finished be ep_sqlite3_finalize(statement).
-Give back 1.
+Give back archive_verify_stream_result("fail", 0, "").
 Done.
 Change previous to stored_digest joined with "".
-Change result to ep_sqlite3_step(statement).
+Change last_seq to 0.
+Change result2 to ep_sqlite3_step(statement).
 Done.
-Let finalized be ep_sqlite3_finalize(statement).
-If result is not 101 or finalized is not 0.
+Let finalized2 be ep_sqlite3_finalize(statement).
+If result2 is not 101 or finalized2 is not 0 or anchor_checked is 0.
 Say "Archive integrity scan failed.".
+Give back archive_verify_stream_result("fail", 0, "").
+Done.
+Give back archive_verify_stream_result("ok", last_seq, previous).
+Done.
+
+# Stream verification one row at a time; no growing whole-session buffer.
+To archive_verify with database (Number) and session (Text) returning Number.
+Let res be archive_verify_range(database, session, 0, "").
+If archive_list_text(res, 0) is "ok", give back 0.
 Give back 1.
 Done.
-Give back 0.
+
+# Full verification returning ["ok"|"fail", head_seq_str, head_digest].
+To archive_verify_head with database (Number) and session (Text) returning List.
+Give back archive_verify_range(database, session, 0, "").
+Done.
+
+# Incremental verification from a previously verified chain anchor (head_seq,
+# head_digest). Automatically falls back to full verification if anchor is 0 or
+# immutability triggers are missing.
+To archive_verify_from with database (Number), session (Text), start_seq (Number), and start_digest (Text) returning Number.
+Let res be archive_verify_range(database, session, start_seq, start_digest).
+If archive_list_text(res, 0) is "ok", give back 0.
+Give back 1.
 Done.
