@@ -1,0 +1,94 @@
+Use "../app/discord/job_worker".
+
+To fail with msg (Text) returning Number.
+Say "FAIL: " joined with msg.
+Give back 1.
+Done.
+
+To main returning Number.
+# 1. Pack / split round-trip
+Let a0 be discord_monitor_split_lines("").
+If length_list(a0) is not 0, give back fail("empty split").
+Let p1 be discord_monitor_pack_lines(["111", "222", "333"]).
+If not (p1 is "111\n222\n333"), give back fail("pack lines mismatch").
+Let a1 be discord_monitor_split_lines(p1).
+If length_list(a1) is not 3, give back fail("split len != 3").
+If not (archive_list_text(a1, 0) is "111") or not (archive_list_text(a1, 1) is "222") or not (archive_list_text(a1, 2) is "333"), give back fail("split values mismatch").
+
+# 2. Live benign-audience eligibility & fail-closed checks on temp SQLite DBs
+Let tmp_j be "/tmp/test_v4c154_journal_" joined with (int_to_string(ep_time_now_ms()) joined with ".sqlite").
+Let tmp_d be "/tmp/test_v4c154_agent_" joined with (int_to_string(ep_time_now_ms()) joined with ".sqlite").
+Let rm0 be ep_run_command("rm -f '" joined with (tmp_j joined with ("' '" joined with (tmp_d joined with "'")))).
+Let journal be discord_store_open(tmp_j, "900").
+Let database be discord_agent_open(tmp_d, "900").
+If journal is 0 or database is 0, give back fail("db open").
+If not (delegation_schema(database) is "applied") or web_worker_schema(database) is not 0, give back fail("schema").
+
+Let message be "101".
+Let room be "301".
+Let inbox be "message:create:" joined with message.
+Let run be "discord-message:" joined with message.
+Let body be "{\"id\":\"101\",\"channel_id\":\"301\",\"guild_id\":\"200\",\"type\":0,\"author\":{\"id\":\"400\"},\"mentions\":[{\"id\":\"900\"}],\"content\":\"Test benign audience monitor.\"}".
+If not (discord_inbox_record(journal, inbox, "MESSAGE_CREATE", body) is "recorded"), give back fail("record msg").
+Let submitted be discord_agent_submit(journal, database, inbox, "900", ["200"], ["400"]).
+If not (archive_list_text(submitted, 0) is "accepted"), give back fail("submit").
+
+# Non-auto run must NOT be eligible for benign audience deferral (returns -1).
+Let aud_body be "{\"guild_id\":\"200\",\"channel_id\":\"301\",\"type\":0}".
+If not (discord_inbox_record(journal, "audience:channel-update:1", "CHANNEL_UPDATE", aud_body) is "recorded"), give back fail("record audience").
+If discord_run_barrier(journal, inbox, 0, message, room, "200") is not 1, give back fail("expected barrier=1 on audience event").
+If discord_monitor_benign_audience_eligible(journal, database, run, inbox, 0, message, room, "200") is not -1, give back fail("non-auto run must not be eligible").
+
+# Enable autonomy on run -> benign audience event IS eligible and returns wm > 0.
+Let b0 be sql_execute(database, "BEGIN IMMEDIATE;").
+Let auto_rc be autonomy_record_details_pending(database, run, run joined with ":auto-on-test", 1, "test", "test goal").
+Let c0 be sql_execute(database, "COMMIT;").
+If b0 is not 0 or auto_rc is not 0 or c0 is not 0, give back fail("autonomy_record_details_pending failed").
+Let wm be discord_monitor_benign_audience_eligible(journal, database, run, inbox, 0, message, room, "200").
+If wm is at most 0, give back fail("active /auto benign audience should be eligible").
+
+# Offline / empty REST credentials MUST still fail closed (-1) and cancel!
+Let rv_offline be discord_monitor_revalidate_benign_audience(tmp_j, journal, database, run, inbox, 0, message, room, "200", "400", "900", "400", "", "", "").
+If rv_offline is not -1, give back fail("offline revalidation must fail closed").
+
+# Explicit cancel request MUST disqualify benign audience deferral immediately (-1).
+If web_cancel_request(database, "discord:400", run) is not 0, give back fail("web_cancel_request").
+If discord_monitor_benign_audience_eligible(journal, database, run, inbox, 0, message, room, "200") is not -1, give back fail("explicit cancel must fail closed").
+Let clr be sql_execute(database, "DELETE FROM echo_cancel_requests;").
+
+# Real MESSAGE_DELETE MUST disqualify benign audience deferral immediately (-1).
+Let del_body be "{\"id\":\"101\",\"channel_id\":\"301\"}".
+If not (discord_inbox_record(journal, "job-delete:101", "MESSAGE_DELETE", del_body) is "recorded"), give back fail("record delete").
+If discord_monitor_benign_audience_eligible(journal, database, run, inbox, 0, message, room, "200") is not -1, give back fail("source delete must fail closed").
+
+# Live monitor thread with reval_enabled=1 MUST still cancel when REST fails closed.
+Let system be ep_dlopen("/usr/lib/libSystem.B.dylib").
+Let stop be socket_cancellation_create(system).
+Let cancellation be socket_cancellation_create(system).
+Let completed be channel.
+Let stop_file be tmp_d joined with ".stop".
+Let sp_j be tmp_j joined with "".
+Let sp_d be tmp_d joined with "".
+Let sp_run be run joined with "".
+Let sp_inbox be inbox joined with "".
+Let sp_msg be message joined with "".
+Let sp_room be room joined with "".
+Let sp_stop be stop_file joined with "".
+Spawn discord_job_monitor_live(sp_j, sp_d, sp_run, sp_inbox, 0, sp_msg, sp_room, "200", sp_stop, the first item of stop, the item 1 of cancellation, completed, 1, "400", "900", "400", "", "", "").
+Let mres be receive from completed.
+If the first item of mres is not 0 or not (archive_list_text(mres, 1) is "source-or-audience-barrier") or agent_cancellation_pending(system, the first item of cancellation) is 0, give back fail("monitor must fail closed and signal cancellation").
+Let cl1 be net_close(the item 1 of stop).
+Let cl2 be net_close(the first item of cancellation).
+Let cl3 be ep_dlclose(system).
+Let cj be sql_close(journal).
+Let cd be sql_close(database).
+Let rm1 be ep_run_command("rm -f '" joined with (tmp_j joined with ("' '" joined with (tmp_d joined with "'")))).
+# 3. Length-limit compaction trigger guard (no arbitrary normal-turn cap; triggers compaction when generation actually hits length limit at >=75% ctx)
+If agent_length_limit_needs_compaction(262144, 247685) is not 1, give back fail("247685/262144 must trigger length compaction").
+If agent_length_limit_needs_compaction(262144, 196608) is not 1, give back fail("75% boundary must trigger length compaction").
+If agent_length_limit_needs_compaction(262144, 100000) is not 0, give back fail("100k/262k must not force compaction").
+If agent_length_limit_needs_compaction(0, 100000) is not 0, give back fail("zero ctx must not force compaction").
+
+Say "PASS: v4c154 benign audience monitor eligibility, fail-closed REST/cancel/delete guards, pack/split, and length-limit compaction trigger verified.".
+Give back 0.
+Done.

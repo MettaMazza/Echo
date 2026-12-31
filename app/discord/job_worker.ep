@@ -6,7 +6,100 @@ Use "../agent/runner".
 # Background work retains both ordinary node/cancel controls and the original
 # Discord source barrier. All monitor connections are read-only. A transient
 # SQLite writer lock is retried, not misreported as cancellation.
+# During active /auto runs, strictly benign guild/channel/thread audience events
+# (where source/cancel barrier is 0) are live-revalidated via Discord REST before
+# cancelling, so long generations are never aborted mid-flight by unrelated
+# Discord audience churn while real revocations/deletions still fail closed.
+To discord_monitor_pack_lines with items (List) returning Text.
+Let out be "".
+Let i be 0.
+Repeat while i is less than length_list(items).
+Let item be archive_list_text(items, i).
+If string_length(item) is greater than 0.
+If string_length(out) is greater than 0, change out to out joined with "\n".
+Change out to out joined with item.
+Done.
+Increase i by 1.
+Done.
+Give back out.
+Done.
+
+To discord_monitor_split_lines with text (Text) returning List.
+Let items be an empty list.
+Let rest be text joined with "".
+Repeat while string_length(rest) is greater than 0.
+Let nl be string_index_of(rest, "\n").
+If nl is less than 0.
+Let ad1 be append_list(items, rest).
+Change rest to "".
+Done.
+If nl is at least 0.
+If nl is greater than 0.
+Let part be ptr_to_str(substring(rest, 0, nl)) joined with "".
+Let ad2 be append_list(items, part).
+Done.
+Change rest to ptr_to_str(substring(rest, nl + 1, string_length(rest) - (nl + 1))) joined with "".
+Done.
+Done.
+Give back items.
+Done.
+
+# Returns watermark (> cursor) iff the barrier trip is strictly a guild/channel/
+# thread audience event on an active /auto run with no cancel request and no
+# source edit/deletion; returns -1 otherwise (fail-closed -> cancel immediately).
+To discord_monitor_benign_audience_eligible with journal (Number), database (Number), run (Text), inbox (Text), cursor (Number), message (Text), room (Text), and guild_id (Text) returning Number.
+If autonomy_enabled(database, run) is not 1, give back -1.
+Let cancel_chk be history_collect_one(checkpoint_prepare(database, "SELECT run FROM echo_cancel_requests WHERE run=?1;", [run])).
+If not (archive_list_text(cancel_chk, 0) is "end"), give back -1.
+If discord_run_source_or_cancel_barrier(journal, inbox, cursor, message, room, guild_id) is not 0, give back -1.
+Let wm_row be history_collect_one(archive_prepare(journal, "SELECT COALESCE(MAX(rowid),0) FROM discord_inbox;")).
+If not (archive_list_text(wm_row, 0) is "found"), give back -1.
+Let wm be http_decimal(archive_list_text(wm_row, 1)).
+If wm is at most cursor, give back -1.
+Give back wm.
+Done.
+
+# Live-revalidates Discord REST access + source anchor on a short-lived read-write
+# journal handle when a benign audience event trips the barrier during /auto.
+# Fails closed (-1 -> immediate cancel) if REST is unavailable, access is denied,
+# source changed/deleted, or a real cancel/source barrier arrived during the check.
+To discord_monitor_revalidate_benign_audience with journal_path (Text), journal (Number), database (Number), run (Text), inbox (Text), cursor (Number), message (Text), room (Text), guild_id (Text), user (Text), bot (Text), admins_nl (Text), lib_path (Text), token (Text), and dir_path (Text) returning Number.
+If string_length(lib_path) is 0 or string_length(token) is 0 or string_length(bot) is 0 or string_length(user) is 0, give back -1.
+Let wm_before be discord_monitor_benign_audience_eligible(journal, database, run, inbox, cursor, message, room, guild_id).
+If wm_before is at most 0, give back -1.
+Let reval_journal be sql_open(journal_path).
+If reval_journal is 0, give back -1.
+If sql_execute(reval_journal, "PRAGMA busy_timeout=5000;") is not 0.
+Let c0 be sql_close(reval_journal).
+Give back -1.
+Done.
+Let source be discord_run_source(reval_journal, database, run).
+If not (archive_list_text(source, 0) is "found").
+Let c1 be sql_close(reval_journal).
+Give back -1.
+Done.
+Let admins_list be discord_monitor_split_lines(admins_nl).
+Let live_access be discord_access_check(lib_path, token, reval_journal, dir_path, bot, guild_id, room, user, admins_list).
+Let ok be 0.
+If archive_list_text(live_access, 0) is "allowed".
+Let live_fresh be discord_run_source_check(lib_path, token, reval_journal, dir_path, inbox, source).
+If live_fresh is "current", change ok to 1.
+Done.
+Let c2 be sql_close(reval_journal).
+If ok is not 1, give back -1.
+# Re-check source/cancel barrier after REST round-trip so nothing arriving
+# during the network call is skipped.
+If discord_run_source_or_cancel_barrier(journal, inbox, cursor, message, room, guild_id) is not 0, give back -1.
+Let cancel_after be history_collect_one(checkpoint_prepare(database, "SELECT run FROM echo_cancel_requests WHERE run=?1;", [run])).
+If not (archive_list_text(cancel_after, 0) is "end"), give back -1.
+Give back wm_before.
+Done.
+
 To discord_job_monitor with journal_path (Text), database_path (Text), run (Text), inbox (Text), cursor (Number), message (Text), room (Text), guild_id (Text), stop_file (Text), stop_reader (Number), cancellation_writer (Number), and completed (Number) returning Number.
+Give back discord_job_monitor_live(journal_path, database_path, run, inbox, cursor, message, room, guild_id, stop_file, stop_reader, cancellation_writer, completed, 0, "", "", "", "", "", "").
+Done.
+
+To discord_job_monitor_live with journal_path (Text), database_path (Text), run (Text), inbox (Text), cursor (Number), message (Text), room (Text), guild_id (Text), stop_file (Text), stop_reader (Number), cancellation_writer (Number), completed (Number), reval_enabled (Number), user (Text), bot (Text), admins_nl (Text), lib_path (Text), token (Text), and dir_path (Text) returning Number.
 Let journal be sql_open(journal_path).
 Let database be sql_open(database_path).
 Let library be ep_dlopen("/usr/lib/libSystem.B.dylib").
@@ -41,6 +134,14 @@ Change reason to "monitor-database-error".
 Stop.
 Done.
 If barrier is greater than 0.
+Let advanced_cursor be -1.
+If reval_enabled is 1.
+Change advanced_cursor to discord_monitor_revalidate_benign_audience(journal_path, journal, database, run, inbox, cursor, message, room, guild_id, user, bot, admins_nl, lib_path, token, dir_path).
+Done.
+If advanced_cursor is greater than 0.
+Change cursor to advanced_cursor.
+Skip.
+Done.
 Change reason to "source-or-audience-barrier".
 Stop.
 Done.
@@ -224,7 +325,13 @@ Let sp_message be message joined with "".
 Let sp_room be room joined with "".
 Let sp_guild be guild_id joined with "".
 Let sp_stop be stop_file joined with "".
-Spawn discord_job_monitor(sp_journal, sp_database, sp_run, sp_inbox, cursor, sp_message, sp_room, sp_guild, sp_stop, the first item of stop, the item 1 of cancellation, completed).
+Let sp_user be user joined with "".
+Let sp_bot be bot joined with "".
+Let sp_admins_nl be discord_monitor_pack_lines(admins).
+Let sp_lib be get_argument(1) joined with "".
+Let sp_token be token joined with "".
+Let sp_dir be get_argument(5) joined with "".
+Spawn discord_job_monitor_live(sp_journal, sp_database, sp_run, sp_inbox, cursor, sp_message, sp_room, sp_guild, sp_stop, the first item of stop, the item 1 of cancellation, completed, had_autonomy, sp_user, sp_bot, sp_admins_nl, sp_lib, sp_token, sp_dir).
 Change outcome to agent_loop_provider_managed(database, run, selected, 8192, the first item of cancellation, 65536, get_argument(6)).
 Let closed be net_close(the item 1 of stop).
 Let monitored be receive from completed.
