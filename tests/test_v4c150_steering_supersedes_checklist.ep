@@ -1,0 +1,69 @@
+Use "os".
+Use "sql".
+Use "../app/agent/run_messages".
+Use "../app/jobs/task_checklist".
+
+# v4c150 verification:
+# 1. session_task_record("revise", ...) MUST unmistakably warn that the checklist is
+#    STALE / SUPERSEDED BY NEWER USER STEERING and direct Echo to submit a full items snapshot.
+# 2. Non-revise states ("pending", "complete", "available") retain standard framing.
+# 3. Across multiple non-autonomy user_guidance events in a run, ONLY the newest one gets
+#    "Latest instruction from the user during this active task"; earlier ones are marked
+#    "Earlier user steering during this run (historical; superseded...)".
+# 4. task_checklist_save invalid-checklist-update includes current_checklist when a prior
+#    checklist exists so Echo immediately sees valid IDs and how to revise with items.
+
+To fail_v4c150 with msg (Text) returning Number.
+Say "FAIL_V4C150: " joined with msg.
+Give back 1.
+Done.
+
+To main returning Number.
+Let rev_rec be session_task_record("revise", "{\"items\":[{\"id\":\"old\"}]}").
+If (rev_rec contains "STALE / SUPERSEDED BY NEWER USER STEERING (state: revise)") is 0, give back fail_v4c150("revise checklist missing stale/superseded warning").
+If (rev_rec contains "submit a revised full items snapshot") is 0, give back fail_v4c150("revise checklist missing full items snapshot guidance").
+
+Let pend_rec be session_task_record("pending", "{\"items\":[{\"id\":\"cur\"}]}").
+If (pend_rec contains "Task progress (state: pending). Checklist: ") is 0, give back fail_v4c150("pending checklist framing regressed").
+
+Let tmp_db be "/tmp/test_v4c150_" joined with (int_to_string(ep_time_now_ms()) joined with ".sqlite").
+Let db be archive_open(tmp_db).
+If db is 0, give back fail_v4c150("archive_open failed").
+If agent_run_schema(db) is not 0, give back fail_v4c150("agent_run_schema failed").
+
+Let sess be "sess-v4c150".
+Let run be "run-v4c150".
+Let ev_u be run joined with ":user".
+If archive_append(db, sess, ev_u, "user", "Original task", "unix-ms:1000") is not 0, give back fail_v4c150("append user failed").
+If agent_run_create(db, run, sess, ev_u) is not 0, give back fail_v4c150("agent_run_create failed").
+
+# Save initial checklist, then test invalid-checklist-update returns current_checklist
+Let cl_init be task_checklist_save(db, run, "c1", "{\"items\":[{\"id\":\"nextphase\",\"requirement\":\"Old step\",\"status\":\"pending\",\"evidence\":\"\"}]}").
+If (cl_init contains "\"status\":\"saved\"") is 0, give back fail_v4c150("initial checklist save failed: " joined with cl_init).
+Let cl_bad be task_checklist_save(db, run, "c2", "{\"updates\":[{\"id\":\"decider\",\"status\":\"pending\",\"evidence\":\"new\"}]}").
+If (cl_bad contains "\"status\":\"invalid-checklist-update\"") is 0, give back fail_v4c150("expected invalid-checklist-update").
+If (cl_bad contains "\"current_checklist\"") is 0 or (cl_bad contains "\"nextphase\"") is 0, give back fail_v4c150("invalid-checklist-update missing current_checklist: " joined with cl_bad).
+
+# Append two user_guidance events in lineage and verify chronological latest vs earlier labels
+Let g1_ev be run joined with ":g1".
+Let g1_p be "{\"run_id\":\"run-v4c150\",\"parent_event\":\"run-v4c150:user\",\"content\":\"First older steering\"}".
+If archive_append(db, sess, g1_ev, "user_guidance", g1_p, "unix-ms:2000") is not 0, give back fail_v4c150("append g1 failed").
+If agent_run_transition(db, run, "ready", ev_u, "ready", g1_ev) is not 0, give back fail_v4c150("transition g1 failed").
+
+Let g2_ev be run joined with ":g2".
+Let g2_p be "{\"run_id\":\"run-v4c150\",\"parent_event\":\"run-v4c150:g1\",\"content\":\"Second newest steering\"}".
+If archive_append(db, sess, g2_ev, "user_guidance", g2_p, "unix-ms:3000") is not 0, give back fail_v4c150("append g2 failed").
+If agent_run_transition(db, run, "ready", g1_ev, "ready", g2_ev) is not 0, give back fail_v4c150("transition g2 failed").
+
+If not (task_checklist_state(db, run) is "revise"), give back fail_v4c150("expected revise state after newer guidance").
+
+Let msgs be agent_run_messages_scoped(db, run, 0, 1).
+If (msgs contains "Earlier user steering during this run (historical; superseded wherever a later user instruction revises the task): First older steering") is 0, give back fail_v4c150("older guidance not marked historical/superseded: " joined with msgs).
+If (msgs contains "Latest instruction from the user during this active task. It may revise, replace, or end the task. Follow it now; do not continue superseded work. If it ends the task, acknowledge briefly and provide a report only if requested: Second newest steering") is 0, give back fail_v4c150("newest guidance missing Latest instruction prefix").
+If (msgs contains "Latest instruction from the user during this active task. It may revise, replace, or end the task. Follow it now; do not continue superseded work. If it ends the task, acknowledge briefly and provide a report only if requested: First older steering") is 1, give back fail_v4c150("older guidance falsely labeled Latest instruction").
+
+Let cl be sql_close(db).
+Let rm be ep_run_command("rm -f '" joined with (tmp_db joined with "'")).
+Say "PASS: test_v4c150_steering_supersedes_checklist (stale revise banner, historical vs latest guidance labels, current_checklist recovery)".
+Give back 0.
+Done.
