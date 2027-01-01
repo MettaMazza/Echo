@@ -1,0 +1,100 @@
+Use "../app/discord/job_worker".
+Use "../app/jobs/delegation_run".
+
+To fail_v4c158 with msg (Text) returning Number.
+Say "FAIL v4c158: " joined with msg.
+Give back 1.
+Done.
+
+To spawn_v4c158_delegate with db (Number), session (Text), parent (Text), call_id (Text) returning Text.
+Let req_ev be parent joined with (":call:" joined with call_id).
+Let payload be "{\"run_id\":" joined with (provider_quote(parent) joined with (",\"call_id\":" joined with (provider_quote(call_id) joined with ",\"name\":\"delegate_task\",\"arguments\":\"{\\\"instruction\\\":\\\"Constructive check\\\"}\"}"))) .
+If archive_append(db, session, req_ev, "tool_call", payload, "unix-ms:5000") is not 0, give back "err-append".
+If tool_ledger_queue(db, parent, call_id, session, req_ev) is not 0, give back "err-queue".
+Give back delegation_materialize(db, parent, call_id).
+Done.
+
+To main returning Number.
+Let tmp_j be "/tmp/test_v4c158_journal_" joined with (int_to_string(ep_time_now_ms()) joined with ".sqlite").
+Let tmp_d be "/tmp/test_v4c158_agent_" joined with (int_to_string(ep_time_now_ms()) joined with ".sqlite").
+Let rm0 be ep_run_command("rm -f '" joined with (tmp_j joined with ("' '" joined with (tmp_d joined with "'")))).
+Let journal be discord_store_open(tmp_j, "900").
+Let database be discord_agent_open(tmp_d, "900").
+If journal is 0 or database is 0, give back fail_v4c158("db open").
+If not (delegation_schema(database) is "applied") or web_worker_schema(database) is not 0, give back fail_v4c158("schema").
+
+Let message be "101".
+Let room be "301".
+Let inbox be "message:create:" joined with message.
+Let parent be "discord-message:" joined with message.
+Let body be "{\"id\":\"101\",\"channel_id\":\"301\",\"guild_id\":\"200\",\"type\":0,\"author\":{\"id\":\"400\"},\"mentions\":[{\"id\":\"900\"}],\"content\":\"Test delegation barrier and rebind.\"}".
+If not (discord_inbox_record(journal, inbox, "MESSAGE_CREATE", body) is "recorded"), give back fail_v4c158("record msg").
+Let submitted be discord_agent_submit(journal, database, inbox, "900", ["200"], ["400"]).
+If not (archive_list_text(submitted, 0) is "accepted"), give back fail_v4c158("submit").
+Let prow be agent_run_read(database, parent).
+If prow is 0, give back fail_v4c158("parent run read").
+Let psess be archive_list_text(prow, 0).
+
+# 1. Parent starts on old model and is rebound via run_provider_rebound to new model.
+Let old_prof be "{\"adapter\":\"llama.cpp\",\"model\":\"/tmp/old-model.gguf\",\"port\":8080}".
+Let new_prof be "{\"adapter\":\"llama.cpp\",\"model\":\"/tmp/new-model.gguf\",\"port\":8080}".
+If archive_append(database, psess, parent joined with ":provider-profile", "run_provider_profile", old_prof, "unix-ms:4000") is not 0, give back fail_v4c158("append old profile").
+If archive_append(database, psess, parent joined with ":provider-profile:rebind:new999", "run_provider_rebound", new_prof, "unix-ms:4500") is not 0, give back fail_v4c158("append rebound profile").
+
+# 2. Materialize delegated child -> must copy parent's active rebound profile, NOT stale original.
+Let mat1 be spawn_v4c158_delegate(database, psess, parent, "c1").
+If not (mat1 is "materialized"), give back fail_v4c158("materialize c1: " joined with mat1).
+Let child1 be parent joined with ":delegate:c1".
+Let child_prof be agent_provider_read(database, child1).
+If not (child_prof is new_prof), give back fail_v4c158("child profile did not inherit rebind: " joined with child_prof).
+
+# 3. Delegation classifier & ancestor /auto inheritance checks.
+If discord_run_is_delegated(database, parent) is not 0, give back fail_v4c158("parent wrongly marked delegated").
+If discord_run_is_delegated(database, child1) is not 1, give back fail_v4c158("child1 not marked delegated").
+If discord_run_autonomy_effective(database, child1) is not 0, give back fail_v4c158("non-auto parent child must have effective auto=0").
+
+# Record benign guild/channel audience event after parent's cursor.
+Let aud_body be "{\"guild_id\":\"200\",\"channel_id\":\"301\",\"type\":0}".
+If not (discord_inbox_record(journal, "audience:channel-update:1", "CHANNEL_UPDATE", aud_body) is "recorded"), give back fail_v4c158("record audience").
+If discord_run_barrier(journal, inbox, 0, message, room, "200") is not 1, give back fail_v4c158("expected barrier=1 on audience event").
+If discord_run_source_or_cancel_barrier(journal, inbox, 0, message, room, "200") is not 0, give back fail_v4c158("expected source_or_cancel=0 on benign audience event").
+If discord_monitor_benign_audience_eligible(journal, database, child1, inbox, 0, message, room, "200") is not -1, give back fail_v4c158("non-auto child must not be benign-eligible").
+
+# 4. Enable /auto on parent (child1 itself still has autonomy_enabled=0).
+Let b0 be sql_execute(database, "BEGIN IMMEDIATE;").
+Let auto_rc be autonomy_record_details_pending(database, parent, parent joined with ":auto-on-test", 1, "test", "pnp goal").
+Let c0 be sql_execute(database, "COMMIT;").
+If b0 is not 0 or auto_rc is not 0 or c0 is not 0, give back fail_v4c158("enable parent auto").
+If autonomy_enabled(database, child1) is not 0, give back fail_v4c158("child1 itself should still have autonomy_enabled=0").
+If discord_run_autonomy_effective(database, child1) is not 1, give back fail_v4c158("child1 must inherit parent /auto").
+Let wm1 be discord_monitor_benign_audience_eligible(journal, database, child1, inbox, 0, message, room, "200").
+If wm1 is at most 0, give back fail_v4c158("child1 of active /auto must be eligible for benign audience deferral").
+
+# 5. Grandchild (depth 2) must also inherit ancestor /auto.
+Let crow be agent_run_read(database, child1).
+If crow is 0, give back fail_v4c158("child1 run read").
+Let mat2 be spawn_v4c158_delegate(database, archive_list_text(crow, 0), child1, "g1").
+If not (mat2 is "materialized"), give back fail_v4c158("materialize g1: " joined with mat2).
+Let grand1 be child1 joined with ":delegate:g1".
+If discord_run_is_delegated(database, grand1) is not 1, give back fail_v4c158("grand1 not marked delegated").
+If discord_run_autonomy_effective(database, grand1) is not 1, give back fail_v4c158("grand1 must inherit grandparent /auto").
+
+# 6. Fail-closed checks: explicit cancel and source deletion MUST disqualify child1 immediately (-1).
+If web_cancel_request(database, "discord:400", child1) is not 0, give back fail_v4c158("web_cancel_request").
+If discord_monitor_benign_audience_eligible(journal, database, child1, inbox, 0, message, room, "200") is not -1, give back fail_v4c158("explicit cancel on child1 must fail closed").
+Let clr be sql_execute(database, "DELETE FROM echo_cancel_requests;").
+
+Let del_body be "{\"id\":\"101\",\"channel_id\":\"301\"}".
+If not (discord_inbox_record(journal, "job-delete:101", "MESSAGE_DELETE", del_body) is "recorded"), give back fail_v4c158("record delete").
+If discord_run_source_or_cancel_barrier(journal, inbox, 0, message, room, "200") is not 1, give back fail_v4c158("source delete must trip source_or_cancel_barrier").
+If discord_monitor_benign_audience_eligible(journal, database, child1, inbox, 0, message, room, "200") is not -1, give back fail_v4c158("source delete must fail closed for child1").
+
+If archive_verify(database, psess) is not 0, give back fail_v4c158("archive_verify parent failed").
+If archive_verify(database, archive_list_text(crow, 0)) is not 0, give back fail_v4c158("archive_verify child1 failed").
+
+Let cj be sql_close(journal).
+Let cd be sql_close(database).
+Let rm1 be ep_run_command("rm -f '" joined with (tmp_j joined with ("' '" joined with (tmp_d joined with "'")))).
+Say "PASS: v4c158 delegation pre-job watermark, ancestor /auto benign-audience revalidation, fail-closed cancel/delete guards, and rebound profile inheritance verified.".
+Give back 0.
+Done.
